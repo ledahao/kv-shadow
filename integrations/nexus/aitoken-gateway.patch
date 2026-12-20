@@ -11,23 +11,6 @@ index 3f37dce..9354e5e 100644
  
  管理控制台和只读监控面板使用 **Ardelva Nexus** 品牌。*One Platform. Total Control.*
  
-diff --git a/control.go b/control.go
-index a85c592..1d16ed0 100644
---- a/control.go
-+++ b/control.go
-@@ -410,7 +410,11 @@ func (c *control) ServeHTTP(w http.ResponseWriter, r *http.Request) {
- 		return
- 	}
- 	if r.Method == "GET" {
--		send(w, 200, c.state())
-+		state := c.state().(map[string]any)
-+		if path := os.Getenv("ARDELVA_KV_FEED"); path != "" {
-+			state["kvShadow"] = kvMonitor(path, os.Getenv("ARDELVA_KV_BINDING"), time.Now())
-+		}
-+		send(w, 200, state)
- 		return
- 	}
- 	var op operation
 diff --git a/deploy/spark/pull-kv.sh b/deploy/spark/pull-kv.sh
 new file mode 100755
 index 0000000..7a2a1db
@@ -53,7 +36,7 @@ index 0000000..7a2a1db
 +mv -f "$tmp" feed.json
 diff --git a/docs/kv-shadow.md b/docs/kv-shadow.md
 new file mode 100644
-index 0000000..cba53cc
+index 0000000..84b184b
 --- /dev/null
 +++ b/docs/kv-shadow.md
 @@ -0,0 +1,22 @@
@@ -63,16 +46,16 @@ index 0000000..cba53cc
 +
 +## 文件交接
 +
-+在 Rank 0 运行兼容 `ardelva.kv.v1` 的导出器。每组仅导出一次。部署方为网关配置以下环境变量，示例标识仅用于测试。
++在 Rank 0 运行兼容 `ardelva.kv.v1` 的导出器。每组仅导出一次。部署方仅为 Dashboard 展示进程配置以下环境变量，示例标识仅用于测试。
 +
 +```sh
 +ARDELVA_KV_FEED=/run/nexus-kv/feed.json
 +ARDELVA_KV_BINDING=test/model/r0/v1/gb10
 +```
 +
-+绑定顺序为集群、推理组、副本、模型版本、硬件规格。标识允许字母数字、点、短横线和下划线，每段最多 96 字符。它描述独立监控对象，不会跟随主模型切换。资产变更须核实绑定后更新。配置通过网关服务管理器注入，前端与后端需使用同一构建版本。
++绑定顺序为集群、推理组、副本、模型版本、硬件规格。标识允许字母数字、点、短横线和下划线，每段最多 96 字符。它描述独立监控对象，不会跟随主模型切换。资产变更须核实绑定后更新。配置仅注入 ardelva-dashboard。展示进程在管理员认证成功后对原控制响应追加字段，推理核心无需重启或升级。建议用独立程序路径和服务覆盖配置保留回退版本。
 +
-+同机部署仅授予聚合文件读权限。跨机时可由独立低权限采集账号每 120 秒运行 [pull-kv.sh](../deploy/spark/pull-kv.sh)。`KV_SSH_ALIAS` 为已固定主机密钥的专用 SSH 别名，远端公钥必须限制为 `restrict,command="/bin/cat /path/to/feed.json"`，禁止使用交互登录凭证。`KV_MIRROR_DIR` 指向已创建的私有绝对目录，由采集账号拥有，设置 setgid 和网关只读组权限 2750。文件原子替换，网关只读。禁止挂载推理日志和会话目录。停用时撤掉两个网关变量和独立采集任务。
++同机部署仅授予聚合文件读权限。跨机时可由独立低权限采集账号每 120 秒运行 [pull-kv.sh](../deploy/spark/pull-kv.sh)。`KV_SSH_ALIAS` 为已固定主机密钥的专用 SSH 别名，远端公钥必须限制为 `restrict,command="/bin/cat /path/to/feed.json"`，禁止使用交互登录凭证。`KV_MIRROR_DIR` 指向已创建的私有绝对目录，由采集账号拥有，设置 setgid 和Dashboard 只读组权限 2750。文件原子替换，Dashboard 只读。禁止挂载推理日志和会话目录。停用时撤掉两个网关变量和独立采集任务。
 +
 +## 读取与验收
 +
@@ -280,8 +263,35 @@ index 0000000..f83450d
 +		t.Fatal("feed rejected")
 +	}
 +}
+diff --git a/operator.go b/operator.go
+index e66e266..0851068 100644
+--- a/operator.go
++++ b/operator.go
+@@ -201,6 +201,22 @@ func (o *operator) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	defer resp.Body.Close()
+ 	w.Header().Set("Content-Type", "application/json")
++	// Overlay only the authenticated dashboard response. The existing inference
++	// core can continue serving unchanged, even across dashboard upgrades.
++	if path := os.Getenv("ARDELVA_KV_FEED"); path != "" && r.Method == http.MethodGet && resp.StatusCode == http.StatusOK {
++		raw, err := io.ReadAll(io.LimitReader(resp.Body, (512<<10)+1))
++		var state map[string]json.RawMessage
++		if err != nil || len(raw) > 512<<10 || json.Unmarshal(raw, &state) != nil || state == nil {
++			http.Error(w, "invalid control response", http.StatusBadGateway)
++			return
++		}
++		data, err := json.Marshal(kvMonitor(path, os.Getenv("ARDELVA_KV_BINDING"), time.Now()))
++		if err == nil {
++			state["kvShadow"] = data
++		}
++		send(w, http.StatusOK, state)
++		return
++	}
+ 	w.WriteHeader(resp.StatusCode)
+ 	io.Copy(w, io.LimitReader(resp.Body, 512<<10))
+ }
 diff --git a/operator_test.go b/operator_test.go
-index 8518552..4ed4451 100644
+index 8518552..5f108ad 100644
 --- a/operator_test.go
 +++ b/operator_test.go
 @@ -2,6 +2,7 @@ package main
@@ -292,7 +302,73 @@ index 8518552..4ed4451 100644
  	"net/http"
  	"net/http/httptest"
  	"os"
-@@ -14,6 +15,12 @@ import (
+@@ -11,9 +12,78 @@ import (
+ 	"time"
+ )
+ 
++func TestKVAdminFeed(t *testing.T) {
++	if os.Getenv("KV_TEST_FEED") == "" {
++		t.Skip("optional operator fixture")
++	}
++	t.Setenv("ARDELVA_KV_FEED", os.Getenv("KV_TEST_FEED"))
++	t.Setenv("ARDELVA_KV_BINDING", os.Getenv("KV_TEST_BINDING"))
++	dir := t.TempDir()
++	socket := filepath.Join(dir, "admin.sock")
++	g, k := setup(t)
++	srv, err := g.controlServer(dir, socket, k)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer srv.Close()
++	password := secret()
++	t.Setenv("DASHBOARD_ADMIN_USER", "admin")
++	t.Setenv("DASHBOARD_ADMIN_DIGEST", digest([]byte(password)))
++	t.Setenv("DASHBOARD_CONTROL_SOCKET", socket)
++	const host = "test.example.org"
++	h, err := passwordDashboard(dir, host, "viewer", digest([]byte(secret())))
++	if err != nil {
++		t.Fatal(err)
++	}
++	request := func(method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
++		r := httptest.NewRequest(method, path, strings.NewReader(body))
++		r.Host = host
++		r.Header.Set("Origin", "https://"+host)
++		r.Header.Set("X-Forwarded-Proto", "https")
++		r.Header.Set("Content-Type", "application/json")
++		r.Header.Set("X-Ardelva-Admin", "1")
++		if cookie != nil {
++			r.AddCookie(cookie)
++		}
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		return w
++	}
++	if request("GET", "/admin/control", "", nil).Code != 401 {
++		t.Fatal("expected authentication")
++	}
++	w := request("POST", "/admin/login", `{"user":"admin","password":"`+password+`"}`, nil)
++	if w.Code != 204 {
++		t.Fatal("login failed")
++	}
++	cookie := w.Result().Cookies()[0]
++	body := request("GET", "/admin/control", "", cookie)
++	var result struct {
++		KV struct {
++			State string
++			Feed  kvFeed
++		} `json:"kvShadow"`
++	}
++	if body.Code != 200 || json.Unmarshal(body.Body.Bytes(), &result) != nil || result.KV.State != "current" || len(result.KV.Feed.Rows) == 0 {
++		t.Fatal("no current KV rows")
++	}
++	for path, needle := range map[string]string{"/admin/": `id="kvRows"`, "/admin/admin.js": "renderKV(d.kvShadow)"} {
++		page := request("GET", path, "", cookie)
++		if page.Code != 200 || !strings.Contains(page.Body.String(), needle) {
++			t.Fatal("missing monitor", path)
++		}
++	}
++}
++
  func TestOperator(t *testing.T) {
  	g, k := setup(t)
  	dir := t.TempDir()
@@ -305,7 +381,7 @@ index 8518552..4ed4451 100644
  	socket := filepath.Join(dir, "admin.sock")
  	srv, e := g.controlServer(dir, socket, k)
  	if e != nil {
-@@ -69,7 +76,14 @@ func TestOperator(t *testing.T) {
+@@ -69,7 +139,14 @@ func TestOperator(t *testing.T) {
  	if !cookie.Secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.MaxAge != 7200 {
  		t.Fatal("invalid session flags")
  	}

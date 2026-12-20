@@ -1,10 +1,10 @@
 # Ardelva Nexus 只读接入
 
-KV Shadow 定时生成 `kv-shadow.metrics.v1`，独立长测通过后提供 `kv-shadow.long-ab.v1`。新增 [导出器](../kvshadow/nexus.py) 将两份数据投影为 `ardelva.kv.v1`，为 Ardelva Nexus 的管理员视图提供单组只读数据。网关接收端位于 `ledahao/aitoken-gateway` 的独立开发分支。未部署接收端时，文件只留在 Rank 0。
+KV Shadow 定时生成 `kv-shadow.metrics.v1`，独立长测通过后提供 `kv-shadow.long-ab.v1`。新增 [导出器](../kvshadow/nexus.py) 将两份数据投影为 `ardelva.kv.v1`，为 Ardelva Nexus 的管理员视图提供单组只读数据。[网关接收端](https://github.com/ledahao/aitoken-gateway/commit/e1dea3661c43a5cf6a996dd2f15c7f2229000be2)已合入 main。未部署接收端时，文件只留在 Rank 0。
 
 ### 网关版本
 
-[网关补丁](../integrations/nexus/aitoken-gateway.patch)对应 `ledahao/aitoken-gateway` 基准 `22bcbd6e49fbd4d1c3db2077f7fa86fe7d59a4d0`。仅在干净的网关开发副本应用一次。已有 `feat/kv-shadow-monitor` 提交的副本无需再次应用。
+[网关补丁](../integrations/nexus/aitoken-gateway.patch)对应 `ledahao/aitoken-gateway` 基准 `22bcbd6e49fbd4d1c3db2077f7fa86fe7d59a4d0`。仅在干净的网关开发副本应用一次。已有 `e1dea36` 或更新版本的副本无需再次应用。
 
 ```bash
 PATCH="$PWD/integrations/nexus/aitoken-gateway.patch"
@@ -25,7 +25,7 @@ python3 -m kvshadow.nexus --asset examples/nexus-asset.example.json.in \
 
 正式环境复制[资产模板](../examples/nexus-asset.example.json.in)到私有目录，填写唯一五元组。可选 `group_hour` 和三位大写 `currency`，仅在源端未提供价格且有整组小时数据时补算。每 120 秒执行第二条命令，按需加 `--long /path/to/long-test`。只投影允许字段，不输出原始请求、日志、会话标识或 Token ID。上游文件限制 256 KiB，输出为权限 0600 的原子替换文件。读入或校验失败时保留上一份。Nexus 依据源文件时间判定过期，重复导出不会刷新计时。
 
-网关配置 `ARDELVA_KV_FEED` 为受控本地镜像的绝对路径，`ARDELVA_KV_BINDING` 为五个标识按下述顺序用斜线拼接。每次只显示当前版本。仅管理端 GET `/admin/control` 读取，无新增业务端口。生产行没有配对节省率。长测 15 条记录按基线区分，不可加总。费率、资产登记与网关窗口关联仍须在实际控制面核实。未实现实时 SLO 联合判定。
+仅在 Dashboard 展示进程配置 `ARDELVA_KV_FEED` 为受控本地镜像的绝对路径，`ARDELVA_KV_BINDING` 为五个标识按下述顺序用斜线拼接。每次只显示当前版本。仅管理端 GET `/admin/control` 读取，无新增业务端口。生产行没有配对节省率。长测 15 条记录按基线区分，不可加总。费率、资产登记与网关窗口关联仍须在实际控制面核实。未实现实时 SLO 联合判定。
 
 ## 1. 只读接入
 
@@ -77,3 +77,9 @@ python3 -m json.tool run/demo/nexus.json
 ## 4. 长测协议扩展
 
 [长上下文实验](long-ab.md)使用单独的 `kv-shadow.long-ab.v1` 本地聚合文件。接收端应先检查同轮 `gate.json` 为 `complete`，按资产、协议、生成时间、输入长度、实验组和基线去重。`shared1024` 有原版与强制零池两条比较记录，禁止加总请求数、时间或金额。仅支持原 `kv-shadow.metrics.v1` 的接收端应跳过这个文件。
+
+## 5. 管理接口
+
+管理员登录后读取 `GET /admin/control`，由 Dashboard 在原控制响应中加入 `kvShadow.State`。只有 `current` 时读取 `kvShadow.Feed.Asset`、`Generated`、`Gates` 和 `Rows`。该接口不接收写入。观测行的 `Variant` 为 `observed`，`Pool` 单位为 GiB，`Hit` 和 `Saving` 为百分数，`Price` 是每百万有效 Token 成本。空值不参与统计。未配置时无此字段。过期或资产不匹配时只返回状态。
+
+在 Rank 0 使用 Linux ARM64 网关测试程序运行 `TestKVAdminFeed`，可在独立会话下原地验证真实导出、未登录拦截、管理员接口与所需页面资源。此测试使用独立控制套接字，不能替代生产管理页面验收。
