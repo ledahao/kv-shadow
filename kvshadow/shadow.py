@@ -20,6 +20,10 @@ def connect(path):
     db.execute(
         "create table if not exists cursor(path text primary key,ino integer,off integer,epoch text,pool real,pending text)"
     )
+    columns = {row[1] for row in db.execute("pragma table_info(events)")}
+    for name, typ in (("generated", "integer"), ("decode_ms", "real"), ("outcome", "text")):
+        if name not in columns:
+            db.execute(f"alter table events add column {name} {typ}")
     db.execute("create table if not exists startup(epoch text primary key, header text)")
     return db
 
@@ -27,6 +31,11 @@ def connect(path):
 start = re.compile(r"req (\d+) restart: (.*?); reused")
 done = re.compile(
     r"req (\d+) session \w+: prompt (\d+), reused (\d+) \((\w+)\), prefill (\d+(?:\.\d+)?) ms.*?(\d+) window snapshots"
+)
+
+
+finish = re.compile(
+    r"(\d+) tokens in (\d+(?:\.\d+)?) ms \([^)]*\), (stop|length|cancelled|context|error);"
 )
 
 
@@ -106,8 +115,10 @@ def ingest(db, f, max_bytes=None):
                 p, k = pending.pop(m[1], (0, "unknown"))
                 if not 0 <= int(m[3]) <= int(m[2]) or not int(m[2]):
                     continue
+                result = finish.search(s)
                 db.execute(
-                    "insert or ignore into events values(?,?,?,?,?,?,?,?)",
+                    "insert or ignore into events(epoch,i,n,q,p,kind,ms,sn,generated,decode_ms,outcome) "
+                    "values(?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         epoch,
                         int(m[1]),
@@ -117,6 +128,9 @@ def ingest(db, f, max_bytes=None):
                         k if m[4] == "cold" else m[4],
                         float(m[5]),
                         int(m[6]),
+                        int(result[1]) if result else None,
+                        float(result[2]) if result else None,
+                        result[3] if result else None,
                     ),
                 )
         if row and row[1] == st.st_ino and row[2] == fd.tell() and row[3] == epoch:

@@ -4,17 +4,20 @@ import argparse
 import json
 import math
 import os
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .comparison import compare
 from .cost import prefill_cost
+from .metrics import observed, window
 from .pool import diagnose
+from .reporting import nexus_snapshot, overview
 from .shadow import connect, ingest
 
 
-def collect(log, out, table=None, target=1.0, step=1024, rate=None):
+def collect(log, out, table=None, target=1.0, step=1024, rate=None, currency=None, meter=False):
     db = connect(out / "shadow.db")
     try:
         db.execute("pragma cache_size=-1024")
@@ -23,12 +26,18 @@ def collect(log, out, table=None, target=1.0, step=1024, rate=None):
             epoch, _ = ingest(db, log, max_bytes=8 << 20)
             db.execute("delete from events where rowid <= (select max(rowid)-100000 from events)")
             db.execute("delete from startup where epoch not in (select epoch from cursor)")
-        offset = db.execute("select off from cursor where epoch=?", (epoch,)).fetchone()[0]
+            offset = db.execute("select off from cursor where epoch=?", (epoch,)).fetchone()[0]
+            backlog = max(0, log.stat().st_size - offset)
+            usage = (
+                window(db, epoch, backlog == 0, rate, currency) if meter else dict(state="disabled")
+            )
+        costs = prefill_cost(db, epoch, step, rate)
         header = db.execute("select header from startup where epoch=?", (epoch,)).fetchone()
         return dict(
-            backlog_bytes=max(0, log.stat().st_size - offset),
+            backlog_bytes=backlog,
+            metrics=observed(costs, usage),
             pool=diagnose(json.loads(header[0]) if header else None, table, target),
-            costs=prefill_cost(db, epoch, step, rate),
+            costs=costs,
         )
     finally:
         db.close()
@@ -36,6 +45,7 @@ def collect(log, out, table=None, target=1.0, step=1024, rate=None):
 
 def markdown(data):
     lines = ["# KV Shadow · P0", "", data["utc"] + " UTC", ""]
+    lines.extend(overview(data))
     if "pool" in data:
         d = data["pool"]
         lines += ["## Session Pool", "", f"{d['status']} · {d['recommendation']}", ""]
@@ -139,10 +149,20 @@ def main():
     p.add_argument("--target", type=float, default=1.0)
     p.add_argument("--step", type=int, default=1024)
     p.add_argument("--group-hour", type=float, help="Cost per hour for the whole inference group")
+    p.add_argument(
+        "--meter",
+        action="store_true",
+        help="Track consecutive live polls. Never use for historical files",
+    )
+    p.add_argument("--currency", help="Optional ISO-style currency label for the group rate")
     p.add_argument("--fleet", type=Path)
     p.add_argument("--index", type=Path)
     p.add_argument("--out", type=Path, default=Path("run/p0"))
     a = p.parse_args()
+    if a.meter and not a.log:
+        p.error("--meter requires --log")
+    if a.currency and (not re.fullmatch("[A-Z]{3}", a.currency) or a.group_hour is None):
+        p.error("Use --currency with three uppercase letters and --group-hour")
     if not any([a.log, a.fleet, a.index]):
         p.error("Provide --log, --fleet or --index")
     if (
@@ -157,12 +177,19 @@ def main():
     data = {"utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")}
     if a.log:
         try:
-            data.update(collect(a.log, a.out, a.table, a.target, a.step, a.group_hour))
+            data.update(
+                collect(a.log, a.out, a.table, a.target, a.step, a.group_hour, a.currency, a.meter)
+            )
         except (OSError, ValueError, sqlite3.Error, StopIteration) as exc:
             data["log_error"] = type(exc).__name__
     for kind, path in (("fleet", a.fleet), ("index", a.index)):
         if path:
-            data[kind] = compare(path, kind)
+            data[kind] = compare(path, kind, a.group_hour, a.currency)
+    publish(
+        a.out,
+        "nexus.json",
+        json.dumps(nexus_snapshot(data), ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+    )
     publish(a.out, "summary.md", markdown(data))
     publish(a.out, "summary.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     if "log_error" in data:

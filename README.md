@@ -4,6 +4,14 @@
 
 **当前阶段为影子分析与实验验证。** 日志分析只读。元数据索引记录分片位置和状态，尚未实现跨引擎 KV Tensor 的存取或迁移。仓库没有接管业务请求的入口。
 
+## 四层评价
+
+报告以 **有效 Prefill 成本节省率** 和 **每百万有效 Token 推理成本** 为核心。L1 解释缓存命中，L2 比较配对实验的同步成本，L3 检查延迟与吞吐，L4 按整组时间与成功产出核算成本。费用和真实性能缺少证据时留空。
+
+- [指标、计费与质量约束](docs/evaluation.md)
+- [Ardelva Nexus 只读对接提案](docs/nexus.md)
+- [当前实验数据和分长度回放](docs/results.md)
+
 ## 轻量部署
 
 推荐用 [P0 定时采样](docs/p0.md) 生成会话池诊断、重复 Prefill 成本和隔离 A/B 对照报告。仅运行标准库脚本，运行间隙不保留 Python 进程。元数据索引和 GPU 实验按需独立启用。
@@ -11,6 +19,7 @@
 ```bash
 python3 -m kvshadow.p0 --log examples/synthetic.txt --table examples/workspace.txt --out run/demo
 cat run/demo/summary.md
+python3 -m json.tool run/demo/nexus.json
 ```
 
 [开源项目与架构取舍](docs/open-source.md) · [四长槽回放与采样开销](docs/results.md) · [报告字段和后台运行](docs/p0.md)

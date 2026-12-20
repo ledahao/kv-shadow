@@ -1,7 +1,6 @@
 import concurrent.futures as cf
 import json
 import os
-import random
 import re
 import shlex
 import socket
@@ -10,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 
+from measure import measure
 from settings import config, root
 
 os.umask(0o077)
@@ -78,26 +78,12 @@ def trial(tag, rows, sha):
         socket.setdefaulttimeout(30)
         e = Engine(str(sock))
         assert e.max_ctx == 1048576
-        rnd = random.Random(623)
-        tokens = [rnd.randrange(300, 9000) for _ in range(10864)]
-        results = []
-        for i in range(3):
-            a = tokens.copy()
-            a[0] += i
-            b = a.copy()
-            b[-36:] = [503] * 36
-            for j, (prompt, base) in enumerate([(a, 0), (b, 10 * i + 1), (b, 0)]):
-                v = e.run(10 * i + j + 1, prompt, max_new=8, base=base)
-                assert v["ids"] and not v["error"]
-                results.append(
-                    {k: v[k] for k in ("ids", "cached", "t_first", "prefill_us", "decode_us")}
-                )
-            assert results[-1]["ids"] == results[-2]["ids"]
+        measured = measure(e)
         e.s.close()
         log = Path(tag + ".log").read_text(errors="replace")
         pool = re.search(r"session store: ([0-9.]+) GiB", log)
         assert pool
-        return dict(pool=float(pool[1]), requests=results)
+        return dict(pool=float(pool[1]), **measured)
     finally:
         for p in ps:
             p.stdin.close()

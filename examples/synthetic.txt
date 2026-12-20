@@ -2,8 +2,8 @@ model: 16 session slots, 4 of 1048576 positions and 12 of 131072 (44 units)
 rank 0: prefill buffers and gathered weights for 8192-row chunks: 4.90 GiB (18.65 GiB free)
 session store: 0.00 GiB on every rank (at most 12.0; free device / available host memory before it, ranks 0-3: 16.42 / 24.05 1.05 / 28.52 15.38 / 22.68 1.30 / 18.50 GiB, less a margin of 2.0 and the Engram cache's 4.0)
 serve: req 1 restart: no base named; reused 0 (cold)
-serve: req 1 session a1: prompt 10864, reused 0 (cold), prefill 1200.0 ms; session 10872 positions, 0.0 MiB, 0 window snapshots
+serve: req 1 session a1: prompt 10864, reused 0 (cold), prefill 1200.0 ms (900 tok/s), 8 tokens in 70.0 ms (100.0 tok/s), length; store 0.0 MiB; session 10872 positions, 0.0 MiB, 0 window snapshots
 serve: req 2 restart: a fork of a1: common prefix 10828 ids, and it has no restart point; reused 0 (cold)
-serve: req 2 session a2: prompt 10864, reused 0 (cold), prefill 1170.0 ms; session 10872 positions, 0.0 MiB, 0 window snapshots
+serve: req 2 session a2: prompt 10864, reused 0 (cold), prefill 1170.0 ms (900 tok/s), 8 tokens in 70.0 ms (100.0 tok/s), length; store 0.0 MiB; session 10872 positions, 0.0 MiB, 0 window snapshots
 serve: req 3 restart: its own history: common prefix 10872 ids; reused 10872 (live)
-serve: req 3 session a2: prompt 10900, reused 10872 (live), prefill 50.0 ms; session 10908 positions, 0.0 MiB, 0 window snapshots
+serve: req 3 session a2: prompt 10900, reused 10872 (live), prefill 50.0 ms (900 tok/s), 8 tokens in 70.0 ms (100.0 tok/s), length; store 0.0 MiB; session 10908 positions, 0.0 MiB, 0 window snapshots

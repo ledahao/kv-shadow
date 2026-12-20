@@ -7,6 +7,8 @@ import statistics as stats
 import time
 from pathlib import Path
 
+from .metrics import paired, summarize
+
 
 def metric(x):
     if type(x) not in (float, int) or not math.isfinite(x) or x < 0:
@@ -14,23 +16,15 @@ def metric(x):
     return x
 
 
-def summarize(values):
-    if not values:
-        return None
-    return dict(
-        n=len(values),
-        median=round(stats.median(values), 4),
-        p95=round(sorted(values)[math.ceil(0.95 * len(values)) - 1], 4)
-        if len(values) >= 20
-        else None,
-    )
-
-
 def delta(a, b):
     return round(100 * (b - a) / a, 2) if a else None
 
 
-def fleet_ab(trials):
+def fleet_ab(trials, rate=None, currency=None):
+    protocols = {trials[k].get("protocol") for k in ("control", "compact2048", "compact512")}
+    if protocols not in ({None}, {"fork-10864-seed623-v2"}):
+        raise ValueError("Mixed or unsupported protocols")
+    measured = protocols != {None}
     result = {}
     for name in ("control", "compact2048", "compact512"):
         arm = trials[name]
@@ -49,6 +43,23 @@ def fleet_ab(trials):
                 raise ValueError("invalid cached")
             for k in ("t_first", "decode_us", "prefill_us"):
                 metric(r[k])
+            if measured:
+                if (
+                    type(r["wall_ns"]) is not int
+                    or r["wall_ns"] <= 0
+                    or r["reason"] not in ("stop", "length")
+                    or r["t_first"] <= 0
+                    or r["prefill_us"] <= 0
+                    or r["t_first"] * 1e9 > r["wall_ns"] + 1000000
+                    or r["wall_ns"] + 5000
+                    < 1000 * (metric(r["queue_us"]) + r["prefill_us"] + r["decode_us"])
+                    or r["wall_ns"] <= 1000 * r["decode_us"]
+                ):
+                    raise ValueError("Inconsistent client timing or incomplete request")
+        if measured and [r["reason"] for r in req] != [
+            r["reason"] for r in trials["control"]["requests"]
+        ]:
+            raise ValueError("Finish reason mismatch")
         if [r["ids"] for r in req] != [r["ids"] for r in trials["control"]["requests"]]:
             raise ValueError("output mismatch")
         if any(a["ids"] != b["ids"] for a, b in zip(req[1::3], req[2::3])):
@@ -73,6 +84,7 @@ def fleet_ab(trials):
         result[name] = dict(
             pool_GiB=metric(arm["pool"]),
             groups=arms,
+            metrics=paired(req, trials["control"]["requests"], rate, currency, measured),
             observed_fork_reuse=bool(arms["fork"]["cached_tokens"]),
         )
         for label in arms:
@@ -107,7 +119,7 @@ def index_ab(text):
     return results
 
 
-def compare(path, kind):
+def compare(path, kind, rate=None, currency=None):
     root = Path(path)
     status, raw = ("gate.json", "trials.json") if kind == "fleet" else ("state.json", "result.txt")
     try:
@@ -134,7 +146,9 @@ def compare(path, kind):
         if data.stat().st_size > 1024 * 1024 or abs(data.stat().st_mtime - stamp) > 120:
             raise ValueError("result mismatch")
         source = data.read_text()
-        values = fleet_ab(json.loads(source)) if kind == "fleet" else index_ab(source)
+        values = (
+            fleet_ab(json.loads(source), rate, currency) if kind == "fleet" else index_ab(source)
+        )
         return dict(state="complete", at=stamp, values=values)
     except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
         return dict(state="incomplete_or_invalid")
