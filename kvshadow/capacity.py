@@ -6,13 +6,18 @@ import json
 import re
 from pathlib import Path
 
-G = 1 << 30
+from .pool import budget, capacities, parse_header
 
 
 def trace(old):
+    with old.open(errors="replace") as f:
+        return _read_trace(f)
+
+
+def _read_trace(lines):
     rows = []
     base = {}
-    for s in old.open(errors="replace"):
+    for s in lines:
         m = re.search(r"req (\d+) restart: a fork of (\w+)", s)
         if m:
             base[m[1]] = m[2]
@@ -46,42 +51,13 @@ def replay(rows, b):
 def estimate(log, table, rows):
     with log.open() as f:
         line = next((row for row in f if row.startswith("session store:")), "")
-    vals = list(map(float, re.findall(r"\d+\.\d+", line)))
-    actual, limit, *tail = vals
-    if len(tail) != 10:
-        raise ValueError("Expected four rank memory pairs with decimal GiB values")
-    dev, host = tail[:-2:2], tail[1:-2:2]
-    margin, cache = tail[-2:]
+    header = parse_header(line)
     result = []
-    sizes = [
-        tuple(map(int, line.split())) for line in table.read_text().splitlines()[1:] if line.strip()
-    ]
-    baseline = next(r[-1] for r in sizes if r[4] == 8192)
-    for b, used, b2, used2, chunk, orig in sizes:
-        if (b, b2) != (16, 32):
-            raise ValueError("unexpected index batch size")
-        gain = (baseline - used) / G
-
-        def pool(stress):
-            return max(
-                0,
-                min(limit, min(dev) + gain - margin - stress, min(host) - margin - cache - stress),
-            )
-
-        cap = pool(0)
-        budget = max(0, cap - max(0.25, cap / 16))
-        result.append(
-            dict(
-                big_slots=4,
-                chunk=chunk,
-                index_rows=16,
-                saved_MiB=round(gain * 1024, 1),
-                pool=round(cap, 3),
-                budget=round(budget, 3),
-                pool_with_512MiB_pressure=round(pool(0.5), 3),
-                snapshot_resident_proxy=replay(rows, budget * 1024),
-            )
-        )
+    for candidate, cap, low in capacities(header, table):
+        candidate["snapshot_resident_proxy"] = replay(rows, budget(cap) * 1024)
+        candidate["snapshot_resident_under_pressure"] = replay(rows, budget(low) * 1024)
+        result.append(candidate)
+    actual = header["actual"]
     return dict(
         observed_pool_GiB=actual,
         trace_size=len(rows),

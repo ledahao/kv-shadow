@@ -9,6 +9,8 @@ import sqlite3
 import time
 from pathlib import Path
 
+from .pool import parse_header
+
 
 def connect(path):
     db = sqlite3.connect(path)
@@ -18,16 +20,17 @@ def connect(path):
     db.execute(
         "create table if not exists cursor(path text primary key,ino integer,off integer,epoch text,pool real,pending text)"
     )
+    db.execute("create table if not exists startup(epoch text primary key, header text)")
     return db
 
 
 start = re.compile(r"req (\d+) restart: (.*?); reused")
 done = re.compile(
-    r"req (\d+) session \w+: prompt (\d+), reused (\d+) \((\w+)\), prefill ([\d.]+).*?(\d+) window snapshots"
+    r"req (\d+) session \w+: prompt (\d+), reused (\d+) \((\w+)\), prefill (\d+(?:\.\d+)?) ms.*?(\d+) window snapshots"
 )
 
 
-def ingest(db, f):
+def ingest(db, f, max_bytes=None):
     with f.open("rb") as fd:
         st = os.fstat(fd.fileno())
         row = db.execute("select * from cursor where path=?", (str(f.resolve()),)).fetchone()
@@ -38,20 +41,47 @@ def ingest(db, f):
         fd.seek(off)
         if not epoch:
             epoch = str(f.resolve()) + "-" + str(st.st_ino) + "-" + str(time.time_ns())
-        end = st.st_size
+        end = min(st.st_size, off + max_bytes) if max_bytes else st.st_size
         while fd.tell() < end:
             pos = fd.tell()
-            line = fd.readline()
+            line = fd.readline(1 << 20)
+            if len(line) == 1 << 20 and not line.endswith(b"\n"):
+                # Skip oversized records in bounded chunks, even across polls.
+                pending["_skip"] = True
+                continue
             if not line.endswith(b"\n"):
                 fd.seek(pos)
                 break
+            if pending.pop("_skip", False):
+                continue
             s = line.decode(errors="replace")
+            if s.startswith("model: ") and "session slots" in s:
+                pending["_slots"] = s.startswith(
+                    "model: 16 session slots, 4 of 1048576 positions and 12 of 131072 ("
+                )
+            if s.startswith("rank 0: prefill buffers"):
+                pending["_prefill"] = "for 8192-row chunks:" in s
+            if "req " not in s and not s.startswith("session store: "):
+                continue
             if s.startswith("session store: "):
-                if pool is not None:
+                compatible = pending.pop("_slots", False) and pending.get("_prefill", False)
+                pending.pop("_prefill", None)
+                if (
+                    pool is not None
+                    or db.execute("select 1 from events where epoch=? limit 1", (epoch,)).fetchone()
+                ):
                     epoch = str(time.time_ns())
-                    pending.clear()
-                pool = float(s.split()[2])
-            m = start.search(s)
+                pending.clear()
+                try:
+                    header = parse_header(s)
+                    header["compatible_workspace"] = compatible
+                except ValueError:
+                    header = {}
+                pool = header.get("actual")
+                db.execute(
+                    "insert or replace into startup values(?,?)", (epoch, json.dumps(header))
+                )
+            m = start.search(s) if " restart: " in s else None
             if m:
                 t = m[2]
                 p = re.search(r"common prefix (\d+)", t)
@@ -71,9 +101,11 @@ def ingest(db, f):
                     "other",
                 )
                 pending[m[1]] = (int(p[1]) if p else 0, reason)
-            m = done.search(s)
+            m = done.search(s) if "window snapshots" in s else None
             if m:
                 p, k = pending.pop(m[1], (0, "unknown"))
+                if not 0 <= int(m[3]) <= int(m[2]) or not int(m[2]):
+                    continue
                 db.execute(
                     "insert or ignore into events values(?,?,?,?,?,?,?,?)",
                     (
@@ -87,6 +119,8 @@ def ingest(db, f):
                         int(m[6]),
                     ),
                 )
+        if row and row[1] == st.st_ino and row[2] == fd.tell() and row[3] == epoch:
+            return epoch, pool
         db.execute(
             "insert or replace into cursor values(?,?,?,?,?,?)",
             (

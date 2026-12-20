@@ -4,6 +4,17 @@
 
 **当前阶段为影子分析与实验验证。** 日志分析只读。元数据索引记录分片位置和状态，尚未实现跨引擎 KV Tensor 的存取或迁移。仓库没有接管业务请求的入口。
 
+## 轻量部署
+
+推荐用 [P0 定时采样](docs/p0.md) 生成会话池诊断、重复 Prefill 成本和隔离 A/B 对照报告。仅运行标准库脚本，运行间隙不保留 Python 进程。元数据索引和 GPU 实验按需独立启用。
+
+```bash
+python3 -m kvshadow.p0 --log examples/synthetic.txt --table examples/workspace.txt --out run/demo
+cat run/demo/summary.md
+```
+
+[开源项目与架构取舍](docs/open-source.md) · [四长槽回放与采样开销](docs/results.md) · [报告字段和后台运行](docs/p0.md)
+
 ## 三分钟复现
 
 从仓库根目录运行，使用 Python 3.11 或更高版本。以下两条命令只依赖标准库，无需 GPU、模型或生产日志。
