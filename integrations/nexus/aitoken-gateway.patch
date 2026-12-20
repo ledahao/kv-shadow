@@ -1,0 +1,384 @@
+diff --git a/README.md b/README.md
+index 3f37dce..9354e5e 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ 面向企业私有化部署的独立 Go 网关。应用使用 OpenAI 兼容 API Key 或签名 JWT 发送请求，网关完成身份与密级检查、模型选择、Token 预算和排队调度，再将请求交给推理服务。可在 CN102 运行控制面，把 DeepSeek、Qwen 和专用模型留在 GPU 服务器上。四台 Spark 联合部署一个模型时按一个推理实例登记。
+ 
+-[架构设计](docs/releases.md) · [测试与验收报告](docs/acceptance.md) · [管理与恢复](docs/administration.md) · [业务接口](docs/agent-integration.md) · [分流与外发](docs/prompt-routing.md)
++[KV Shadow 只读监控](docs/kv-shadow.md) · [架构设计](docs/releases.md) · [测试与验收报告](docs/acceptance.md) · [管理与恢复](docs/administration.md) · [业务接口](docs/agent-integration.md) · [分流与外发](docs/prompt-routing.md)
+ 
+ 管理控制台和只读监控面板使用 **Ardelva Nexus** 品牌。*One Platform. Total Control.*
+ 
+diff --git a/control.go b/control.go
+index a85c592..1d16ed0 100644
+--- a/control.go
++++ b/control.go
+@@ -410,7 +410,11 @@ func (c *control) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 	if r.Method == "GET" {
+-		send(w, 200, c.state())
++		state := c.state().(map[string]any)
++		if path := os.Getenv("ARDELVA_KV_FEED"); path != "" {
++			state["kvShadow"] = kvMonitor(path, os.Getenv("ARDELVA_KV_BINDING"), time.Now())
++		}
++		send(w, 200, state)
+ 		return
+ 	}
+ 	var op operation
+diff --git a/deploy/spark/pull-kv.sh b/deploy/spark/pull-kv.sh
+new file mode 100755
+index 0000000..7a2a1db
+--- /dev/null
++++ b/deploy/spark/pull-kv.sh
+@@ -0,0 +1,17 @@
++#!/bin/sh
++# Run as the unprivileged collector, with a pinned SSH alias and restricted remote key.
++set -eu
++umask 077
++: "${KV_SSH_ALIAS:?}" "${KV_MIRROR_DIR:?}"
++case "$KV_SSH_ALIAS" in -*|*[!a-zA-Z0-9._-]*) exit 2;; esac
++case "$KV_MIRROR_DIR" in /*) ;; *) exit 2;; esac
++cd "$KV_MIRROR_DIR"
++tmp=$(mktemp .kv.XXXXXXXX)
++trap 'rm -f "$tmp"' EXIT
++# No remote shell command. Authorized key must force a single fixed cat of the export.
++(ulimit -f 64; exec timeout 15 ssh -nT -o BatchMode=yes -o StrictHostKeyChecking=yes \
++    -o ClearAllForwardings=yes -o ForwardAgent=no -o ConnectTimeout=6 "$KV_SSH_ALIAS") > "$tmp"
++test -s "$tmp"
++test "$(wc -c < "$tmp")" -le 32768
++chmod 0640 "$tmp"
++mv -f "$tmp" feed.json
+diff --git a/docs/kv-shadow.md b/docs/kv-shadow.md
+new file mode 100644
+index 0000000..cba53cc
+--- /dev/null
++++ b/docs/kv-shadow.md
+@@ -0,0 +1,22 @@
++# Ardelva Nexus 推理监控 · KV Shadow
++
++管理后台的“推理监控”支持一个明确绑定的推理组。默认关闭。启用后，管理员 GET `/admin/control` 的 `kvShadow` 返回同机最新快照，沿用登录、管理员会话和本地控制套接字。请求调度、账本和普通用户接口均不读取此文件。
++
++## 文件交接
++
++在 Rank 0 运行兼容 `ardelva.kv.v1` 的导出器。每组仅导出一次。部署方为网关配置以下环境变量，示例标识仅用于测试。
++
++```sh
++ARDELVA_KV_FEED=/run/nexus-kv/feed.json
++ARDELVA_KV_BINDING=test/model/r0/v1/gb10
++```
++
++绑定顺序为集群、推理组、副本、模型版本、硬件规格。标识允许字母数字、点、短横线和下划线，每段最多 96 字符。它描述独立监控对象，不会跟随主模型切换。资产变更须核实绑定后更新。配置通过网关服务管理器注入，前端与后端需使用同一构建版本。
++
++同机部署仅授予聚合文件读权限。跨机时可由独立低权限采集账号每 120 秒运行 [pull-kv.sh](../deploy/spark/pull-kv.sh)。`KV_SSH_ALIAS` 为已固定主机密钥的专用 SSH 别名，远端公钥必须限制为 `restrict,command="/bin/cat /path/to/feed.json"`，禁止使用交互登录凭证。`KV_MIRROR_DIR` 指向已创建的私有绝对目录，由采集账号拥有，设置 setgid 和网关只读组权限 2750。文件原子替换，网关只读。禁止挂载推理日志和会话目录。停用时撤掉两个网关变量和独立采集任务。
++
++## 读取与验收
++
++仅接受普通文件，最大 32 KiB。超出 360 秒、时钟超前超过 60 秒、资产不符、重复行、未知字段或半轮实验均不展示数值。每次只展示最新一份，禁止跨次累加。线上样本与隔离实验分别展示，成本使用每百万有效 Token 的整组口径。没有费率时保留组时和空价格。实验节省率可为负。当前没有同时间窗的网关 SLO 关联，也不会自动修改任何配置。
++
++使用 `go test -run '^Test(KV|Operator$)' .` 验证会话保护和读取逻辑。为 `TestKVContract` 设置 `KV_TEST_FEED` 和 `KV_TEST_BINDING` 可以直接验证本地导出。不要将任何现场文件提交到代码仓库。
+diff --git a/kvshadow.go b/kvshadow.go
+new file mode 100644
+index 0000000..c5f5c9c
+--- /dev/null
++++ b/kvshadow.go
+@@ -0,0 +1,141 @@
++package main
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"os"
++	"path/filepath"
++	"regexp"
++	"time"
++)
++
++type kvAsset struct {
++	Cluster  string `json:"cluster_id"`
++	Group    string `json:"group_id"`
++	Replica  string `json:"replica_id"`
++	Revision string `json:"model_revision"`
++	Hardware string `json:"hardware_profile"`
++}
++
++type kvRow struct {
++	Variant, Baseline                                                             string
++	Length, Requests                                                              int
++	Stamp                                                                         float64
++	Hit, Saving, Opportunity, Prefill, TTFT, TPOT, Throughput, Pool, Hours, Price *float64
++	Currency                                                                      string
++	RateSource                                                                    string `json:"rate_source"`
++}
++
++type kvFeed struct {
++	Schema    string
++	Asset     kvAsset
++	Generated float64
++	Gates     map[string]string
++	Rows      []kvRow
++}
++
++var kvLabel = regexp.MustCompile("^[A-Za-z0-9_.-]{1,96}$")
++var kvGate = regexp.MustCompile("^(waiting|testing|observing|blocked|blocked_by_workload|building|complete|failed|stopped|stale|incomplete_or_invalid)$")
++var kvCurrency = regexp.MustCompile("^[A-Z]{3}$")
++
++// Local operator-provisioned mirror only. No remote fetch under the scheduler lock.
++func kvMonitor(path, binding string, now time.Time) any {
++	fail := func(s string) any { return map[string]string{"State": s} }
++	if !filepath.IsAbs(path) || binding == "" {
++		return fail("unbound")
++	}
++	info, err := os.Lstat(path)
++	if err != nil || !info.Mode().IsRegular() || info.Size() > 32768 {
++		return fail("unavailable")
++	}
++	f, err := os.Open(path)
++	if err != nil {
++		return fail("unavailable")
++	}
++	defer f.Close()
++	raw, err := io.ReadAll(io.LimitReader(f, 32769))
++	if err != nil || len(raw) > 32768 {
++		return fail("invalid")
++	}
++	dec := json.NewDecoder(bytes.NewReader(raw))
++	dec.DisallowUnknownFields()
++	var feed kvFeed
++	if dec.Decode(&feed) != nil || dec.Decode(new(any)) != io.EOF || feed.Schema != "ardelva.kv.v1" || len(feed.Rows) > 19 {
++		return fail("invalid")
++	}
++	a := feed.Asset
++	for _, s := range []string{a.Cluster, a.Group, a.Replica, a.Revision, a.Hardware} {
++		if !kvLabel.MatchString(s) {
++			return fail("invalid")
++		}
++	}
++	if binding != a.Cluster+"/"+a.Group+"/"+a.Replica+"/"+a.Revision+"/"+a.Hardware {
++		return fail("unbound")
++	}
++	ts := float64(now.Unix())
++	if feed.Generated <= 0 || feed.Generated > ts+60 {
++		return fail("invalid")
++	}
++	if ts-feed.Generated > 360 {
++		return fail("stale")
++	}
++	for k, v := range feed.Gates {
++		if (k != "fleet" && k != "long" && k != "index") || !kvGate.MatchString(v) {
++			return fail("invalid")
++		}
++	}
++	type key struct {
++		variant, base string
++		length        int
++	}
++	seen := map[key]bool{}
++	short, long := 0, 0
++	for _, r := range feed.Rows {
++		k := key{r.Variant, r.Baseline, r.Length}
++		if seen[k] || r.Requests < 0 || r.Stamp <= 0 || r.Stamp > ts+60 {
++			return fail("invalid")
++		}
++		seen[k] = true
++		switch r.Length {
++		case 0:
++			if r.Variant != "observed" || r.Baseline != "" || r.Saving != nil || r.Stamp != feed.Generated {
++				return fail("invalid")
++			}
++		case 10864:
++			if feed.Gates["fleet"] != "complete" || r.Baseline != "control" || (r.Variant != "control" && r.Variant != "compact512" && r.Variant != "compact2048") {
++				return fail("invalid")
++			}
++			short++
++		case 32768, 65536, 131072:
++			if feed.Gates["long"] != "complete" || !(r.Baseline == "control" && (r.Variant == "control" || r.Variant == "zero1024" || r.Variant == "shared1024" || r.Variant == "shared2048") || r.Baseline == "zero1024" && r.Variant == "shared1024") {
++				return fail("invalid")
++			}
++			long++
++		default:
++			return fail("invalid")
++		}
++		if r.Length > 0 && (r.Requests != 9 || r.Saving == nil) {
++			return fail("invalid")
++		}
++		for _, v := range []*float64{r.Hit, r.Opportunity, r.Prefill, r.TTFT, r.TPOT, r.Throughput, r.Pool, r.Hours, r.Price} {
++			if v != nil && *v < 0 {
++				return fail("invalid")
++			}
++		}
++		if r.Hit != nil && *r.Hit > 100 || r.Saving != nil && *r.Saving > 100 || r.Opportunity != nil && *r.Opportunity > 100 {
++			return fail("invalid")
++		}
++		if r.Price == nil {
++			if r.Currency != "" || r.RateSource != "" {
++				return fail("invalid")
++			}
++		} else if !kvCurrency.MatchString(r.Currency) || (r.RateSource != "asset" && r.RateSource != "engine") {
++			return fail("invalid")
++		}
++	}
++	if (feed.Gates["fleet"] == "complete" && short != 3) || (feed.Gates["long"] == "complete" && long != 15) {
++		return fail("invalid")
++	}
++	return map[string]any{"State": "current", "Feed": feed}
++}
+diff --git a/kvshadow_test.go b/kvshadow_test.go
+new file mode 100644
+index 0000000..f83450d
+--- /dev/null
++++ b/kvshadow_test.go
+@@ -0,0 +1,48 @@
++package main
++
++import (
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++const bindingKV = "test/model/r0/v1/gb10"
++const sampleKV = `{"schema":"ardelva.kv.v1","generated":1000,"asset":{"cluster_id":"test","group_id":"model","replica_id":"r0","model_revision":"v1","hardware_profile":"gb10"},"gates":{"long":"waiting"},"rows":[{"variant":"observed","stamp":1000,"requests":5,"pool":0,"price":null,"hit":75,"saving":null}]}`
++
++func TestKVMonitor(t *testing.T) {
++	p := filepath.Join(t.TempDir(), "feed.json")
++	for _, x := range []struct {
++		raw, binding, state string
++		stamp               int64
++	}{
++		{sampleKV, bindingKV, "current", 1000},
++		{sampleKV, bindingKV, "stale", 1361},
++		{sampleKV, "wrong", "unbound", 1000},
++		{strings.Replace(sampleKV, "waiting", "complete", 1), bindingKV, "invalid", 1000},
++		{strings.Replace(sampleKV, "null", "10", 2), bindingKV, "invalid", 1000},
++		{strings.Replace(sampleKV, "hit", "secret", 1), bindingKV, "invalid", 1000},
++		{sampleKV + "{}", bindingKV, "invalid", 1000},
++	} {
++		if err := os.WriteFile(p, []byte(x.raw), 0600); err != nil {
++			t.Fatal(err)
++		}
++		data, _ := json.Marshal(kvMonitor(p, x.binding, time.Unix(x.stamp, 0)))
++		if !strings.Contains(string(data), x.state) || (x.state != "current" && strings.Contains(string(data), "observed")) {
++			t.Fatal(string(data))
++		}
++	}
++}
++
++func TestKVContract(t *testing.T) {
++	p := os.Getenv("KV_TEST_FEED")
++	if p == "" {
++		t.Skip("optional local integration fixture")
++	}
++	result := kvMonitor(p, os.Getenv("KV_TEST_BINDING"), time.Now())
++	if v, ok := result.(map[string]any); !ok || v["State"] != "current" {
++		t.Fatal("feed rejected")
++	}
++}
+diff --git a/operator_test.go b/operator_test.go
+index 8518552..4ed4451 100644
+--- a/operator_test.go
++++ b/operator_test.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"encoding/json"
++	"fmt"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"os"
+@@ -14,6 +15,12 @@ import (
+ func TestOperator(t *testing.T) {
+ 	g, k := setup(t)
+ 	dir := t.TempDir()
++	feed := filepath.Join(dir, "feed.json")
++	if err := os.WriteFile(feed, []byte(strings.Replace(sampleKV, "1000", fmt.Sprint(time.Now().Unix()), -1)), 0600); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("ARDELVA_KV_FEED", feed)
++	t.Setenv("ARDELVA_KV_BINDING", bindingKV)
+ 	socket := filepath.Join(dir, "admin.sock")
+ 	srv, e := g.controlServer(dir, socket, k)
+ 	if e != nil {
+@@ -69,7 +76,14 @@ func TestOperator(t *testing.T) {
+ 	if !cookie.Secure || !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.MaxAge != 7200 {
+ 		t.Fatal("invalid session flags")
+ 	}
+-	req("/admin/control", "", 200, true)
++	body := req("/admin/control", "", 200, true).Body.String()
++	if !strings.Contains(body, `"kvShadow"`) || !strings.Contains(body, `"Variant":"observed"`) {
++		t.Fatal("missing read-only KV feed")
++	}
++	t.Setenv("ARDELVA_KV_FEED", "")
++	if strings.Contains(req("/admin/control", "", 200, true).Body.String(), `"kvShadow"`) {
++		t.Fatal("disabled feed exposed")
++	}
+ 	req("/admin/control", `{"action":"pause"}`, 403, false)
+ 	req("/admin/control", `{"action":"capacity","slots":33}`, 422, true)
+ 	req("/admin/control", `{"action":"capacity","slots":2}`, 200, true)
+diff --git a/web/admin.html b/web/admin.html
+index 9e6ec14..7252f90 100644
+--- a/web/admin.html
++++ b/web/admin.html
+@@ -177,7 +177,10 @@
+ <label>每月 Token <input name="monthly" type="number" min="0" max="10000000000000" required></label>
+ </div><p>Token 限额填 0 表示不额外限制。每日与每月按 UTC 结算。</p><div class="tabs"><label>全局请求 / 秒 <input id="rate" type="number" min="1" max="100" required></label><button class="primary">应用策略</button><button type="button" id="undo_policy">回退策略</button></div></form>
+ <p>变更前需暂停接收并排空。输入与输出之和不超过 1,000,000，实际还受模型窗口和共享池限制。P2 等待至少 46 秒。超过 128K 和 512K 的任务分别占用 2 和 3 个槽。</p></article></div>
+-<div id="engines" data-title="推理监控" hidden><article><div class="toolbar"><h2>推理实例与资源池</h2><small>10 秒采样 · 超过 30 秒降至保守上限</small></div><p id="engineNote"></p><div class="scroll"><table><thead><tr><th>服务</th><th>状态</th><th>集群</th><th>动态槽</th><th>Token 池</th><th>执行 / 等待</th><th>KV</th><th>前缀命中</th><th>TTFT / TPOT 毫秒</th><th>采样时间</th></tr></thead><tbody id="engineRows"></tbody></table></div><p>延迟为引擎累计平均值。静态表示未采集，空值不计作零负载。</p></article></div>
++<div id="engines" data-title="推理监控" hidden><article><div class="toolbar"><h2>推理实例与资源池</h2><small>10 秒采样 · 超过 30 秒降至保守上限</small></div><p id="engineNote"></p><div class="scroll"><table><thead><tr><th>服务</th><th>状态</th><th>集群</th><th>动态槽</th><th>Token 池</th><th>执行 / 等待</th><th>KV</th><th>前缀命中</th><th>TTFT / TPOT 毫秒</th><th>采样时间</th></tr></thead><tbody id="engineRows"></tbody></table></div><p>延迟为引擎累计平均值。静态表示未采集，空值不计作零负载。</p></article>
++<article id="kvPanel" hidden><h2>KV Shadow · 前缀复用与成本</h2>
++<p id="kvStatus"></p><div class="scroll"><table><thead><tr><th>范围 / 基线</th><th>请求</th><th>池 GiB</th><th>Token 命中</th><th>有效 Prefill 节省</th><th>Prefill / 首字 P50</th><th>TPOT P50</th><th>有效 Token/s</th><th>组时 / 百万 Token</th><th>成本 / 百万 Token</th></tr></thead><tbody id="kvRows"></tbody></table></div>
++<p>线上列为引擎 Prefill，实验列为客户端首字。实验按串行忙时计量，线上按整组窗口计量。各行独立比较，不可累加。空值表示待采集，网关 SLA 未关联。</p></article></div>
+ <div id="defense" data-title="安全检测" hidden><article><h2>私有安全服务</h2><p id="guardState"></p><div id="guardNumbers"></div><p>检测不可用时停止派发。高密级请求、外发和多轮不会命中 FAQ。候选分类器只做对照，不改变路由。</p></article></div>
+ <div id="security" data-title="数据治理" hidden><article><h2>数据密级与出站限制</h2><p id="guards"></p><p>PUBLIC 公开内容须额外通过外发授权。INTERNAL 仅在内网处理。CONFIDENTIAL 机密对话固定在私有主模型。RESTRICTED 请求拒绝执行。</p><p>分类器故障时禁止外发。会话和每分钟 Token 上限可在用户授权中调整。</p></article></div>
+ <div id="trace" data-title="路由追踪" hidden><article><div class="toolbar"><h2>最近 100 条决策</h2><label>实际去向 <select id="traceRole"><option value="">全部</option></select></label><button id="reloadTrace">刷新</button></div><p><span id="traceCount" role="status"></span>仅当前进程，独立于统计时间范围。耗时单位为毫秒，不记录正文。</p><div id="traceList" class="scroll"></div></article></div>
+diff --git a/web/admin.js b/web/admin.js
+index 7872478..fab1096 100644
+--- a/web/admin.js
++++ b/web/admin.js
+@@ -6,7 +6,31 @@ let keyTimer,keyEpoch=0,keyBusy=false
+ let current=null, timer, saving=false, dirty=false, generation=0, displayedRoutes
+ function message(text,bad=false){$('notice').textContent=text;$('notice').className=bad?'error':''}
+ function signedIn(ok){$('tagline').hidden=!ok;$('signin').hidden=ok;$('logout').hidden=!ok;$('console').hidden=!ok}
++function renderKV(m){
++ $('kvPanel').hidden=!m
++ $('kvRows').replaceChildren()
++ const f=m?.Feed
++ const status=$('kvStatus')
++ status.textContent=({unbound:'资产绑定不一致',invalid:'数据未通过校验',unavailable:'未收到快照',stale:'采样已过期'})[m?.State]||''
++ if(!f)return
++ const a=f.Asset
++ const parts=[[a.cluster_id,a.group_id,a.replica_id,a.model_revision,a.hardware_profile].join(' / '),new Date(f.Generated*1000).toLocaleString()]
++ for(const [key,value] of Object.entries(f.Gates||{})) parts.push(key+' · '+value)
++ const format=(v,suffix='')=>v==null?'—':Number(v.toFixed(6)).toLocaleString('zh-CN',{maximumFractionDigits:6})+suffix
++ for(const r of f.Rows||[]){
++  const tr=node('tr','')
++  const live=r.Variant==='observed'
++  if(live&&r.Pool===0)parts.push('会话池为零')
++  if(live&&r.Opportunity!=null)parts.push('估算可优化占比 '+format(r.Opportunity,'%'))
++  const label=live?'线上':r.Length+' · '+r.Variant+' / '+r.Baseline
++  for(const value of [label,r.Requests,format(r.Pool),format(r.Hit,'%'),format(r.Saving,'%'),format(live?r.Prefill:r.TTFT,' ms'),format(r.TPOT,' ms'),format(r.Throughput),format(r.Hours),format(r.Price,' '+r.Currency+' · '+r.rate_source)])tr.append(node('td',value))
++  $('kvRows').append(tr)
++ }
++ if(!f.Rows?.length)parts.push('暂无可用指标')
++ status.textContent=parts.join('　')
++}
+ function reset(){
++ renderKV(null)
+  diagnostics++
+  $('traceRole').replaceChildren(new Option('全部',''))
+  $('traceCount').textContent=''
+@@ -32,7 +56,7 @@ function render(d){
+  $('key'+name+'Box').hidden=!d.keyEnterprise
+  $('key'+name).required=!!d.keyEnterprise
+  }
+- const s=d.settings;renderManagement(d);renderRouter(d)
++ const s=d.settings;renderManagement(d);renderRouter(d);renderKV(d.kvShadow)
+  $('guards').textContent='V'+(d.release||'—')+' · '+(d.router?.slots?'分类并发 '+d.router.slots+' · 超时 '+d.router.timeout+' ms · '+(d.router.open?'已熔断':'可用'):'分类器未启用')
+  $('mode').textContent=(d.mode==='simulation'?'模拟网关':'真实模型')+' · '+(!d.ready?'服务异常':s.paused?'已暂停接收':'接收中')
+  $('mode').className=(!d.ready||s.paused)?'off':''

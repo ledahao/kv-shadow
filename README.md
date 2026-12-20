@@ -9,7 +9,7 @@
 报告以 **有效 Prefill 成本节省率** 和 **每百万有效 Token 推理成本** 为核心。L1 解释缓存命中，L2 比较配对实验的同步成本，L3 检查延迟与吞吐，L4 按整组时间与成功产出核算成本。费用和真实性能缺少证据时留空。
 
 - [指标、计费与质量约束](docs/evaluation.md)
-- [Ardelva Nexus 只读对接提案](docs/nexus.md)
+- [Ardelva Nexus 只读采集与导出](docs/nexus.md)
 - [当前实验数据和分长度回放](docs/results.md)
 - [四长槽优化与 32K、64K、128K 隔离 A/B](docs/long-ab.md)
 

@@ -1,6 +1,31 @@
-# Ardelva Nexus 对接提案
+# Ardelva Nexus 只读接入
 
-**已实现** KV Shadow 每次以原子文件替换方式写出 `nexus.json`，结构版本为 `kv-shadow.metrics.v1`。**待联调** Nexus 的真实接口、鉴权方式、资产标识和计费规则尚未核实。以下为建议契约，不假设已有 Nexus API。当前无出站上传、无新增监听端口，也没有下发推理参数的功能。
+KV Shadow 定时生成 `kv-shadow.metrics.v1`，独立长测通过后提供 `kv-shadow.long-ab.v1`。新增 [导出器](../kvshadow/nexus.py) 将两份数据投影为 `ardelva.kv.v1`，为 Ardelva Nexus 的管理员视图提供单组只读数据。网关接收端位于 `ledahao/aitoken-gateway` 的独立开发分支。未部署接收端时，文件只留在 Rank 0。
+
+### 网关版本
+
+[网关补丁](../integrations/nexus/aitoken-gateway.patch)对应 `ledahao/aitoken-gateway` 基准 `22bcbd6e49fbd4d1c3db2077f7fa86fe7d59a4d0`。仅在干净的网关开发副本应用一次。已有 `feat/kv-shadow-monitor` 提交的副本无需再次应用。
+
+```bash
+PATCH="$PWD/integrations/nexus/aitoken-gateway.patch"
+git -C "$NEXUS_SRC" apply --check "$PATCH"
+git -C "$NEXUS_SRC" apply "$PATCH"
+(cd "$NEXUS_SRC" && go test ./...)
+```
+
+应用后参阅网关 `docs/kv-shadow.md`。跨机环境使用独立只读采集身份与固定导出文件，部署方需要核实目标网关、绑定和传输路径。导出器单独运行时不会向外发送任何数据。
+
+### 快速验证
+
+```bash
+python3 -m kvshadow.p0 --log examples/synthetic.txt --table examples/workspace.txt --out run/demo
+python3 -m kvshadow.nexus --asset examples/nexus-asset.example.json.in \
+  --source run/demo/nexus.json --out run/export/feed.json
+```
+
+正式环境复制[资产模板](../examples/nexus-asset.example.json.in)到私有目录，填写唯一五元组。可选 `group_hour` 和三位大写 `currency`，仅在源端未提供价格且有整组小时数据时补算。每 120 秒执行第二条命令，按需加 `--long /path/to/long-test`。只投影允许字段，不输出原始请求、日志、会话标识或 Token ID。上游文件限制 256 KiB，输出为权限 0600 的原子替换文件。读入或校验失败时保留上一份。Nexus 依据源文件时间判定过期，重复导出不会刷新计时。
+
+网关配置 `ARDELVA_KV_FEED` 为受控本地镜像的绝对路径，`ARDELVA_KV_BINDING` 为五个标识按下述顺序用斜线拼接。每次只显示当前版本。仅管理端 GET `/admin/control` 读取，无新增业务端口。生产行没有配对节省率。长测 15 条记录按基线区分，不可加总。费率、资产登记与网关窗口关联仍须在实际控制面核实。未实现实时 SLO 联合判定。
 
 ## 1. 只读接入
 

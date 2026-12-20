@@ -10,6 +10,7 @@ from unittest.mock import patch
 from bench.fleet.long_measure import measure_long
 from kvshadow.capacity import estimate
 from kvshadow.long_ab import LENGTHS, PROFILES, TAIL, attach_evidence, evaluate, export, startup
+from kvshadow.nexus import collect, publish, read
 from kvshadow.pool import STATIC_BYTES, budget
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -111,6 +112,28 @@ class LongAB(unittest.TestCase):
         self.assertIsNone(payload["records"][0]["L4"]["cost_per_million_tokens"])
         self.assertNotIn('"ids"', json.dumps(payload))
         self.assertNotIn('"ranks"', json.dumps(payload))
+
+    def test_nexus_long_baselines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            publish(d / "gate.json", dict(state="complete", at=100))
+            publish(d / "nexus.json", export(evaluate(self.trials), 100))
+            asset = read(EXAMPLES / "nexus-asset.example.json.in")
+            feed = collect(
+                asset,
+                dict(
+                    schema="kv-shadow.metrics.v1",
+                    generated_utc="1970-01-01 00:01:40",
+                    records=[],
+                    gates={},
+                ),
+                d,
+                now=100,
+            )
+            self.assertEqual(len(feed["rows"]), 15)
+            pairs = [r for r in feed["rows"] if r["baseline"] == "zero1024"]
+            self.assertEqual([r["length"] for r in pairs], list(LENGTHS))
+            self.assertTrue(all(r["saving"] == 20 for r in pairs))
 
     def test_layout_and_zero_guard(self):
         for before, after in [

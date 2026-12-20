@@ -1,0 +1,7 @@
+{
+  "cluster_id": "test",
+  "group_id": "model",
+  "replica_id": "r0",
+  "model_revision": "v1",
+  "hardware_profile": "gb10"
+}
