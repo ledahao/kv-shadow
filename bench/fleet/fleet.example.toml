@@ -1,0 +1,12 @@
+# Use a fresh, private absolute path shared by convention (local storage on each host).
+workdir = "/srv/kv-experiment"
+engine_root = "/srv/dsgb10"
+fleet = "/srv/kv-experiment/test-fleet.conf"
+hosts = ["worker-a", "worker-b", "worker-c", "worker-d"]
+ssh = ["local", "worker-b", "worker-c", "worker-d"]
+ports = [8000, 8001, 8002, 8003, 8004, 8005, 9000, 18950]
+bootstrap_port = 18620
+control_sha256 = "REPLACE_ME"
+candidate_sha256 = "REPLACE_ME"
+# Append only the draft and tuning flags your build needs. Use a dedicated fleet file.
+extra_args = ["--draft-head4", "--draft-markov8", "--setenv", "DSGB10_REUSE_EXACT=1"]

@@ -1,0 +1,76 @@
+--- a/engine/model/prefill.cu
++++ b/engine/model/prefill.cu
+@@ -49,6 +49,20 @@
+   pf = std::make_unique<Prefill>();
+   Prefill& p = *pf;
+   const int M = std::max(opt.prefill_rows, kReplay), Q = q_rows(M), M4 = 4 * Q;  // CED replays 128 rows
++  // Same stream or rs_join before reuse. q overlaps index and output.
++  // No aliases with persistent topk arrays, Engram host staging or residuals.
++  const size_t qbytes = size_t(M)*kQ*sizeof(bf16);
++  const size_t keysbytes = sizeof(uint16_t)*std::max(size_t(kIdxBatch)*kstride,size_t(Q)*kPoolBlocks*8);
++  const size_t bkbytes = sizeof(uint16_t)*size_t(kIdxBatch)*kstride/8;
++  const size_t arena_bytes = std::max({qbytes+std::max(qbytes,keysbytes+bkbytes),
++    dsk::moe_prefill_workspace_bytes(M,kExperts),size_t(kRanks)*M*kEngramCols*kEngramRow});
++  auto arena = dalloc<uint8_t>(arena_bytes);
++  p.q = reinterpret_cast<bf16*>(arena);
++  p.o = reinterpret_cast<bf16*>(arena+qbytes);
++  p.keys = reinterpret_cast<uint16_t*>(arena+qbytes);
++  p.bkeys = reinterpret_cast<uint16_t*>(arena+qbytes+keysbytes);
++  p.moe_ws = arena;
++  p.e_gath = arena;
+   p.cap = M, p.Q = Q;
+   int mf = M;  // the largest chunk whose MoE fuses its combine: only those use ymoe and ysum
+   while (mf > 1 && !dsk::moe_prefill_fuses(mf)) --mf;
+@@ -71,8 +85,8 @@
+   p.qa = dalloc<bf16>((size_t)M4 * kQLora);
+   p.kvx = dalloc<bf16>((size_t)M4 * kHead);
+   p.qr = dalloc<bf16>((size_t)M * kQLora);
+-  p.q = dalloc<bf16>((size_t)M * kQ);
+-  p.o = dalloc<bf16>((size_t)M * kQ);
++
++
+   p.ckvf = dalloc<float>((size_t)M4 * kHead);
+   p.cscf = dalloc<float>((size_t)M4 * kHead);
+   p.rwts = dalloc<float>((size_t)M4 * kTopK);
+@@ -95,14 +109,14 @@
+   p.topk_mine = dalloc<int>((size_t)Q * kIdxTopk);
+   for (auto& t : p.topk) t = dalloc<int>((size_t)M4 * kIdxTopk);
+   p.pool = dalloc<int>((size_t)Q * kPoolBlocks);
+-  p.keys = dalloc<uint16_t>(std::max((size_t)kIdxBatch * kstride, (size_t)Q * kPoolBlocks * 8));
+-  p.bkeys = dalloc<uint16_t>((size_t)kIdxBatch * kstride / 8);
++
++
+   p.iqf = dalloc<uint8_t>((size_t)Q * kIdxHeads * 64);
+   p.iqsc = dalloc<uint32_t>((size_t)Q * kIdxHeads);
+   p.iqw = dalloc<float>((size_t)Q * kIdxHeads);
+   p.topkey = dalloc<uint16_t>((size_t)Q * kIdxTopk);
+   p.poolkey = dalloc<uint16_t>((size_t)Q * kPoolBlocks);
+-  p.moe_ws = dalloc<uint8_t>(dsk::moe_prefill_workspace_bytes(M, kExperts));
++
+   {
+     int lo = 0, hi = 0;
+     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+@@ -122,7 +136,7 @@
+     }
+   p.e_done = halloc<uint64_t>(4);
+   p.e_wait = halloc<uint64_t>(4);
+-  p.e_gath = dalloc<uint8_t>(kRanks * seg);
++
+   p.e_xq = dalloc<uint8_t>((size_t)Q * kEngramK);
+   p.e_xs = dalloc<uint8_t>((size_t)Q * kEngramK / 32);
+   p.e_kv = dalloc<bf16>((size_t)kRanks * Q * kEngramN);
+--- a/engine/model/prefill.h
++++ b/engine/model/prefill.h
+@@ -23,7 +23,11 @@
+ // stream x, the normed input y with its act_quant (yq, ys) and layer 20's attention mixes.
+ constexpr int kReplay = 128;
+ // The dense index scans' rows per batch (dsk::index_topk_p: a batch's keys are selected while in L2).
+-constexpr int kIdxBatch = 128;
++#ifndef KV_INDEX_ROWS
++#define KV_INDEX_ROWS 16
++#endif
++constexpr int kIdxBatch = KV_INDEX_ROWS;
++static_assert(kIdxBatch == 16 || kIdxBatch == 32 || kIdxBatch == 128);
+ constexpr size_t kCedX = 0, kCedY = kCedX + (size_t)kHcDim * 2, kCedYq = kCedY + (size_t)kDim * 2,
+                  kCedYs = kCedYq + kDim, kCedPre = kCedYs + kDim / 32, kCedPost = kCedPre + kHc * 4,
+                  kCedComb = kCedPost + kHc * 4, kCedRow = kCedComb + kHc * kHc * 4;

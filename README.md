@@ -1,0 +1,39 @@
+# Spark KV Shadow
+
+用 DeepSeek 推理引擎的 Rank 0 日志定位前缀复用失败，估算四个长上下文槽位下的 Session Pool 容量，并用独立实验比较 Prefill 工作区方案。
+
+**当前阶段为影子分析与实验验证。** 日志分析只读。元数据索引记录分片位置和状态，尚未实现跨引擎 KV Tensor 的存取或迁移。仓库没有接管业务请求的入口。
+
+## 三分钟复现
+
+从仓库根目录运行，使用 Python 3.11 或更高版本。以下两条命令只依赖标准库，无需 GPU、模型或生产日志。
+
+```bash
+python3 -m kvshadow.shadow examples/synthetic.txt
+python3 -m kvshadow.capacity examples/synthetic.txt --history examples/history.txt
+```
+
+第一条命令在 `run/report.json` 写入统计。示例共 3 条请求，2 条冷启动。第二条比较 7 档工作区。512 行方案的估算池容量是 1.077 GiB，每个 Rank 预留临时空间后，持久驻留预算约 0.827 GiB。示例使用合成请求，容量输入保留了实验的四节点内存条件。
+
+## 从现象到实验
+
+| 路径 | 回答的问题 | 入口 |
+| --- | --- | --- |
+| R1 请求分析 | 有公共前缀时，为何仍然从头计算？ | [shadow.py](kvshadow/shadow.py) |
+| R2 元数据索引 | 同一个块的所有分片是否都在？ | [catalog.py](kvshadow/catalog.py) · [vLLM 事件](kvshadow/vllm_events.py) |
+| R3 容量回放 | 四个 1M 槽位保持不变时，能给快照腾出多少空间？ | [capacity.py](kvshadow/capacity.py) · [引擎补丁](patches/) |
+| GPU 实验 | 缩小批次后 Top-K 是否一致？完整推理的首字延迟如何变化？ | [RTX 算子](bench/index/) · [GB10 四节点](bench/fleet/) |
+
+## 结果速览
+
+一次四节点启动中，两台设备的 CUDA 空闲内存低于 2 GiB 安全余量。引擎按最小可用额度分配，所有 Rank 的会话池都变成了 0。活跃会话仍能复用，但该运行周期的采样中没有请求留下窗口快照。
+
+保留 16 个槽位，其中 4 个支持 1,048,576 个位置。源码容量模型估算，复用临时缓冲区并将索引批次改为 16 行后，2,048 行和 512 行 Prefill 分别可腾出 1,787 和 2,075 MiB。**完整引擎 A/B 尚无实测结论**。减小分块可能增加长请求首字延迟。
+
+- [实验记录及估算边界](docs/results.md)
+- [采样、事件协议与扩展方式](docs/architecture.md)
+- [引擎补丁、构建和隔离 A/B](docs/experiments.md)
+
+## 仓库范围
+
+代码由集群实验脚本整理而来。设备清单、工作目录、测试二进制和运行参数由部署方提供。样例不包含业务文本、真实会话标识、认证信息或模型文件。引擎补丁和 CUDA 基准依赖独立取得的 dsgb10 源码。发布范围和第三方源码的再分发权尚待仓库所有者确认。

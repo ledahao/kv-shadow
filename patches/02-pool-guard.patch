@@ -1,0 +1,19 @@
+--- a/engine/server/main.cpp
++++ b/engine/server/main.cpp
+@@ -735,6 +735,16 @@
+     ring.allgather_host(mine, all, sizeof mine);
+     uint64_t pool = (uint64_t)(a.session_gib * gib);
+     for (const auto& r : all) pool = std::min(pool, r[2]);
++    // Isolated candidates only. All ranks receive the same offers and make the same decision.
++#ifdef SPARK_KV_MIN_POOL_MIB
++    if (pool < (uint64_t(SPARK_KV_MIN_POOL_MIB) << 20)) {
++      if (a.rank == 0)
++        for (int i = 0; i < comm::kRanks; ++i)
++          std::fprintf(stderr, "kv-check rank=%d free=%llu available=%llu offer=%llu\n", i,
++                       (unsigned long long)all[i][0], (unsigned long long)all[i][1], (unsigned long long)all[i][2]);
++      die("shadow candidate rejected: session pool below target");
++    }
++#endif
+     m.state_reserve(pool);
+     if (a.rank == 0) {
+       std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "

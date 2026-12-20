@@ -1,0 +1,33 @@
+--- a/engine/server/serve.cpp
++++ b/engine/server/serve.cpp
+@@ -447,6 +447,22 @@
+ // client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
+ // the multiples coarsen, so a snapshot dropped once is never wanted again.
+ bool keep_snap(int s, int E, int every) {
++  // Shadow candidate. Keep at most four existing aligned checkpoints.
++  // No new command entries. choose() still checks exact LCP and CED.
++  static const auto anchors = [] {
++    std::vector<int> v;
++    if (const char* env = getenv("DSGB10_KV_ANCHORS")) {
++      while (*env && v.size() < 4) {
++        char* end = nullptr;
++        const long x = strtol(env, &end, 10);
++        if (end == env || x < 128 || x > 1048576 || (*end && *end != ',')) return std::vector<int>{};
++        v.push_back((int)x);
++        env = *end ? end + 1 : end;
++      }
++    }
++    return v;
++  }();
++  if (s <= E && s % every == 0 && std::find(anchors.begin(), anchors.end(), s) != anchors.end()) return true;
+   const int64_t d = (int64_t)E - s, dense = 8ll * every;
+   if (d < dense) return true;
+   int64_t g = 2ll * every;
+@@ -1706,6 +1722,7 @@
+   // one holds ~0.25 GiB); a request that needs more evicts in the store (model.h state_reserve)
+   const size_t cap = std::min(o.budget, m.state_capacity()), room = std::max<size_t>(256ull << 20, cap / 16);
+   const size_t budget = cap > room ? cap - room : 0;
++  if (!budget) std::fprintf(stderr, "kv: no session retention budget, capacity=%zu reserve=%zu; check rank offers before enabling anchors\n", cap, room);
+   hi.max_sessions = (uint32_t)std::max<size_t>(1, budget / (64ull << 20));
+   hi.name_len = (uint32_t)o.name.size();
+   Io io(o.socket, Frame(fe::kHelloEngine).add(&hi).add(o.name.data(), o.name.size()).take());
