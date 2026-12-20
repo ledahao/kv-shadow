@@ -27,6 +27,8 @@ python3 -m kvshadow.nexus --asset examples/nexus-asset.example.json.in \
 
 仅在 Dashboard 展示进程配置 `ARDELVA_KV_FEED` 为受控本地镜像的绝对路径，`ARDELVA_KV_BINDING` 为五个标识按下述顺序用斜线拼接。每次只显示当前版本。仅管理端 GET `/admin/control` 读取，无新增业务端口。生产行没有配对节省率。长测 15 条记录按基线区分，不可加总。费率、资产登记与网关窗口关联仍须在实际控制面核实。未实现实时 SLO 联合判定。
 
+新版增加[四 Rank 两级监控](fleet-monitor.md)。下方旧版补丁仅覆盖 v1，部署 v2 时使用最新网关 main。
+
 ## 1. 只读接入
 
 ```mermaid

@@ -1,0 +1,8 @@
+{
+  "root": "/srv/kv-nodes",
+  "log": "/srv/engine/logs/rank.{rank}.log",
+  "hosts": ["worker-a","worker-b","worker-c","worker-d"],
+  "ssh": ["local","worker-b","worker-c","worker-d"],
+  "labels": ["node-a","node-b","node-c","node-d"],
+  "asset": {"cluster_id":"test","group_id":"model","replica_id":"r0","model_revision":"v1","hardware_profile":"gb10"}
+}
