@@ -48,7 +48,7 @@ def replay(rows, b):
     return [hit, tok]
 
 
-def estimate(log, table, rows, *, shared_static=False):
+def estimate(log, table, rows, *, shared_static=False, local_engram=False):
     with log.open() as f:
         slots = baseline = False
         for line in f:
@@ -67,7 +67,9 @@ def estimate(log, table, rows, *, shared_static=False):
         raise ValueError("Patch 04 requires a four-long-slot 8192-row reference startup")
     header = parse_header(line)
     result = []
-    for candidate, cap, low in capacities(header, table, shared_static=shared_static):
+    for candidate, cap, low in capacities(
+        header, table, shared_static=shared_static, local_engram=local_engram
+    ):
         candidate["snapshot_resident_proxy"] = replay(rows, budget(cap) * 1024)
         candidate["snapshot_resident_under_pressure"] = replay(rows, budget(low) * 1024)
         result.append(candidate)
@@ -75,6 +77,10 @@ def estimate(log, table, rows, *, shared_static=False):
     return dict(
         observed_pool_GiB=actual,
         shared_static=shared_static,
+        local_engram=local_engram,
+        stress_safe_rows=max(
+            (e["chunk"] for e in result if e["pool_with_512MiB_pressure"] > 1), default=None
+        ),
         trace_size=len(rows),
         observed_snapshots=sum(r[4] == "snapshot" for r in rows),
         estimates=result,
@@ -89,10 +95,18 @@ def main():
     p.add_argument(
         "--shared-static", action="store_true", help="Model patch 04 on 1M DSpark, four long slots"
     )
+    p.add_argument("--local-engram", action="store_true", help="Apply patch 05 on top of 04")
     a = p.parse_args()
     print(
         json.dumps(
-            estimate(a.log, a.table, trace(a.history), shared_static=a.shared_static), indent=2
+            estimate(
+                a.log,
+                a.table,
+                trace(a.history),
+                shared_static=a.shared_static,
+                local_engram=a.local_engram,
+            ),
+            indent=2,
         )
     )
 

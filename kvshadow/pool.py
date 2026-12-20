@@ -49,7 +49,13 @@ LOCAL_PROJECTION_BYTES = 40 * (5120 * 2048 + (5120 // 32) * (2048 // 32))
 STATIC_BYTES = ROPE_BYTES + LOCAL_PROJECTION_BYTES
 
 
-def capacities(header, table, *, shared_static=False):
+ENGRAM_LOCAL_BYTES = 2 * (6400 * 6144 + 200 * 192)
+
+
+def capacities(header, table, *, shared_static=False, local_engram=False):
+    if local_engram and (not shared_static or header["cache"] != 4):
+        raise ValueError("Patch 05 requires patch 04 and the 4 GiB Engram profile")
+    extra = (STATIC_BYTES if shared_static else 0) + (ENGRAM_LOCAL_BYTES if local_engram else 0)
     lines = Path(table).read_text().splitlines()
     sizes = [tuple(map(int, line.split())) for line in lines[1:] if line.strip()]
     if (
@@ -60,7 +66,7 @@ def capacities(header, table, *, shared_static=False):
         raise ValueError("Expected four ranks and six-column 16/32-row workspace data")
     baseline = next(r[5] for r in sizes if r[4] == 8192)
     for batch, used, _, _, chunk, _ in sizes:
-        gain = (baseline - used + (STATIC_BYTES if shared_static else 0)) / (1 << 30)
+        gain = (baseline - used + extra) / (1 << 30)
         cap = ceiling(header, gain)
         stressed = ceiling(header, gain, 0.5)
         candidate = dict(

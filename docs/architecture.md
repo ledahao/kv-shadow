@@ -55,7 +55,7 @@ python3 -m kvshadow.catalog
 python3 -m kvshadow.replay
 ```
 
-每个 Unix Socket 连接接收一行 JSON，返回 `shadow_tokens`。接口面向受信本机调用者。存储路径为 `run/catalog.db` 和 `run/metadata.sock`。索引限制 50,000 条分片记录，查询只计入过去一小时内写入的记录。服务异常退出后，先确认没有其他实例使用该套接字，再移除遗留套接字。
+每个 Unix Socket 连接接收一行 JSON，返回 `shadow_tokens`。接口面向受信本机调用者。存储路径为 `run/catalog.db` 和 `run/metadata.sock`。索引限制 50,000 个逻辑块，每块保存分片位图及各自的秒级时间戳。单写者串行处理，单行最多 4 MiB，单批最多 65,536 个哈希。升级时旧 blocks 表保留但不读取，需从新代次重新采集。索引按最近写入淘汰，查询只计入过去一小时内写入的记录。服务异常退出后，先确认没有其他实例使用该套接字，再移除遗留套接字。
 
 - `store` 以父哈希和有序块哈希登记链。`drop` 删除指定分片，`clear` 清空该命名空间内的一个 Rank。
 - `lookup` 从给定父块起逐块匹配，遇到父链不符、过期或缺失任一 Rank 即停止。对多个 KV 组逐组检查，业务方须取全部必要组共同支持的长度。

@@ -1,0 +1,45 @@
+--- a/engine/model/prefill.cu
++++ b/engine/model/prefill.cu
+@@ -169,7 +169,9 @@
+-    if (engram_layer(L) && store) g.ewkv = dalloc<uint8_t>(kRanks * ewb), g.eskv = dalloc<uint8_t>(kRanks * esb);
++    if (engram_layer(L) && store) g.ewkv = dalloc<uint8_t>((kRanks-1) * ewb), g.eskv = dalloc<uint8_t>((kRanks-1) * esb);
+   }
+   // Keep only other ranks' shards. Preserve the six-way collective and rank order.
+   constexpr size_t wb = (size_t)kDim * kOPart, sb_bytes = wb / (32 * 32);
+   static_assert(kDim % 32 == 0 && kOPart % 32 == 0);
+-  auto* all_wob = dalloc<uint8_t>(kRanks * wb);
+-  auto* all_sob = dalloc<uint8_t>(kRanks * sb_bytes);
++  // Both collectives and their copies are ordered on st.
++  static_assert(kEngramN % 32 == 0 && kEngramK % 32 == 0);
++  auto* all_wob = dalloc<uint8_t>(kRanks * (store && ewb > wb ? ewb : wb));
++  auto* all_sob = dalloc<uint8_t>(kRanks * (store && esb > sb_bytes ? esb : sb_bytes));
+@@ -203,3 +205,9 @@
+-      const comm::AgSeg ge[2] = {{w.e_wkv, g.ewkv, ewb}, {w.e_skv, g.eskv, esb}};
++      const comm::AgSeg ge[2] = {{w.e_wkv, all_wob, ewb}, {w.e_skv, all_sob, esb}};
+       comm::allgather_multi(ch, ge, 2, st);
++      for (int k = 0; k < kRanks; ++k) {
++        if (k == rank) continue;
++        const int peer = k - (k > rank);
++        CUDA_CHECK(cudaMemcpyAsync(g.ewkv + peer * ewb, all_wob + k * ewb, ewb, cudaMemcpyDeviceToDevice, st));
++        CUDA_CHECK(cudaMemcpyAsync(g.eskv + peer * esb, all_sob + k * esb, esb, cudaMemcpyDeviceToDevice, st));
++      }
+     }
+@@ -351,2 +359,7 @@
+-  for (int r = 0; r < kRanks; ++r) seg[r] = {g.ewkv + r * wb, g.eskv + r * sb, p.e_kv + (size_t)r * p.Q * kEngramN, kEngramN};
++  for (int r = 0; r < kRanks; ++r) {
++    const int peer = r - (r > rank);
++    seg[r] = {r == rank ? w.e_wkv : g.ewkv + peer * wb,
++              r == rank ? w.e_skv : g.eskv + peer * sb,
++              p.e_kv + (size_t)r * p.Q * kEngramN, kEngramN};
++  }
+   dsk::gemm_fp8_p(p.e_xq, p.e_xs, n, seg, kRanks, kEngramK, st);
+--- a/engine/server/main.cpp
++++ b/engine/server/main.cpp
+@@ -748,2 +748,7 @@
+     m.state_reserve(pool);
++    // Dedicated 0/1 GiB paired trials. Check allocated bytes before rounding for logs.
++    if (a.session_gib == 1 && m.state_capacity() != (uint64_t(1) << 30))
++      die("shadow candidate rejected: exact one GiB pool required");
++    if (a.rank == 0)
++      std::printf("kv-shadow: pool_bytes=%llu\n", (unsigned long long)m.state_capacity());
+     if (a.rank == 0) {
