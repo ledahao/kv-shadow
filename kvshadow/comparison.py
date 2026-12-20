@@ -24,9 +24,14 @@ def fleet_ab(trials, rate=None, currency=None):
     protocols = {trials[k].get("protocol") for k in ("control", "compact2048", "compact512")}
     if protocols not in ({None}, {"fork-10864-seed623-v2"}):
         raise ValueError("Mixed or unsupported protocols")
-    measured = protocols != {None}
+    return compare_arms(
+        trials, ("control", "compact2048", "compact512"), 10864, protocols != {None}, rate, currency
+    )
+
+
+def compare_arms(trials, names, length, measured, rate=None, currency=None):
     result = {}
-    for name in ("control", "compact2048", "compact512"):
+    for name in names:
         arm = trials[name]
         req = arm["requests"]
         if len(req) != 9:
@@ -39,7 +44,7 @@ def fleet_ab(trials, rate=None, currency=None):
                 or not all(type(x) is int and x >= 0 for x in r["ids"])
             ):
                 raise ValueError("invalid generation")
-            if type(r["cached"]) is not int or not 0 <= r["cached"] <= 10864:
+            if type(r["cached"]) is not int or not 0 <= r["cached"] <= length:
                 raise ValueError("invalid cached")
             for k in ("t_first", "decode_us", "prefill_us"):
                 metric(r[k])
@@ -84,7 +89,9 @@ def fleet_ab(trials, rate=None, currency=None):
         result[name] = dict(
             pool_GiB=metric(arm["pool"]),
             groups=arms,
-            metrics=paired(req, trials["control"]["requests"], rate, currency, measured),
+            metrics=paired(
+                req, trials["control"]["requests"], rate, currency, measured, length=length
+            ),
             observed_fork_reuse=bool(arms["fork"]["cached_tokens"]),
         )
         for label in arms:

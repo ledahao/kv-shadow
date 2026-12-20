@@ -4,9 +4,16 @@ engine_root = "/srv/dsgb10"
 fleet = "/srv/kv-experiment/test-fleet.conf"
 hosts = ["worker-a", "worker-b", "worker-c", "worker-d"]
 ssh = ["local", "worker-b", "worker-c", "worker-d"]
-ports = [8000, 8001, 8002, 8003, 8004, 8005, 9000, 18950]
+ports = [8000, 8001, 8002, 8003, 8004, 8005, 9000, 9001, 9002, 18950]
 bootstrap_port = 18620
 control_sha256 = "REPLACE_ME"
 candidate_sha256 = "REPLACE_ME"
 # Append only the draft and tuning flags your build needs. Use a dedicated fleet file.
 extra_args = ["--draft-head4", "--draft-markov8", "--setenv", "DSGB10_REUSE_EXACT=1"]
+
+# Uncomment only in a fresh long-test directory.
+# protocol = "long-v3"
+# short_workdir = "/srv/kv-experiment-short"
+# fleet_sha256 = "REPLACE_ME"
+# group_rate = 12.3  # Example whole-group rate per hour. Omit if unknown.
+# currency = "CNY"

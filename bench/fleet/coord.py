@@ -1,4 +1,5 @@
 import concurrent.futures as cf
+import fcntl
 import json
 import os
 import re
@@ -15,15 +16,34 @@ from settings import config, root
 os.umask(0o077)
 if root.resolve() != Path.cwd() or os.environ.get("KV_RUN_FLEET") != "1":
     raise SystemExit("Run from the dedicated workdir with KV_RUN_FLEET=1")
-if Path("trials.json").exists():
+long_run = config.get("protocol") == "long-v3"
+if long_run:
+    if os.environ.get("KV_RUN_LONG") != "1":
+        raise SystemExit("Long workloads require KV_RUN_LONG=1")
+    from long_measure import measure_long
+
+    from kvshadow.comparison import compare
+    from kvshadow.long_ab import PROFILES, evaluate, export, validate_arm
+
+    prerequisite = Path(config["short_workdir"])
+    if not prerequisite.is_absolute() or prerequisite.resolve() == root.resolve():
+        raise SystemExit("Expected a separate short run")
+lock = open("coordinator.lock", "a")
+fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+if any(Path(f).exists() for f in ("trials.json", "summary.json", "nexus.json")):
     raise SystemExit("Archive the previous experiment first")
 sys.path.insert(0, str(Path(config["engine_root"]) / "engine/server/tests"))
 from serve_test import Engine  # noqa: E402
 
 
+def publish(name, data):
+    tmp = Path(name + ".tmp")
+    tmp.write_text(json.dumps(data, allow_nan=False, indent=2))
+    tmp.replace(name + ".json")
+
+
 def state(s, **kw):
-    Path("gate.tmp").write_text(json.dumps(dict(state=s, at=time.time(), **kw)))
-    os.replace("gate.tmp", "gate.json")
+    publish("gate", dict(state=s, at=time.time(), **kw))
 
 
 def node(i, *args):
@@ -59,7 +79,7 @@ def free():
         return all(list(pool.map(check, [1, 2, 3])))
 
 
-def trial(tag, rows, sha):
+def trial(tag, rows, sha, reference):
     if not free():
         raise RuntimeError("fleet busy")
     sock = root / (tag + ".sock")
@@ -75,11 +95,21 @@ def trial(tag, rows, sha):
             if sock.exists():
                 break
             time.sleep(1)
-        socket.setdefaulttimeout(30)
+        else:
+            raise TimeoutError("Engine socket never appeared")
+        socket.setdefaulttimeout(240 if long_run else 30)
         e = Engine(str(sock))
-        assert e.max_ctx == 1048576
-        measured = measure(e)
-        e.s.close()
+        try:
+            assert e.max_ctx == 1048576
+            if long_run:
+
+                def progress(n, rid):
+                    state("testing", profile=tag, prompt_tokens=n, request=rid)
+
+                return measure_long(e, tag, root / (tag + ".log"), progress, reference)
+            measured = measure(e)
+        finally:
+            e.s.close()
         log = Path(tag + ".log").read_text(errors="replace")
         pool = re.search(r"session store: ([0-9.]+) GiB", log)
         assert pool
@@ -99,7 +129,11 @@ def main():
     since = None
     while True:
         try:
-            if free():
+            prior = compare(prerequisite, "fleet")["state"] if long_run else "complete"
+            if prior != "complete":
+                since = None
+                state("waiting", short_run=prior)
+            elif free():
                 now = time.monotonic()
                 if since is None:
                     since = now
@@ -114,15 +148,27 @@ def main():
             state("blocked", error=type(exc).__name__)
         time.sleep(60)
     result = {}
-    for tag, rows in [("control", 8192), ("compact2048", 2048), ("compact512", 512)]:
+    profiles = (
+        [(k, v[0]) for k, v in PROFILES.items()]
+        if long_run
+        else [("control", 8192), ("compact2048", 2048), ("compact512", 512)]
+    )
+    for tag, rows in profiles:
         state("testing", profile=tag)
         sha = config["control_sha256" if tag == "control" else "candidate_sha256"]
-        result[tag] = trial(tag, rows, sha)
-        Path("trials.json").write_text(json.dumps(result, indent=2))
+        reference = result.get("control", {}).get("requests")
+        result[tag] = trial(tag, rows, sha, reference)
+        publish("trials", result)
+        if long_run:
+            validate_arm(tag, result[tag])
         assert [v["ids"] for v in result[tag]["requests"]] == [
             v["ids"] for v in result["control"]["requests"]
         ]
         time.sleep(12)
+    if long_run:
+        report = evaluate(result, config.get("group_rate"), config.get("currency"))
+        publish("summary", report)
+        publish("nexus", export(report, time.time()))
     state("complete")
 
 

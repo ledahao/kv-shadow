@@ -1,0 +1,70 @@
+--- a/engine/model/model.cu
++++ b/engine/model/model.cu
+@@ -249,4 +249,5 @@
+-  rope_plain = dalloc<float2>((size_t)opt.max_ctx * 32);
++  // Plain RoPE also covers the draft lookahead. YaRN has a different frequency schedule.
++  rope_plain = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
+   rope_yarn = dalloc<float2>((size_t)opt.max_ctx * 32);
+-  attn::rope_table_build(rope_plain, opt.max_ctx, false, st);
++  attn::rope_table_build(rope_plain, opt.max_ctx + 8, false, st);
+   attn::rope_table_build(rope_yarn, opt.max_ctx, true, st);
+--- a/engine/model/spec.cu
++++ b/engine/model/spec.cu
+@@ -660,3 +660,3 @@
+   for (void* p : whole) cudaFree(p);
+-  cudaFree(rope);
++  // rope is borrowed from the model.
+   cudaFree(mh);
+@@ -688,4 +688,3 @@
+   if (sc) sp.comm->set_pf(sc);  // DSGB10_L2PF "d:" budgets (default: nothing launched)
+-  sp.rope = dalloc<float2>((size_t)(opt.max_ctx + 8) * 32);
+-  attn::rope_table_build(sp.rope, opt.max_ctx + 8, false, st);
++  sp.rope = rope_plain;
+   // the drafter's mHC projections and router rows whole on every rank (dspark.h BlockW): 9 collectives fewer
+--- a/engine/model/prefill.cu
++++ b/engine/model/prefill.cu
+@@ -162,10 +162,15 @@
+     g.skv = dalloc<uint8_t>((size_t)kHead / 32 * (kDim / 32));
+-    g.wob = dalloc<uint8_t>((size_t)kRanks * kDim * kOPart);
+-    g.sob = dalloc<uint8_t>((size_t)kRanks * (kDim / 32) * (kOPart / 32));
++    g.wob = dalloc<uint8_t>((size_t)(kRanks - 1) * kDim * kOPart);
++    g.sob = dalloc<uint8_t>((size_t)(kRanks - 1) * (kDim / 32) * (kOPart / 32));
+     if (kv_src(L)) {
+       g.ckv = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+       if (w.c_wgate) g.cgate = dalloc<uint8_t>((size_t)kHead * kDim * 2);
+     }
+     if (engram_layer(L) && store) g.ewkv = dalloc<uint8_t>(kRanks * ewb), g.eskv = dalloc<uint8_t>(kRanks * esb);
+   }
++  // Keep only other ranks' shards. Preserve the six-way collective and rank order.
++  constexpr size_t wb = (size_t)kDim * kOPart, sb_bytes = wb / (32 * 32);
++  static_assert(kDim % 32 == 0 && kOPart % 32 == 0);
++  auto* all_wob = dalloc<uint8_t>(kRanks * wb);
++  auto* all_sob = dalloc<uint8_t>(kRanks * sb_bytes);
+   if (ring) ring->barrier();
+@@ -179,5 +179,11 @@
+                                {w.skv, g.skv, (size_t)kKvPart / 32 * (kDim / 32)},
+-                               {w.wob, g.wob, (size_t)kDim * kOPart},
+-                               {w.sob, g.sob, (size_t)(kDim / 32) * (kOPart / 32)}};
++                               {w.wob, all_wob, (size_t)kDim * kOPart},
++                               {w.sob, all_sob, (size_t)(kDim / 32) * (kOPart / 32)}};
+     comm::allgather_multi(ch, ga, 6, st);
++    for (int k = 0; k < kRanks; ++k) {
++      if (k == rank) continue;
++      const int peer = k - (k > rank);
++      CUDA_CHECK(cudaMemcpyAsync(g.wob + peer * wb, all_wob + k * wb, wb, cudaMemcpyDeviceToDevice, st));
++      CUDA_CHECK(cudaMemcpyAsync(g.sob + peer * sb_bytes, all_sob + k * sb_bytes, sb_bytes, cudaMemcpyDeviceToDevice, st));
++    }
+     if (kv_src(L)) {  // this rank's 128 rows of each compressor matrix, gathered, then tiled
+@@ -196,3 +196,5 @@
+   sync();
+   CUDA_CHECK(cudaFree(tmp));
++  CUDA_CHECK(cudaFree(all_wob));
++  CUDA_CHECK(cudaFree(all_sob));
+   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
+@@ -513,3 +513,5 @@
+   auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
+-    const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
++    const int peer = k - (k > rank);
++    const dsk::Fp8Seg seg{k == rank ? w.wob : g.wob + (size_t)peer * kDim * kOPart,
++                          k == rank ? w.sob : g.sob + (size_t)peer * (kDim / 32) * (kOPart / 32),
+                           p.part + (size_t)k * Q * kDim, kDim};

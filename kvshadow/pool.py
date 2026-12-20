@@ -42,7 +42,14 @@ def ceiling(header, device_gain=0, pressure=0):
     return min(header["limit"], *(r["offer"] for r in offers(header, device_gain, pressure)))
 
 
-def capacities(header, table):
+# Supplement to patch 03 for this engine only. Main RoPE grows by the
+# same eight lookahead rows previously allocated by the draft.
+ROPE_BYTES = 1048576 * 32 * 8
+LOCAL_PROJECTION_BYTES = 40 * (5120 * 2048 + (5120 // 32) * (2048 // 32))
+STATIC_BYTES = ROPE_BYTES + LOCAL_PROJECTION_BYTES
+
+
+def capacities(header, table, *, shared_static=False):
     lines = Path(table).read_text().splitlines()
     sizes = [tuple(map(int, line.split())) for line in lines[1:] if line.strip()]
     if (
@@ -53,7 +60,7 @@ def capacities(header, table):
         raise ValueError("Expected four ranks and six-column 16/32-row workspace data")
     baseline = next(r[5] for r in sizes if r[4] == 8192)
     for batch, used, _, _, chunk, _ in sizes:
-        gain = (baseline - used) / (1 << 30)
+        gain = (baseline - used + (STATIC_BYTES if shared_static else 0)) / (1 << 30)
         cap = ceiling(header, gain)
         stressed = ceiling(header, gain, 0.5)
         candidate = dict(
@@ -63,6 +70,7 @@ def capacities(header, table):
             saved_MiB=round(gain * 1024, 1),
             pool=round(cap, 3),
             budget=round(budget(cap), 3),
+            budget_with_512MiB_pressure=round(budget(stressed), 3),
             pool_with_512MiB_pressure=round(stressed, 3),
         )
         # Keep full precision until after the LRU byte comparisons.

@@ -16,30 +16,34 @@ def measure(engine):
         fork = original.copy()
         fork[-36:] = [503] * 36
         for j, (prompt, base) in enumerate([(original, 0), (fork, 10 * i + 1), (fork, 0)]):
-            started = time.perf_counter_ns()
-            response = engine.run(10 * i + j + 1, prompt, max_new=8, base=base)
-            elapsed_ns = time.perf_counter_ns() - started
-            if (
-                response["error"]
-                or response["reason"] not in ("stop", "length")
-                or response["prompt"] != len(prompt)
-                or not 1 <= len(response["ids"]) <= 8
-                or response["completion"] != len(response["ids"])
-            ):
-                raise ValueError("Unsuccessful or incomplete response")
-            result = {
-                k: response[k]
-                for k in (
-                    "ids",
-                    "cached",
-                    "t_first",
-                    "prefill_us",
-                    "decode_us",
-                    "queue_us",
-                    "reason",
-                )
-            }
-            results.append(dict(result, wall_ns=elapsed_ns))
+            results.append(timed_request(engine, 10 * i + j + 1, prompt, base))
         if results[-1]["ids"] != results[-2]["ids"]:
             raise ValueError("Different fork and cold outputs")
     return dict(protocol=PROTOCOL, requests=results)
+
+
+def timed_request(engine, session, prompt, base):
+    started = time.perf_counter_ns()
+    response = engine.run(session, prompt, max_new=8, base=base)
+    elapsed_ns = time.perf_counter_ns() - started
+    if (
+        response["error"]
+        or response["reason"] not in ("stop", "length")
+        or response["prompt"] != len(prompt)
+        or not 1 <= len(response["ids"]) <= 8
+        or response["completion"] != len(response["ids"])
+    ):
+        raise ValueError("Unsuccessful or incomplete response")
+    result = {
+        k: response[k]
+        for k in (
+            "ids",
+            "cached",
+            "t_first",
+            "prefill_us",
+            "decode_us",
+            "queue_us",
+            "reason",
+        )
+    }
+    return dict(result, wall_ns=elapsed_ns)

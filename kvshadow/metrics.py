@@ -139,9 +139,9 @@ def observed(c, usage):
     )
 
 
-def paired(requests, baseline, rate, currency, measured):
+def paired(requests, baseline, rate, currency, measured, *, length=10864):
     """Serialized client time minus in-engine decode, never summed across concurrent work."""
-    tokens = len(requests) * 10864
+    tokens = len(requests) * length
     generated = sum(len(r["ids"]) for r in requests)
 
     def prefill_ns(rows):

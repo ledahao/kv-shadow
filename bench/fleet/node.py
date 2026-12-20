@@ -12,7 +12,7 @@ rank = int(sys.argv[1])
 os.chdir(Path(__file__).resolve().parent)
 from settings import config, root  # noqa: E402
 
-if root.resolve() != Path.cwd():
+if not 0 <= rank < 4 or root.resolve() != Path.cwd():
     raise SystemExit("workdir mismatch")
 
 
@@ -29,9 +29,16 @@ def ready(pid=None):
     procs = query("nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits").split()
     if any(p != str(pid) for p in procs):
         return False
+    if any(
+        line.split(maxsplit=1)[1] == "dsgb10_rank" and line.split()[0] != str(pid)
+        for line in query("ps", "-eo", "pid=,comm=").splitlines()
+        if line.strip()
+    ):
+        return False
     if pid is None:
-        if (":" + str(config["bootstrap_port"]) + " ") in listen or "dsgb10_rank" in query(
-            "ps", "-eo", "comm="
+        if any(
+            f":{port} " in listen
+            for port in (config["bootstrap_port"], config["bootstrap_port"] + 1)
         ):
             return False
         avail = int(
@@ -46,7 +53,17 @@ if sys.argv[2] == "check":
     print("free" if ready() else "busy")
     sys.exit()
 tag, rows, sha = sys.argv[2:]
-assert tag in ("control", "compact2048", "compact512")
+long_run = config.get("protocol") == "long-v3"
+extra = []
+if long_run:
+    from kvshadow.long_ab import PROFILES
+
+    expected, cap = PROFILES[tag]
+    if rows != str(expected):
+        raise SystemExit("Wrong prefill rows")
+    extra = ["--session-gib", str(cap)]
+elif {"control": "8192", "compact2048": "2048", "compact512": "512"}.get(tag) != rows:
+    raise SystemExit("Unknown arm")
 name = "control" if tag == "control" else "candidate"
 binary = root / name
 if sha != config[name + "_sha256"] or hashlib.sha256(binary.read_bytes()).hexdigest() != sha:
@@ -57,32 +74,36 @@ if not ready():
     raise SystemExit("host busy")
 args = ["--max-ctx", "1048576", "--slots", "16", "--big-slots", "4"] + config["extra_args"]
 sock = root / (tag + ".sock")
-assert not sock.exists()
-cmd = [
-    str(binary),
-    "--rank",
-    str(rank),
-    "--mode",
-    "serve",
-    "--fleet",
-    config["fleet"],
-    "--socket",
-    str(sock),
-    "--disk-dir",
-    str(root),
-    "--disk-tag",
-    tag,
-    "--disk-gib",
-    "0",
-    "--keep-gib",
-    "0",
-    "--prefill-rows",
-    rows,
-] + args
+assert not sock.exists() and not sock.is_symlink()
+cmd = (
+    [
+        str(binary),
+        "--rank",
+        str(rank),
+        "--mode",
+        "serve",
+        "--fleet",
+        config["fleet"],
+        "--socket",
+        str(sock),
+        "--disk-dir",
+        str(root),
+        "--disk-tag",
+        tag,
+        "--disk-gib",
+        "0",
+        "--keep-gib",
+        "0",
+        "--prefill-rows",
+        rows,
+    ]
+    + extra
+    + args
+)
 with open(root / (tag + ".log"), "w") as out:
     p = sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, stdin=sp.DEVNULL)
     try:
-        deadline = time.monotonic() + 210
+        deadline = time.monotonic() + (2100 if long_run else 210)
         import select
 
         while p.poll() is None and time.monotonic() < deadline:

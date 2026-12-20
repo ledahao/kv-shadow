@@ -48,18 +48,33 @@ def replay(rows, b):
     return [hit, tok]
 
 
-def estimate(log, table, rows):
+def estimate(log, table, rows, *, shared_static=False):
     with log.open() as f:
-        line = next((row for row in f if row.startswith("session store:")), "")
+        slots = baseline = False
+        for line in f:
+            if line.startswith("model: ") and "session slots" in line:
+                slots = line.startswith(
+                    "model: 16 session slots, 4 of 1048576 positions and 12 of 131072 ("
+                )
+                baseline = False
+            if "prefill buffers and gathered weights for " in line:
+                baseline = "for 8192-row chunks:" in line
+            if line.startswith("session store:"):
+                break
+        else:
+            raise ValueError("Missing session store header")
+    if shared_static and not (slots and baseline):
+        raise ValueError("Patch 04 requires a four-long-slot 8192-row reference startup")
     header = parse_header(line)
     result = []
-    for candidate, cap, low in capacities(header, table):
+    for candidate, cap, low in capacities(header, table, shared_static=shared_static):
         candidate["snapshot_resident_proxy"] = replay(rows, budget(cap) * 1024)
         candidate["snapshot_resident_under_pressure"] = replay(rows, budget(low) * 1024)
         result.append(candidate)
     actual = header["actual"]
     return dict(
         observed_pool_GiB=actual,
+        shared_static=shared_static,
         trace_size=len(rows),
         observed_snapshots=sum(r[4] == "snapshot" for r in rows),
         estimates=result,
@@ -71,8 +86,15 @@ def main():
     p.add_argument("log", type=Path)
     p.add_argument("--history", type=Path, required=True)
     p.add_argument("--table", type=Path, default=Path("examples/workspace.txt"))
+    p.add_argument(
+        "--shared-static", action="store_true", help="Model patch 04 on 1M DSpark, four long slots"
+    )
     a = p.parse_args()
-    print(json.dumps(estimate(a.log, a.table, trace(a.history)), indent=2))
+    print(
+        json.dumps(
+            estimate(a.log, a.table, trace(a.history), shared_static=a.shared_static), indent=2
+        )
+    )
 
 
 if __name__ == "__main__":
