@@ -1,0 +1,75 @@
+--- a/engine/server/serve.cpp
++++ b/engine/server/serve.cpp
+@@ -52,2 +52,3 @@
+ #include <poll.h>
++#include <fcntl.h>
+ #include <signal.h>
+@@ -377,2 +378,3 @@
+   uint64_t used = 0;           // LRU clock
++  unsigned touches = 0;       // ephemeral; never alter the kept-session format
+   int pe_snap = -1;            // the snapshot at its last prompt's end (when not a multiple of snap_every)
+@@ -560,2 +562,4 @@
+         run();
++      } else if (held_.empty() && wait_.empty() && flying_.empty() && !io_.submit_waiting()) {
++        warm_idle();
+       }
+@@ -808,1 +812,39 @@
++  // Lab only. A trusted local scheduler atomically replaces a one-entry mailbox.
++  void warm_idle() {
++    if (!std::getenv("KV_AGENT_WARM") || !budget_ || !m_.state_disk_capacity()) return;
++    const auto path = o_.socket + ".warm";
++    const auto claim = path + ".claim";
++    if (::rename(path.c_str(), claim.c_str()) != 0) return;
++    int fd = ::open(claim.c_str(), O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
++    ::unlink(claim.c_str());
++    if (fd < 0) return;
++    struct stat st{};
++    char buf[96]{};
++    bool valid = fstat(fd,&st)==0 && S_ISREG(st.st_mode) && st.st_uid==getuid()
++                 && !(st.st_mode & 077) && st.st_size>0 && st.st_size<95
++                 && read(fd,buf,st.st_size)==st.st_size;
++    close(fd);
++    unsigned long long id=0, deadline=0;
++    int pid=0;
++    const auto now = (unsigned long long)std::time(nullptr);
++    if (!valid || std::sscanf(buf,"%d %llx %llu",&pid,&id,&deadline)!=3 ||
++        pid!=getpid() || !id || deadline<now || deadline>now+5) return;
++    auto* s = find(id);
++    if (!s || s->slot>=0 || io_.submit_waiting()) return;
++    const auto info=m_.state_info(s->h);
++    if (!info.on_disk || !info.disk_bytes || info.disk_bytes>(64ull<<20) ||
++        m_.state_bytes()+info.disk_bytes+(128ull<<20)>budget_) return;
++    fe::SubmitHeader h{};
++    h.session_id=id;
++    unspill(h);
++    std::printf("kv-agent: idle prefetch finished\n");
++  }
++
++  double retention(const Session& s) {
++    const auto size=m_.state_info(s.h).bytes;
++    const double mib=1.0+size/1048576.0;
++    const double saved=std::max(0.0,0.05*s.hist.size()-mib/4.0);
++    return (1.0+s.touches)*saved/(mib*(1.0+clock_-s.used));
++  }
++
+   // Least recently used sessions out until the store fits the budget: spilled to the disk tier (one live
+@@ -819,1 +861,3 @@
+-            (victim == sess_.end() || it->second.used < victim->second.used) &&
++            (victim == sess_.end() || (disk && std::getenv("KV_AGENT_VALUE")
++              ? retention(it->second) < retention(victim->second)
++              : it->second.used < victim->second.used)) &&
+@@ -842,1 +886,1 @@
+-  void unspill(const fe::SubmitHeader& h) {
++  void unspill(const fe::SubmitHeader& h, bool resume=false) {
+@@ -852,2 +896,4 @@
++    std::printf("kv-agent: restore req=%llu phase=%s\n", (unsigned long long)h.req_id,
++                !h.req_id ? "warm" : (resume ? "resume" : "start"));
+     std::printf("serve: session %016llx back from disk: %.1f MiB, %zu positions, in %.1f ms\n", (unsigned long long)id,
+                 si.disk_bytes / 1048576.0, x->hist.size(), 1e3 * (now_s() - t0));
+@@ -1026,1 +1072,1 @@
+-    unspill(h);
++    unspill(h, resume);
+@@ -1106,2 +1152,3 @@
+     S->used = ++clock_;
++    if (!resume && S->touches<16) ++S->touches;
+     S->t_used = unix_now();
