@@ -2,8 +2,8 @@ import fcntl
 import json
 import os
 import pathlib
-import subprocess as sp
 import signal
+import subprocess as sp
 import sys
 import time
 
@@ -12,8 +12,12 @@ from reservation import reserved
 os.umask(0o077)
 if os.environ.get("KV_RUN_GPU") != "1":
     raise SystemExit("Set KV_RUN_GPU=1 in a dedicated benchmark directory")
+single_script = "bench/tier_gpu.py" if os.getenv("KV_TIER") == "1" else "bench/vllm_single.py"
 if os.getenv("KV_SINGLE") == "1":
-    if not pathlib.Path("qwen/model.safetensors").is_file() or pathlib.Path("vllm-single.json").exists():
+    if (
+        not pathlib.Path("qwen/model.safetensors").is_file()
+        or pathlib.Path("vllm-single.json").exists()
+    ):
         raise SystemExit("missing weights or existing result")
 elif not pathlib.Path("bench").is_file():
     raise SystemExit("Build ./bench first")
@@ -64,7 +68,9 @@ def run(u):
         try:
             while p.poll() is None:
                 time.sleep(0.2)
-                if p.poll() is None and (time.monotonic() - start > 20 or apps().count(u) > 1 or reserved()):
+                if p.poll() is None and (
+                    time.monotonic() - start > 20 or apps().count(u) > 1 or reserved()
+                ):
                     return False
             out = p.stdout.read()
             if p.returncode or out.count("equal=1") != 4:
@@ -84,7 +90,7 @@ def single(u):
     if u not in set(idle()):
         return False
     p = sp.Popen(
-        [sys.executable, "-B", "bench/vllm_single.py"],
+        [sys.executable, "-B", "-m", single_script[:-3].replace("/", ".")],
         start_new_session=True,
         env=dict(os.environ, CUDA_VISIBLE_DEVICES=u, HF_HUB_OFFLINE="1", OMP_NUM_THREADS="2"),
     )
