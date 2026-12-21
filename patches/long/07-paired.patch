@@ -1,0 +1,19 @@
+--- a/engine/server/serve.cpp
++++ b/engine/server/serve.cpp
+@@ -831,2 +831,16 @@
+     auto* s = find(id);
++    // Test-only, in a private synthetic workload. Both arms start on disk.
++    if (std::getenv("KV_AGENT_PAIRED") && std::strstr(buf," spill")) {
++      if (!s || io_.submit_waiting()) return;
++      if (s->slot>=0) persist_slot(s->slot,true);
++      const int handle=s->h;
++      state({{kStSpill,handle,0,0}});
++      m_.drain();
++      forget_evicted();
++      s=find(id);
++      if (s && m_.state_info(s->h).on_disk) {
++        std::printf("kv-agent: paired spill %016llx\n",id);
++      }
++      return;
++    }
+     if (!s || s->slot>=0 || io_.submit_waiting()) return;

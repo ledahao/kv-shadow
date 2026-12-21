@@ -1,6 +1,7 @@
 import fcntl
 import hashlib
 import os
+import shutil
 import socket
 import subprocess as sp
 import sys
@@ -55,7 +56,17 @@ if sys.argv[2] == "check":
 tag, rows, sha = sys.argv[2:]
 long_run = config.get("protocol") == "long-v3"
 extra = []
-if long_run:
+paired = config.get("protocol") == "agent-v1"
+if paired:
+    if (
+        tag != "paired"
+        or rows != "1024"
+        or root.name != "agent-ab"
+        or shutil.disk_usage(root).free < 40 * 2**30
+    ):
+        raise SystemExit("invalid cold trial")
+    extra = ["--session-gib", "1", "--setenv", "KV_AGENT_WARM=1", "--setenv", "KV_AGENT_PAIRED=1"]
+elif long_run:
     from kvshadow.long_ab import PROFILES
 
     expected, cap = PROFILES[tag]
@@ -91,7 +102,7 @@ cmd = (
         "--disk-tag",
         tag,
         "--disk-gib",
-        "0",
+        "4" if paired else "0",
         "--keep-gib",
         "0",
         "--prefill-rows",
@@ -103,7 +114,9 @@ cmd = (
 with open(root / (tag + ".log"), "w") as out:
     p = sp.Popen(cmd, stdout=out, stderr=sp.STDOUT, stdin=sp.DEVNULL)
     try:
-        deadline = time.monotonic() + (2100 if long_run else 210)
+        if paired and rank == 0:
+            (root / "trial.pid").write_text(str(p.pid))
+        deadline = time.monotonic() + (2100 if long_run or paired else 210)
         import select
 
         while p.poll() is None and time.monotonic() < deadline:

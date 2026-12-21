@@ -28,6 +28,15 @@ def tick(base):
     prior = compare(short, "fleet")["state"]
     first = prior != "complete"
     work = short if first else long
+    lab = base / "agent-ab"
+    paired = (lab / "armed").is_file() and pending(lab)
+    if paired:
+        if prior in ("testing", "observing") or json.loads((long / "gate.json").read_text())[
+            "state"
+        ] in ("testing", "observing"):
+            return
+        work = lab
+        first = False
     if not pending(work):
         return
     if first and pending(long):
@@ -40,6 +49,16 @@ def tick(base):
         ).strip()
     except (OSError, subprocess.SubprocessError):
         ready = "error"
+    if paired and ready == "busy":
+        for folder in (short, long):
+            if pending(folder):
+                publish(
+                    folder / "gate.json",
+                    dict(
+                        state="blocked_by_workload" if folder == short else "waiting",
+                        at=time.time(),
+                    ),
+                )
     if ready != "free":
         publish(
             work / "gate.json",
@@ -54,7 +73,12 @@ def tick(base):
     os.execve(
         sys.executable,
         [sys.executable, "-B", script],
-        dict(os.environ, KV_RUN_FLEET="1", KV_RUN_LONG="1" if not first else "0"),
+        dict(
+            os.environ,
+            KV_RUN_AGENT="1" if paired else "0",
+            KV_RUN_FLEET="1",
+            KV_RUN_LONG="1" if not first else "0",
+        ),
     )
 
 

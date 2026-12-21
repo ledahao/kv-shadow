@@ -19,9 +19,9 @@ if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_@.-]*", host) for host in confi
 for option in config["extra_args"]:
     if option.startswith("-") and option not in ("--draft-head4", "--draft-markov8", "--setenv"):
         raise ValueError("Use explicit candidate flags only")
-if config.get("protocol", "short-v2") not in ("short-v2", "long-v3"):
+if config.get("protocol", "short-v2") not in ("short-v2", "long-v3", "agent-v1"):
     raise ValueError("Unknown protocol")
-if config.get("protocol") == "long-v3":
+if config.get("protocol") in ("long-v3", "agent-v1"):
     if not set(range(8000, 8006)).union({9000, 9001, 9002, 18950}).issubset(config["ports"]):
         raise ValueError("Missing business port guards")
     if (

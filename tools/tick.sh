@@ -12,8 +12,22 @@ if [ "$#" = 3 ]; then
 fi
 /usr/bin/python3 -B -m kvshadow.p0 --log "$log" --table examples/workspace.txt --fleet "$base/four" --out "$out" --meter
 /usr/bin/python3 -B -m kvshadow.nexus --asset "$base/nexus-v1/asset.json" --source "$out/nexus.json" --long "$base/long-v3" --out "$v1"
-/usr/bin/python3 -B -m kvshadow.fleet_feed --config "$base/nexus-v2/local.json" --source "$v1" --out "$v2"
+raw="$v2"
+if [ "$#" = 2 ] && [ -f "$base/cold-v1/enabled" ] && [ -f "$base/cold-v1/mirror-ready" ]; then
+    raw="$base/nexus-v2/run/legacy.json"
+fi
+/usr/bin/python3 -B -m kvshadow.fleet_feed --config "$base/nexus-v2/local.json" --source "$v1" --out "$raw"
 # Optional extension, kept off the legacy mirror. Never suppress a valid v2 export.
 if [ "$#" = 2 ] && [ -f "$base/cold-v1/enabled" ]; then
-    (cd "$base/cold-v1" && /usr/bin/python3 -B -m kvshadow.cold --log "$log" --source "$v2" --out "$base/nexus-v2/run/cold.json")
+    cold="$base/nexus-v2/run/cold.json"
+    selected="$raw"
+    if (cd "$base/cold-v1" && /usr/bin/python3 -B -m kvshadow.cold --log "$log" --source "$raw" --out "$cold"); then
+        selected="$cold"
+    else
+        echo "Cold export failed, retaining cluster telemetry" >&2
+    fi
+    if [ "$raw" != "$v2" ]; then
+        cp "$selected" "$v2.next"
+        mv "$v2.next" "$v2"
+    fi
 fi

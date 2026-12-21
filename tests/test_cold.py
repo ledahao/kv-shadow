@@ -11,6 +11,43 @@ from kvshadow.cold_ab import replay, run
 
 
 class Tests(unittest.TestCase):
+    def test_resume(self):
+        start = "serve: req 1 restart: no base named; reused 0 (cold)"
+        disk = "serve: session a back from disk: 1 MiB, 101 positions, in 2 ms"
+        end = "serve: req 1 session a: prompt 100, reused 0 (cold), prefill 100 ms (1000 tok/s), 3 tokens in 1 ms, cancelled; 0 slices, paused 1 s, resumes 4 ms"
+        a = collect([start, disk, "kv-agent: restore req=1 phase=resume", disk, end])
+        self.assertEqual(
+            (a["Resumed"], a["ResumeCancelled"], a["ExplicitResumes"], a["Reused"]), (2, 2, 1, 0)
+        )
+        for bad in [
+            end.replace("4 ms", "1 ms"),
+            end.replace("session a", "session b"),
+            end.replace("100,", "105,"),
+        ]:
+            self.assertEqual(collect([start, disk, bad])["Unmatched"], 1)
+        self.assertEqual(
+            collect([start, "kv-agent: restore req=0 phase=warm", disk, end])["Warm"], 1
+        )
+        self.assertEqual(collect([disk, start, end])["Unmatched"], 1)
+
+    def test_pair(self):
+        from bench.fleet.agent_measure import summarize
+
+        a = dict(
+            pair=0,
+            ids=[1],
+            cached=123,
+            wait_ms=500,
+            prompt=200,
+            reason="length",
+            ttft_ms=11,
+            arm="baseline",
+        )
+        b = dict(a, arm="warm", ttft_ms=5)
+        self.assertEqual(summarize([b, a])["median_delta_ms"], 6)
+        with self.assertRaises(ValueError):
+            summarize([a, dict(b, ids=[2])])
+
     def test_join(self):
         lines = [
             "serve: req 1 session a: prompt 100, reused 0 (cold), prefill 100 ms (1000 tok/s), 1 tokens in 1 ms, stop;"

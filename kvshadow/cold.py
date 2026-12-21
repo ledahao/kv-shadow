@@ -26,12 +26,15 @@ def collect(lines):
     used = capacity = None
     peak = written = loaded = 0.0
     pending = {}
+    starts = {}
+    reads = {}
+    resumed = resume_cancelled = warm = marked = 0
     candidate = None
     marker = None
     pairs = []
     cancelled = 0
     rates = {}
-    for s in lines:
+    for line_no, s in enumerate(lines):
         if s.startswith("session store's disk tier:"):
             capacity = float(s.split(": ")[1].split()[0])
         if "dropped from the disk tier to make room" in s:
@@ -50,21 +53,51 @@ def collect(lines):
             lat.append(float(m[4]))
             loaded += float(m[2])
             candidate = (m[1], int(m[3]), float(m[4]), marker)
+            if marker and marker[1] == "warm":
+                warm += 1
+            elif marker is None or marker[1] == "resume":
+                reads.setdefault(m[1], []).append((line_no, int(m[3]), marker, float(m[4])))
             marker = None
             continue
         if s.startswith("serve:") and not START.match(s):
             candidate = None
         if m := START.match(s):
+            starts[m[1]] = line_no
             pending.pop(m[1], None)
             if candidate and candidate[3] in (None, (m[1], "start")):
                 fork = FORK.match(m[2])
                 if (fork and fork[1] == candidate[0]) or m[2].startswith("its own history:"):
                     pending[m[1]] = (*candidate[:3], bool(fork), int(m[3]), m[4])
+                    if candidate[3] is None:
+                        reads[candidate[0]].pop()
             candidate = None
         if m := END.match(s):
             n, q, ms = int(m[3]), int(m[4]), float(m[6])
             group = n.bit_length()
             prev = pending.pop(m[1], None)
+            # A session has at most one flight. A resume has no second restart.
+            begin = starts.pop(m[1], line_no)
+            output = re.search(r" (\d+) tokens in ", s)
+            slices = re.search(r"(\d+) slices, paused .*?resumes ([\d.]+) ms", s)
+            seen = reads.pop(m[2], [])
+            matching = [
+                (tag, duration)
+                for i, pos, tag, duration in seen
+                if begin < i
+                and output
+                and n <= pos <= n + int(output[1])
+                and tag in (None, (m[1], "resume"))
+            ]
+            # Decode slices do not count a resume ending before the next decode.
+            if (
+                slices
+                and float(slices[2]) > 0
+                and sum(d for _, d in matching) <= float(slices[2]) + 0.05 * (1 + len(matching))
+            ):
+                resumed += len(matching)
+                marked += sum(tag is not None for tag, _ in matching)
+                if m[7] == "cancelled":
+                    resume_cancelled += len(matching)
             if m[7] == "cancelled":
                 if prev and (prev[3] or prev[0] == m[2]):
                     cancelled += 1
@@ -92,7 +125,11 @@ def collect(lines):
         Restores=len(lat),
         Matched=len(pairs),
         Cancelled=cancelled,
-        Unmatched=len(lat) - len(pairs) - cancelled,
+        Unmatched=len(lat) - len(pairs) - cancelled - resumed - warm,
+        Resumed=resumed,
+        ResumeCancelled=resume_cancelled,
+        ExplicitResumes=marked,
+        Warm=warm,
         Reused=sum(q for _, q, _ in pairs),
         ReadMiB=round(loaded, 2),
         WriteMiB=round(written, 2),

@@ -52,3 +52,13 @@ class Dispatch(unittest.TestCase):
                 (root / "long-v3/gate.json").write_text('{"state":"stopped"}')
                 tick(root)
                 self.assertEqual(execute.call_count, 2)
+            lab = root / "agent-ab"
+            lab.mkdir()
+            (lab / "armed").touch()
+            (lab / "gate.json").write_text('{"state":"waiting"}')
+            tick(root)
+            cd.assert_called_with(lab)
+            self.assertEqual(execute.call_args.args[2]["KV_RUN_AGENT"], "1")
+            (lab / "trials.json").touch()
+            tick(root)
+            self.assertEqual(execute.call_count, 3)
