@@ -3,10 +3,12 @@ import math
 import os
 import re
 import sys
+import secrets
 import time
 from collections import Counter
 from pathlib import Path
 
+from .agent_sink import Receipts
 from .front import PLAN, FRONT, RANK
 from .nexus import publish
 
@@ -16,6 +18,7 @@ class Watch:
         self.pending = {}
         self.count = Counter()
         self.last = -1
+        self.receipts = Receipts()
 
     def feed(self, lines, now):
         # Completed in this poll? Do not count as an advance prediction.
@@ -32,6 +35,7 @@ class Watch:
                 continue
             if int(m[1]) <= self.last:
                 self.pending.clear()
+                self.receipts.pending.clear()
                 self.count["out_of_order"] += 1
             self.last = int(m[1])
             self.count["plans"] += 1
@@ -48,9 +52,12 @@ class Watch:
                 self.count["unknown"] += 1
                 continue
             if len(self.pending) >= 256:
-                self.pending.pop(next(iter(self.pending)))
+                dropped=self.pending.pop(next(iter(self.pending)))
+                self.receipts.pending.pop(dropped["ticket"],None)
                 self.count["evicted"] += 1
-            self.pending[m[1]] = dict(session=m[2], predicted=predicted, at=now)
+            ticket=secrets.token_hex(16)
+            self.receipts.issue(ticket,None,predicted,time.monotonic())
+            self.pending[m[1]] = dict(session=m[2], predicted=predicted, at=now,ticket=ticket)
             self.count["issued"] += 1
 
     def check(self, lines, now):
@@ -68,18 +75,20 @@ class Watch:
                         not all(math.isfinite(x) and x >= 0 for x in (ttft,prefill))):
                     self.count["mismatch"] += 1
                 else:
+                    self.receipts.feedback(dict(ticket=row["ticket"],count=n,cached=q))
                     guess = row["predicted"]
                     self.count.update(dict(verified=1, exact=int(q==guess),
                           hit_correct=int(bool(q)==bool(guess)), abs_error=abs(q-guess),
                           cached=q, inputs=n, ttft_ms=ttft, prefill_ms=prefill))
             else:
                 continue
+            self.receipts.pending.pop(row["ticket"],None)
             self.pending.pop(key)
 
     def summary(self):
         c = self.count
         n = c["verified"]
-        return dict(mode="shadow", at=time.time(), pending=len(self.pending), counts=dict(c),
+        return dict(mode="shadow", source="dsfront_plan",feedback=self.receipts.report(), at=time.time(), pending=len(self.pending), counts=dict(c),
                     exact_pct=100*c["exact"]/n if n else None,
                     hit_accuracy_pct=100*c["hit_correct"]/n if n else None,
                     mae=c["abs_error"]/n if n else None,paired_saving_pct=None)

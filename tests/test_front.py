@@ -38,3 +38,15 @@ class Front(unittest.TestCase):
         w.feed([self.plan],1)
         w.check([],602)
         self.assertEqual(w.summary()["pending"],0)
+
+    def test_receipt(self):
+        from kvshadow.plan_watch import Watch
+        w=Watch()
+        w.feed([self.plan],1)
+        w.feed([self.front],2)
+        w.check([self.rank],3)
+        self.assertEqual(w.summary()["feedback"]["recall_pct"],100)
+        self.assertEqual(w.summary()["feedback"]["pending"],0)
+        w.feed([self.plan.replace("req 3","req 4")],4)
+        w.check([],605)
+        self.assertEqual(w.summary()["feedback"]["pending"],0)

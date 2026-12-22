@@ -15,32 +15,48 @@ from .blocks import chain
 from .tier import private
 
 
-class Forecast:
-    def __init__(self, revision, model):
-        self.revision, self.model = revision, model
-        self.scopes = OrderedDict()
+class Receipts:
+    def __init__(self):
         self.stats = Counter()
         self.pending = OrderedDict()
+
+    def issue(self, ticket, n, predicted, now):
+        if not re.fullmatch("[a-zA-Z0-9_-]{32}", ticket) or ticket in self.pending:
+            raise ValueError("invalid ticket")
+        self.pending[ticket]=(now,n,predicted)
+        if len(self.pending)>512:
+            self.pending.popitem(last=False)
+            self.stats["evicted"]+=1
 
     def feedback(self,event):
         ticket=event["ticket"]
         item=self.pending.pop(ticket,None)
         q=event["cached"]
-        if (not item or time.monotonic()-item[0]>600 or event["count"]!=item[1]
-                or type(q) is not int or not 0 <= q <= item[1]):
+        if (not item or time.monotonic()-item[0]>600 or (item[1] is not None and event["count"]!=item[1])
+                or type(event["count"]) is not int or type(q) is not int or not 0 <= q <= event["count"]):
             self.stats["unmatched"]+=1
             return
         predicted=item[2]
-        self.stats.update(dict(scored=1,actual_tokens=q,scored_inputs=item[1],
+        self.stats["tp" if predicted and q else "fp" if predicted else "fn" if q else "tn"]+=1
+        self.stats.update(dict(scored=1,actual_tokens=q,scored_inputs=event["count"],
                                exact=int(predicted==q),absolute_error=abs(predicted-q),
                                hit_correct=int(bool(predicted)==bool(q))))
 
     def report(self):
         n=self.stats["scored"]
-        return dict(self.stats,at=time.time(),mode="shadow",pending=len(self.pending),
+        positives=self.stats["tp"]+self.stats["fn"]
+        alerts=self.stats["tp"]+self.stats["fp"]
+        return dict(self.stats,recall_pct=100*self.stats["tp"]/positives if positives else None,
+                    precision_pct=100*self.stats["tp"]/alerts if alerts else None,at=time.time(),mode="shadow",pending=len(self.pending),
                     token_exact_pct=100*self.stats["exact"]/n if n else None,
                     hit_accuracy_pct=100*self.stats["hit_correct"]/n if n else None,
                     paired_saving_pct=None)
+
+class Forecast(Receipts):
+    def __init__(self, revision, model):
+        super().__init__()
+        self.revision, self.model = revision, model
+        self.scopes = OrderedDict()
 
     def accept(self, event, ids):
         scope, n = event["scope"], event["count"]
@@ -66,11 +82,7 @@ class Forecast:
             self.scopes.popitem(last=False)
         self.stats.update(dict(verified=1, inputs=n, predicted_prefix_tokens=matched))
         if ticket:=event.get("ticket"):
-            if re.fullmatch("[a-zA-Z0-9_-]{32}",ticket):
-                self.pending[ticket]=(now,n,matched)
-                if len(self.pending)>512:
-                    self.pending.popitem(last=False)
-                    self.stats["evicted"]+=1
+            self.issue(ticket,n,matched,now)
         return matched
 
 
