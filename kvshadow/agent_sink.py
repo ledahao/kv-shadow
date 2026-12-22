@@ -23,6 +23,7 @@ class Receipts:
     def issue(self, ticket, n, predicted, now):
         if not re.fullmatch("[a-zA-Z0-9_-]{32}", ticket) or ticket in self.pending:
             raise ValueError("invalid ticket")
+        self.stats["issued"] += 1
         self.pending[ticket]=(now,n,predicted)
         if len(self.pending)>512:
             self.pending.popitem(last=False)
@@ -33,8 +34,12 @@ class Receipts:
         item=self.pending.pop(ticket,None)
         q=event["cached"]
         if (not item or time.monotonic()-item[0]>600 or (item[1] is not None and event["count"]!=item[1])
-                or type(event["count"]) is not int or type(q) is not int or not 0 <= q <= event["count"]):
+                or type(event["count"]) is not int or event["count"] <= 0
+                or (q is not None and (type(q) is not int or not 0 <= q <= event["count"]))):
             self.stats["unmatched"]+=1
+            return
+        if q is None:
+            self.stats["unknown_cache"] += 1
             return
         predicted=item[2]
         self.stats["tp" if predicted and q else "fp" if predicted else "fn" if q else "tn"]+=1
@@ -43,10 +48,16 @@ class Receipts:
                                hit_correct=int(bool(predicted)==bool(q))))
 
     def report(self):
+        now = time.monotonic()
+        while self.pending and now - next(iter(self.pending.values()))[0] > 600:
+            self.pending.popitem(last=False)
+            self.stats["expired"] += 1
         n=self.stats["scored"]
+        issued=self.stats["issued"]
         positives=self.stats["tp"]+self.stats["fn"]
         alerts=self.stats["tp"]+self.stats["fp"]
-        return dict(self.stats,recall_pct=100*self.stats["tp"]/positives if positives else None,
+        return dict(self.stats,scored_per_issued_pct=100*n/issued if issued else None,
+                    recall_pct=100*self.stats["tp"]/positives if positives else None,
                     precision_pct=100*self.stats["tp"]/alerts if alerts else None,at=time.time(),mode="shadow",pending=len(self.pending),
                     token_exact_pct=100*self.stats["exact"]/n if n else None,
                     hit_accuracy_pct=100*self.stats["hit_correct"]/n if n else None,
