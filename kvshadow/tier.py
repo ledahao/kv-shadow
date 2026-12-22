@@ -51,7 +51,7 @@ def hint(root, key, wait_ms):
 
 
 class Tier:
-    def __init__(self, root, ram, disk, reserve=8 << 30, listen=False, audit=False):
+    def __init__(self, root, ram, disk, reserve=8 << 30, listen=False, audit=False, ttl=None):
         if not 0 < ram <= disk or reserve < 0:
             raise ValueError("invalid limits")
         self.root = private(root)
@@ -62,6 +62,7 @@ class Tier:
             self.owner.close()
             raise
         self.audit = audit
+        self.ttl = ttl
         self.ram, self.disk, self.reserve = ram, disk, reserve
         self.hot = OrderedDict()
         self.lock = threading.RLock()
@@ -71,6 +72,9 @@ class Tier:
         self.ready = {}
         for f in self.root.glob(".stage-*"):
             f.unlink()
+        files = sorted(self.root.glob("*.kv"), key=lambda f: f.stat().st_mtime_ns)
+        self.sizes = OrderedDict((f.stem, f.stat().st_size) for f in files)
+        self.used = sum(self.sizes.values())
         self.trim(0)
         if listen:
             self.addr = self.root / "hint.sock"
@@ -108,15 +112,14 @@ class Tier:
         self.hot.clear()
         self.owner.close()
 
+    def discard(self, key):
+        path(self.root, key).unlink(missing_ok=True)
+        self.used -= self.sizes.pop(key, 0)
+        self.evict(key)
+
     def trim(self, need):
-        files = sorted(self.root.glob("*.kv"), key=lambda f: f.stat().st_mtime_ns)
-        total = sum(f.stat().st_size for f in files)
-        for f in files:
-            if total + need <= self.disk:
-                break
-            total -= f.stat().st_size
-            f.unlink()
-            self.evict(f.stem)
+        while self.used + need > self.disk:
+            self.discard(next(iter(self.sizes)))
             self.count["disk_evictions"] += 1
 
     def evict(self, key):
@@ -137,7 +140,9 @@ class Tier:
         size = ((len(data) + 40 + 4095) // 4096) * 4096
         with self.lock:
             if f.exists():
-                return False
+                if self.ttl is None or time.time() - f.stat().st_mtime < self.ttl:
+                    return False
+                self.discard(key)
             if size > self.disk or shutil.disk_usage(self.root).free < size + self.reserve:
                 return False
             self.trim(size)
@@ -152,6 +157,8 @@ class Tier:
                     os.replace(stage, f)
                 finally:
                     stage.unlink(missing_ok=True)
+            self.used += size - self.sizes.get(key, 0)
+            self.sizes[key] = size
             self.count["written"] += size
             self.promote(key, bytes(data))
             self.trace("store", key)
@@ -161,6 +168,9 @@ class Tier:
         f = path(self.root, key)
         with self.lock:
             if deadline and time.monotonic_ns() >= deadline:
+                return None
+            if self.ttl and f.exists() and time.time() - f.stat().st_mtime >= self.ttl:
+                self.discard(key)
                 return None
             if key in self.hot:
                 self.hot.move_to_end(key)
@@ -189,12 +199,13 @@ class Tier:
                         raise ValueError("invalid payload")
             except ValueError:
                 self.count["corrupt"] += 1
-                f.unlink(missing_ok=True)
+                self.discard(key)
                 return None
             finally:
                 os.close(fd)
             self.count["read"] += size
             os.utime(f, None)
+            self.sizes.move_to_end(key)
             self.promote(key, data)
             if deadline:
                 self.ready[key] = time.monotonic_ns()

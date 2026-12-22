@@ -69,3 +69,5 @@ python3 -m kvshadow.capacity examples/synthetic.txt --history examples/history.t
 代码由集群实验脚本整理而来。设备清单、工作目录、测试二进制和运行参数由部署方提供。样例不包含业务文本、真实会话标识、认证信息或模型文件。引擎补丁和 CUDA 基准依赖独立取得的 dsgb10 源码。发布范围和第三方源码的再分发权尚待仓库所有者确认。
 
 参阅 [Agent 冷缓存与 NVMe 收益监控](docs/cold.md)。
+
+[KV Shadow V2 实现、六项 P0 边界与资源测量](docs/v2.md)

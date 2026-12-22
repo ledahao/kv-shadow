@@ -20,3 +20,5 @@
 ## 查看状态
 
 在各自工作目录读取 gate.json，或使用 journalctl --user -u kv-stream2。完整通过后才原子发布 stream-results.json，其中 rows 是逐组数据，summary 为分对照汇总。failed、interrupted、expired、blocked 均不代表已有结果。结果仅保留在相应节点，不自动切流或推送。
+
+后续实验已改用 [V2 分块协议与队列](v2.md)，上文为上一轮历史记录。

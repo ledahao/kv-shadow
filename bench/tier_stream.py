@@ -12,7 +12,8 @@ from pathlib import Path
 from statistics import median
 
 from bench.tier_gpu import evidence
-from kvshadow.tier import hint, prefix
+from kvshadow.blocks import chain
+from kvshadow.tier import hint, path
 
 
 def prefill(metrics):
@@ -61,15 +62,16 @@ async def trial(root):
         root=str(root),
         domain="lab",
         revision="qwen3-06b-bf16-16",
-        prefix_tokens=512,
+        prefix_tokens=16,
+        queue_bytes=64 << 20,
         ram_bytes=64 << 20,
         disk_bytes=192 << 20,
         audit=True,
     )
     transfer = KVTransferConfig(
-        kv_connector="ShadowConnector",
+        kv_connector="BlockConnector",
         kv_role="kv_both",
-        kv_connector_module_path="kvshadow.connector",
+        kv_connector_module_path="kvshadow.v2",
         kv_connector_extra_config=opts,
     )
     llm = AsyncLLM.from_engine_args(
@@ -89,7 +91,7 @@ async def trial(root):
             seed=623,
         )
     )
-    params = SamplingParams(max_tokens=4, ignore_eos=True, temperature=0, detokenize=False)
+    params = SamplingParams(max_tokens=17, ignore_eos=True, temperature=0, detokenize=False)
     seq = itertools.count()
     now = time.monotonic_ns
 
@@ -113,13 +115,14 @@ async def trial(root):
                 f"expected {cached} cached tokens, got {getattr(final, 'num_cached_tokens', None)}"
             )
         out = final.outputs[0]
-        if out.finish_reason != "length" or len(out.token_ids) != 4:
+        if out.finish_reason != "length" or len(out.token_ids) != 17:
             raise RuntimeError("invalid output")
         after = prefill(get_metrics_snapshot())
         return (
             start,
             list(out.token_ids),
             dict(
+                cached=final.num_cached_tokens,
                 ttft_ms=(first - start) / 1e6,
                 prefill_ms=elapsed(before, after),
                 active_ms=(end - start) / 1e6,
@@ -130,28 +133,53 @@ async def trial(root):
         if not await llm.reset_prefix_cache():
             raise RuntimeError("private reset failed")
 
+    async def committed(keys):
+        deadline = now() + 5_000_000_000
+        while not all(path(root, k).exists() for k in keys):
+            if now() > deadline:
+                raise RuntimeError("writeback incomplete")
+            await asyncio.sleep(0.005)
+
+    def keys(salt, ids):
+        return list(chain(opts["domain"], opts["revision"], salt, ids, 16))
+
     rows = []
     try:
         for i in range(13):
-            ids = random.Random(623 + i).choices(range(100, 30000), k=516)
+            ids = random.Random(623 + i).choices(range(100, 30000), k=496)
             wait = (500, 1500)[(i // 2) % 2]
-            row = dict(wait=wait)
+            target = (288, 496, 512)[i % 3]
+            row = dict(wait=wait, target=target)
             pairs = []
             for arm in list(itertools.permutations(("cold", "demand", "warm")))[i % 6]:
                 salt = arm + str(i) if arm != "cold" else None
                 await reset()
-                _, initial, seed = await send(ids[:512] + [1, 2, 3, 4], salt, 0)
+                _, initial, seed = await send(ids, salt, 0)
+                drain = now()
+                full = ids + initial[:16]
+                follow = full[:target] + [10, 11, 12, 13]
                 if salt:
-                    key = prefix(opts["domain"], opts["revision"], salt, ids[:512])
-                    await reset()
-                    await send(ids, "pressure" + salt, 0)
+                    await committed(keys(salt, full))
+                    row[arm + "_drain_ms"] = (now() - drain) / 1e6
+                    matched = keys(salt, full[:target])
+                    for p in ("x", "y"):
+                        await reset()
+                        await send(ids, p + salt, 0)
+                        await committed(keys(p + salt, full))
                 await reset()
-                if arm == "warm" and not hint(root, key, wait):
-                    raise RuntimeError("hint not queued")
-                await asyncio.sleep(wait / 1000)
-                start, tokens, m = await send(ids, salt, 512 if salt else 0)
+                deadline = now() + wait * 1000000
+                if arm == "warm":
+                    for key in matched:
+                        remaining = (deadline - now()) // 1000000
+                        if not hint(root, key, remaining):
+                            raise RuntimeError("hint rejected")
+                        await asyncio.sleep(0.003)
+                await asyncio.sleep(max(0, deadline - now()) / 1e9)
+                start, tokens, m = await send(follow, salt, target if salt else 0)
+                m["input_tokens"] = len(follow)
                 if salt:
-                    evidence(root, key, start, arm == "warm")
+                    for key in matched:
+                        evidence(root, key, start, arm == "warm")
                 pairs.append((initial, tokens))
                 m["two_turn_prefill_ms"] = seed["prefill_ms"] + m["prefill_ms"]
                 m["two_turn_active_ms"] = seed["active_ms"] + m["active_ms"]
@@ -163,7 +191,11 @@ async def trial(root):
                 print("validated pair", i, flush=True)
     finally:
         llm.shutdown()
-    return dict(protocol="tier-stream-v2", rows=rows, summary=report(rows))
+    hits = {
+        arm: 100 * sum(r[arm]["cached"] for r in rows) / sum(r[arm]["input_tokens"] for r in rows)
+        for arm in ("cold", "demand", "warm")
+    }
+    return dict(protocol="block-stream-v2", rows=rows, summary=report(rows), followup_hit_pct=hits)
 
 
 if __name__ == "__main__":
