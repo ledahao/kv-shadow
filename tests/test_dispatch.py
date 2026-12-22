@@ -52,3 +52,12 @@ class Dispatch(unittest.TestCase):
                 self.assertEqual(result["choices"][0]["matched_tokens"],expect)
             with self.assertRaises(ValueError):
                 publish(root,models,dict(event,key="../invalid"))
+
+class Watch(unittest.TestCase):
+    def test_physical(self):
+        from bench.tp8_watch import group
+        rows = [f"GPU-{i}, {100+i}, VLLM::Worker_TP{i}_EP{i}" for i in range(8)]
+        self.assertEqual(len(group(rows)), 8)
+        for data in (rows[:-1], rows + rows[:1], rows[:-1]+[rows[-1].replace("GPU-7","GPU-1")]):
+            with self.assertRaises(ValueError):
+                group(data)

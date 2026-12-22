@@ -17,6 +17,10 @@ if [ "$#" = 2 ] && [ -f "$base/cold-v1/enabled" ] && [ -f "$base/cold-v1/mirror-
     raw="$base/nexus-v2/run/legacy.json"
 fi
 /usr/bin/python3 -B -m kvshadow.fleet_feed --config "$base/nexus-v2/local.json" --source "$v1" --out "$raw"
+# Source immediately after fleet_feed, before optional cold extension.
+if [ -f kvshadow/front.py ]; then
+    python3 -B -m kvshadow.front "$log" "$raw" || echo 'No complete front join, keeping original feed' >&2
+fi
 # Optional extension, kept off the legacy mirror. Never suppress a valid v2 export.
 if [ "$#" = 2 ] && [ -f "$base/cold-v1/enabled" ]; then
     cold="$base/nexus-v2/run/cold.json"
