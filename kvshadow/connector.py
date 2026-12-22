@@ -22,19 +22,45 @@ class Plan(KVConnectorMetadata):
 
 
 class ShadowConnector(KVConnectorBase_V1):
+    allow_tp8 = False
+
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         opts = self._kv_transfer_config.kv_connector_extra_config
         self.root = private(opts["root"])
+        pc = vllm_config.parallel_config
+        world = pc.world_size
+        self.roots = [self.root]
         self.revision = opts["revision"]
+        if world == 8 and self.allow_tp8:
+            if (
+                pc.tensor_parallel_size != 8
+                or pc.pipeline_parallel_size != 1
+                or getattr(pc, "data_parallel_size", 1) != 1
+                or not opts.get("epoch")
+            ):
+                raise ValueError("TP8 needs a shared root and unique epoch")
+            import hashlib
+            import json
+
+            group = hashlib.sha256(
+                json.dumps([self.revision, opts["epoch"], 8]).encode()
+            ).hexdigest()[:16]
+            self.revision += ":tp8:" + group
+            self.roots = [private(self.root / group / str(i)) for i in range(8)]
+            if role == KVConnectorRole.WORKER:
+                from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+
+                self.root = self.roots[get_tensor_model_parallel_rank()]
+        elif world != 1:
+            raise ValueError("unsupported topology")
         self.domain = opts["domain"]
         self.size = vllm_config.cache_config.block_size
         self.length = int(opts["prefix_tokens"])
         groups = kv_cache_config.kv_cache_groups
         sched = vllm_config.scheduler_config
         if (
-            vllm_config.parallel_config.world_size != 1
-            or len(groups) != 1
+            len(groups) != 1
             or sched.max_num_seqs != 1
             or sched.async_scheduling
             or not vllm_config.model_config.enforce_eager
@@ -43,7 +69,7 @@ class ShadowConnector(KVConnectorBase_V1):
             or groups[0].kv_cache_spec.block_size != self.size
             or type(groups[0].kv_cache_spec).__name__ != "FullAttentionSpec"
         ):
-            raise ValueError("requires serial eager TP1 full attention and aligned prefix")
+            raise ValueError("requires serial eager full attention and aligned prefix")
         self.layers = set(groups[0].layer_names)
         self.plans = {}
         self.saved = {}

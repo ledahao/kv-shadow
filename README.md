@@ -71,3 +71,5 @@ python3 -m kvshadow.capacity examples/synthetic.txt --history examples/history.t
 参阅 [Agent 冷缓存与 NVMe 收益监控](docs/cold.md)。
 
 [KV Shadow V2 实现、六项 P0 边界与资源测量](docs/v2.md)
+
+[128K 匹配、TP8 分片与 Nexus 路由实验](docs/v3.md)记录热索引 P95、适用边界和 GPU 队列。

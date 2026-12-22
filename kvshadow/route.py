@@ -1,0 +1,75 @@
+"""Nexus local advice responder. Trusted agent publishes precomputed, scoped choices."""
+
+import json
+import re
+import socketserver
+import time
+from pathlib import Path
+
+from .tier import private
+
+
+def advice(key, model, choices):
+    if not re.fullmatch("[0-9a-f]{64}", key) or not model or len(choices) < 2:
+        raise ValueError("invalid request")
+    stamp = min(row["observed_unix"] for row in choices.values())
+    if any(
+        row["schema"] != "kv-shadow.advice.v2" or row["rank_count"] not in (1, 8)
+        for row in choices.values()
+    ):
+        raise ValueError("incompatible source")
+    return dict(
+        model=model,
+        key=key,
+        stamp_ms=int(stamp * 1000),
+        choices=[
+            dict(
+                backend=name,
+                **{
+                    k: row[k]
+                    for k in ("input_tokens", "matched_tokens", "estimated_ttft_ms", "rank_count")
+                },
+            )
+            for name, row in choices.items()
+        ],
+    )
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(0.03)
+        try:
+            q = json.loads(self.rfile.readline(2048))
+            key = q["key"]
+            if not re.fullmatch("[0-9a-f]{64}", key):
+                return
+            with (self.server.root / key).open("rb") as f:
+                data = f.read(32769)
+            if len(data) > 32768:
+                return
+            a = json.loads(data)
+            if (
+                a["key"] == key
+                and a["model"] == q["model"]
+                and 0 <= time.time() * 1000 - a["stamp_ms"] <= 2000
+            ):
+                self.wfile.write(data + b"\n")
+        except (OSError, ValueError, TypeError, KeyError):
+            return
+
+
+class Server(socketserver.UnixStreamServer):
+    def __init__(self, root):
+        self.root = private(Path(root))
+        super().__init__(str(self.root / "route.sock"), Handler)
+
+    def server_close(self):
+        super().server_close()
+        Path(self.server_address).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    import sys
+
+    with Server(sys.argv[1]) as server:
+        server.serve_forever()

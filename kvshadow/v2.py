@@ -6,8 +6,9 @@ from safetensors.torch import load, save
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
-from .blocks import Writer, chain, longest
+from .blocks import Writer, chain
 from .connector import ShadowConnector
+from .fast import Matcher
 
 
 @dataclass
@@ -17,6 +18,8 @@ class BlockPlan(KVConnectorMetadata):
 
 
 class BlockConnector(ShadowConnector):
+    allow_tp8 = True
+
     def __init__(self, vllm_config, role, kv_cache_config):
         super().__init__(vllm_config, role, kv_cache_config)
         opts = self._kv_transfer_config.kv_connector_extra_config
@@ -25,6 +28,7 @@ class BlockConnector(ShadowConnector):
         if self.store:
             self.store.ttl = self.ttl
             self.writer = Writer(self.store, int(opts["queue_bytes"]), save)
+        self.matcher = Matcher(self.roots, self.ttl) if not self.store else None
         self.active = {}
         self.cap = int(opts.get("max_write_blocks", 32))
 
@@ -41,8 +45,19 @@ class BlockConnector(ShadowConnector):
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         if not request.prompt_token_ids or num_computed_tokens % self.size:
             return 0, False
-        keys = self.keys(request, request.prompt_token_ids[:-1])[num_computed_tokens // self.size :]
-        return self.size * longest([self.root], keys, self.ttl), False
+        if (
+            request.mm_features
+            or request.lora_request
+            or getattr(request, "prompt_embeds", None) is not None
+            or not request.cache_salt
+        ):
+            return 0, False
+        return self.matcher.match(
+            (self.domain, self.revision, request.cache_salt),
+            request.prompt_token_ids,
+            self.size,
+            num_computed_tokens,
+        ), False
 
     def update_state_after_alloc(self, request, blocks, num_external_tokens):
         self.plans[request.request_id] = (request, num_external_tokens)
@@ -137,6 +152,8 @@ class BlockConnector(ShadowConnector):
         self.saved.clear()
 
     def shutdown(self):
+        if self.matcher:
+            self.matcher.close()
         if self.writer:
             self.writer.close()
             self.writer = None
