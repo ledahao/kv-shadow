@@ -7,6 +7,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
 from .blocks import Writer, chain
+from .capture import block_first
 from .connector import ShadowConnector
 from .fast import Matcher
 
@@ -29,6 +30,7 @@ class BlockConnector(ShadowConnector):
             self.store.ttl = self.ttl
             self.writer = Writer(self.store, int(opts["queue_bytes"]), save)
         self.matcher = Matcher(self.roots, self.ttl) if not self.store else None
+        self.audit = opts.get("capture_debug", False)
         self.active = {}
         self.cap = int(opts.get("max_write_blocks", 32))
 
@@ -112,6 +114,8 @@ class BlockConnector(ShadowConnector):
             )
         )
         writes = tuple(zip(keys[start : start + self.cap], blocks[start:stop]))
+        if self.audit and writes:
+            print("KV plan", done, scheduled, len(writes), flush=True)
         return BlockPlan(reads, writes)
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -129,6 +133,7 @@ class BlockConnector(ShadowConnector):
                     dst = self.caches.get(name)
                     if dst is None:
                         dst = forward_context.no_compile_layers[name].kv_cache
+                    dst = block_first(dst, self.size)
                     if src.shape != dst[idx].shape or src.dtype != dst.dtype:
                         raise ValueError("invalid layout")
                     dst[idx].copy_(src)
@@ -137,6 +142,7 @@ class BlockConnector(ShadowConnector):
         plan = self._get_connector_metadata()
         if not plan.writes or layer_name not in self.layers:
             return
+        kv_layer = block_first(kv_layer, self.size)
         with gpu_sync_allowed():
             for key, idx in plan.writes:
                 self.saved.setdefault(key, {})[layer_name] = (
@@ -144,6 +150,23 @@ class BlockConnector(ShadowConnector):
                 )
 
     def wait_for_save(self):
+        plan = self._get_connector_metadata()
+        if plan.writes:
+            # Some eager attention paths omit per-layer save callbacks. Gather
+            # only missing layers before returning control to the scheduler.
+            for name in self.layers:
+                missing = [(k, i) for k, i in plan.writes if name not in self.saved.get(k, {})]
+                if not missing:
+                    continue
+                if name not in self.caches:
+                    raise RuntimeError(f"no registered KV layer; registered={len(self.caches)}")
+                cache = block_first(self.caches[name], self.size)
+                with gpu_sync_allowed():
+                    for k, i in missing:
+                        self.saved.setdefault(k, {})[name] = cache[i].detach().to("cpu", copy=True).contiguous()
+        if self.audit and plan.writes:
+            print("KV capture", len(self.saved), len(self.layers), len(next(iter(self.saved.values()), {})),
+                  dict(self.writer.count), flush=True)
         for key, data in self.saved.items():
             if data.keys() == self.layers:
                 self.writer.submit(

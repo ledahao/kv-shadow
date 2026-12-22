@@ -51,6 +51,14 @@ def report(rows):
     return result
 
 
+def validate_outputs(pairs):
+    for arm in ("warm", "cold"):
+        for turn, (lhs, rhs) in enumerate(zip(pairs["demand"], pairs[arm])):
+            if lhs != rhs:
+                pos = next((i for i, (x,y) in enumerate(zip(lhs,rhs)) if x != y), min(len(lhs),len(rhs)))
+                raise RuntimeError(f"output mismatch vs demand arm={arm} turn={turn} position={pos}")
+
+
 async def trial(root):
     from vllm import SamplingParams
     from vllm.config import KVTransferConfig
@@ -61,6 +69,9 @@ async def trial(root):
     tp = int(os.getenv("KV_TP", "1"))
     if tp not in (1, 8) or len(set(os.environ["CUDA_VISIBLE_DEVICES"].split(","))) != tp:
         raise ValueError("invalid GPU allocation")
+    workload = os.getenv("KV_WORKLOAD", "random")
+    if workload not in ("random", "repeat16"):
+        raise ValueError("unknown workload")
     opts = dict(
         epoch=root.name,
         root=str(root),
@@ -144,7 +155,9 @@ async def trial(root):
         deadline = now() + 5_000_000_000
         while not all(path(folder, k).exists() for folder in roots for k in keys):
             if now() > deadline:
-                raise RuntimeError("writeback incomplete")
+                counts = [sum(path(f,k).exists() for k in keys) for f in roots]
+                totals = [sum(1 for _ in f.glob("*.kv")) for f in roots]
+                raise RuntimeError(f"writeback incomplete per rank {counts}/{len(keys)} files={totals}")
             await asyncio.sleep(0.005)
 
     def keys(salt, ids):
@@ -153,18 +166,21 @@ async def trial(root):
     rows = []
     try:
         for i in range(13):
-            ids = random.Random(623 + i).choices(range(100, 30000), k=496)
+            # Use a deterministic continuation task instead of out-of-distribution noise.
+            pattern = random.Random(623 + i).sample(range(100, 30000), 16)
+            ids = (pattern * 31 if workload == "repeat16" else
+                   random.Random(623 + i).choices(range(100, 30000), k=496))
             wait = (500, 1500)[(i // 2) % 2]
             target = (288, 496, 512)[i % 3]
             row = dict(wait=wait, target=target)
-            pairs = []
+            pairs = {}
             for arm in list(itertools.permutations(("cold", "demand", "warm")))[i % 6]:
                 salt = arm + str(i) if arm != "cold" else None
                 await reset()
                 _, initial, seed = await send(ids, salt, 0)
                 drain = now()
                 full = ids + initial[:16]
-                follow = full[:target] + [10, 11, 12, 13]
+                follow = full[:target] + (pattern[:4] if workload == "repeat16" else [10, 11, 12, 13])
                 if salt:
                     await committed(keys(salt, full))
                     row[arm + "_drain_ms"] = (now() - drain) / 1e6
@@ -188,12 +204,11 @@ async def trial(root):
                     for key in matched:
                         for folder in roots:
                             evidence(folder, key, start, arm == "warm")
-                pairs.append((initial, tokens))
+                pairs[arm] = (initial, tokens)
                 m["two_turn_prefill_ms"] = seed["prefill_ms"] + m["prefill_ms"]
                 m["two_turn_active_ms"] = seed["active_ms"] + m["active_ms"]
                 row[arm] = m
-            if pairs[0] != pairs[1] or pairs[1] != pairs[2]:
-                raise RuntimeError("output mismatch")
+            validate_outputs(pairs)
             if i:
                 rows.append(row)
                 print("validated pair", i, flush=True)
@@ -203,7 +218,7 @@ async def trial(root):
         arm: 100 * sum(r[arm]["cached"] for r in rows) / sum(r[arm]["input_tokens"] for r in rows)
         for arm in ("cold", "demand", "warm")
     }
-    return dict(protocol="block-stream-v4", tp=tp, rows=rows, summary=report(rows), followup_hit_pct=hits)
+    return dict(protocol="block-stream-v4", workload=workload, tp=tp, rows=rows, summary=report(rows), followup_hit_pct=hits)
 
 
 if __name__ == "__main__":

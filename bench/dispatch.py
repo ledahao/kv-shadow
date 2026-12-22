@@ -103,17 +103,24 @@ def run(selected):
         proc.wait()
 
 
+def targets(mode):
+    if mode not in ("both", "1", "8"):
+        raise ValueError("invalid KV_TARGET")
+    return {t: p for t, p in OUT.items() if mode == "both" or mode == str(t)}
+
+
 def main():
     os.umask(0o077)
     if os.getenv("KV_STANDBY") != "1":
         raise SystemExit("not armed")
+    selected_outputs = targets(os.getenv("KV_TARGET", "both"))
     deadline = time.monotonic() + 72 * 3600
     seen, results = {}, {}
     attempts = {1: 0, 8: 0}
     while time.monotonic() < deadline:
-        pending = [t for t in OUT if not OUT[t].exists() and attempts[t] < 2]
+        pending = [t for t in selected_outputs if not OUT[t].exists() and attempts[t] < 2]
         if not pending:
-            state("complete" if all(p.exists() for p in OUT.values()) else "failed", results=results)
+            state("complete" if all(p.exists() for p in selected_outputs.values()) else "failed", results=results)
             return
         try:
             cards, blocked, free, mem, reserved = inventory()

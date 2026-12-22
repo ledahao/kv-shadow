@@ -43,3 +43,53 @@ class Stream(unittest.TestCase):
         with patch("os.getpgid", return_value=7):
             self.assertTrue(external(8))
             self.assertFalse(external(7))
+
+    def test_prefetch_attribution(self):
+        from bench.tp8_eval import evaluate
+        rows = []
+        for i in range(12):
+            target = (288, 496, 512)[i % 3]
+            row = dict(wait=(500, 1500)[i % 2], target=target)
+            for arm, ms in (("cold", 80), ("demand", 50), ("warm", 40)):
+                row[arm] = dict(ttft_ms=ms, prefill_ms=ms, two_turn_prefill_ms=ms+20,
+                                two_turn_active_ms=ms+25, input_tokens=target+4,
+                                cached=0 if arm == "cold" else target)
+            rows.append(row)
+        data = dict(protocol="block-stream-v4", tp=8, rows=rows)
+        result = evaluate(data)
+        self.assertEqual(result["prefetch_paired_ms"][500]["ttft_ms"], 10)
+        self.assertIsNone(result["net_cost_saved"])
+        rows[0]["warm"]["cached"] = 0
+        with self.assertRaises(ValueError):
+            evaluate(data)
+
+    def test_capture_axes(self):
+        from kvshadow.capture import block_first
+        from unittest.mock import Mock
+        cache = Mock(shape=(1024, 2, 16, 8, 128), ndim=5)
+        self.assertIs(block_first(cache, 16), cache)
+        cache.shape = (2, 1024, 16, 8, 128)
+        self.assertIs(block_first(cache, 16), cache.transpose.return_value)
+        cache.transpose.assert_called_once_with(0, 1)
+        for shape in ((2, 2, 16, 8, 128), (256, 2, 32, 8, 128), (256, 3, 16, 8, 128)):
+            cache.shape = shape
+            with self.assertRaises(ValueError):
+                block_first(cache, 16)
+        cache.ndim = 4
+        cache.shape = (4096, 1, 16, 256)
+        self.assertIs(block_first(cache, 16), cache)
+        cache.shape = (4096, 1, 16, 255)
+        with self.assertRaises(ValueError):
+            block_first(cache, 16)
+
+    def test_mismatch_stops_trial(self):
+        from bench.tier_stream import validate_outputs
+        pairs = dict(cold=([1], [2]), demand=([1], [2]), warm=([1], [2]))
+        validate_outputs(pairs)
+        pairs["warm"] = ([1], [3])
+        with self.assertRaisesRegex(RuntimeError, "warm turn=1 position=0"):
+            validate_outputs(pairs)
+        pairs["warm"] = pairs["demand"]
+        pairs["cold"] = ([2], [2])
+        with self.assertRaisesRegex(RuntimeError, "cold turn=0 position=0"):
+            validate_outputs(pairs)

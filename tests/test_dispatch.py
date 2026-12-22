@@ -61,3 +61,11 @@ class Watch(unittest.TestCase):
         for data in (rows[:-1], rows + rows[:1], rows[:-1]+[rows[-1].replace("GPU-7","GPU-1")]):
             with self.assertRaises(ValueError):
                 group(data)
+
+    def test_target(self):
+        from bench.dispatch import targets
+        self.assertEqual(set(targets("both")), {1, 8})
+        self.assertEqual(set(targets("8")), {8})
+        self.assertEqual(set(targets("1")), {1})
+        with self.assertRaises(ValueError):
+            targets("")
