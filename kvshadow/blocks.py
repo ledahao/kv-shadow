@@ -11,6 +11,15 @@ from collections import Counter
 from .tier import path
 
 
+def layout(root, revision, epoch, tp):
+    if tp == 1:
+        return revision, [root]
+    if tp != 8 or not epoch:
+        raise ValueError("invalid group")
+    group = hashlib.sha256(json.dumps([revision, epoch, 8]).encode()).hexdigest()[:16]
+    return revision + ":tp8:" + group, [root / group / str(i) for i in range(8)]
+
+
 def chain(domain, revision, salt, ids, size):
     if not all((domain, revision, salt)) or size <= 0:
         raise ValueError("invalid identity")

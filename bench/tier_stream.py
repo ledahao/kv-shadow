@@ -12,7 +12,7 @@ from pathlib import Path
 from statistics import median
 
 from bench.tier_gpu import evidence
-from kvshadow.blocks import chain
+from kvshadow.blocks import chain, layout
 from kvshadow.tier import hint, path
 
 
@@ -58,16 +58,21 @@ async def trial(root):
     from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.metrics.reader import get_metrics_snapshot
 
+    tp = int(os.getenv("KV_TP", "1"))
+    if tp not in (1, 8) or len(set(os.environ["CUDA_VISIBLE_DEVICES"].split(","))) != tp:
+        raise ValueError("invalid GPU allocation")
     opts = dict(
+        epoch=root.name,
         root=str(root),
         domain="lab",
         revision="qwen3-06b-bf16-16",
         prefix_tokens=16,
         queue_bytes=64 << 20,
-        ram_bytes=64 << 20,
-        disk_bytes=192 << 20,
+        ram_bytes=(64 // tp) << 20,
+        disk_bytes=(192 // tp) << 20,
         audit=True,
     )
+    revision, roots = layout(root, opts["revision"], opts["epoch"], tp)
     transfer = KVTransferConfig(
         kv_connector="BlockConnector",
         kv_role="kv_both",
@@ -77,6 +82,8 @@ async def trial(root):
     llm = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             model="qwen",
+            tensor_parallel_size=tp,
+            disable_custom_all_reduce=True,
             dtype="bfloat16",
             skip_tokenizer_init=True,
             block_size=16,
@@ -135,13 +142,13 @@ async def trial(root):
 
     async def committed(keys):
         deadline = now() + 5_000_000_000
-        while not all(path(root, k).exists() for k in keys):
+        while not all(path(folder, k).exists() for folder in roots for k in keys):
             if now() > deadline:
                 raise RuntimeError("writeback incomplete")
             await asyncio.sleep(0.005)
 
     def keys(salt, ids):
-        return list(chain(opts["domain"], opts["revision"], salt, ids, 16))
+        return list(chain(opts["domain"], revision, salt, ids, 16))
 
     rows = []
     try:
@@ -171,7 +178,7 @@ async def trial(root):
                 if arm == "warm":
                     for key in matched:
                         remaining = (deadline - now()) // 1000000
-                        if not hint(root, key, remaining):
+                        if not all(hint(folder, key, remaining) for folder in roots):
                             raise RuntimeError("hint rejected")
                         await asyncio.sleep(0.003)
                 await asyncio.sleep(max(0, deadline - now()) / 1e9)
@@ -179,7 +186,8 @@ async def trial(root):
                 m["input_tokens"] = len(follow)
                 if salt:
                     for key in matched:
-                        evidence(root, key, start, arm == "warm")
+                        for folder in roots:
+                            evidence(folder, key, start, arm == "warm")
                 pairs.append((initial, tokens))
                 m["two_turn_prefill_ms"] = seed["prefill_ms"] + m["prefill_ms"]
                 m["two_turn_active_ms"] = seed["active_ms"] + m["active_ms"]
@@ -195,11 +203,11 @@ async def trial(root):
         arm: 100 * sum(r[arm]["cached"] for r in rows) / sum(r[arm]["input_tokens"] for r in rows)
         for arm in ("cold", "demand", "warm")
     }
-    return dict(protocol="block-stream-v2", rows=rows, summary=report(rows), followup_hit_pct=hits)
+    return dict(protocol="block-stream-v4", tp=tp, rows=rows, summary=report(rows), followup_hit_pct=hits)
 
 
 if __name__ == "__main__":
-    out = Path("stream-results.json")
+    out = Path("tp8-results.json" if os.getenv("KV_TP") == "8" else "stream-results.json")
     if (
         out.exists()
         or os.getenv("KV_STREAM") != "1"

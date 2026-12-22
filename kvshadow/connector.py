@@ -40,14 +40,10 @@ class ShadowConnector(KVConnectorBase_V1):
                 or not opts.get("epoch")
             ):
                 raise ValueError("TP8 needs a shared root and unique epoch")
-            import hashlib
-            import json
+            from .blocks import layout
 
-            group = hashlib.sha256(
-                json.dumps([self.revision, opts["epoch"], 8]).encode()
-            ).hexdigest()[:16]
-            self.revision += ":tp8:" + group
-            self.roots = [private(self.root / group / str(i)) for i in range(8)]
+            self.revision, roots = layout(self.root, self.revision, opts["epoch"], world)
+            self.roots = [private(r) for r in roots]
             if role == KVConnectorRole.WORKER:
                 from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
 

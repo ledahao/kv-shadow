@@ -8,9 +8,9 @@ import threading
 import time
 from pathlib import Path
 
-from kvshadow.advice import probe
+from kvshadow.publish import publish
 from kvshadow.blocks import chain
-from kvshadow.route import Server, advice
+from kvshadow.route import Server
 from kvshadow.tier import path
 
 
@@ -22,20 +22,11 @@ def main():
         for backend, n in (("east", 0), ("west", 30)):
             folder = root / backend
             folder.mkdir()
-            for key in chain("lab", "bf16", "test", ids[: n * 16], 16):
+            for key in chain("lab", "bf16", "scope", ids[: n * 16], 16):
                 path(folder, key).write_bytes(b"x")
-            choices[backend] = probe(
-                [folder],
-                ranks=1,
-                domain="lab",
-                revision="bf16",
-                salt="test",
-                ids=ids,
-                size=16,
-                queue_ms=0,
-                restore_ms=1,
-                ms_per_token=0.1,
-            )
+            choices[backend] = dict(roots=[str(folder)], ranks=1, revision="bf16",
+                                    queue_ms=0, restore_ms=1, ms_per_token=0.1)
+        models = {"m": dict(domain="lab", size=16, sources=choices)}
         with Server(root) as srv:
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
@@ -50,11 +41,11 @@ def main():
                     env=dict(os.environ, KV_TEST_BRIDGE_DIR=tmp),
                 ) as p:
                     for _ in range(200):
-                        if (root / "fixture-key").exists():
-                            key = (root / "fixture-key").read_text()
-                            if len(key) == 64:
-                                (root / key).write_text(json.dumps(advice(key, "m", choices)))
-                                break
+                        fixture = root / "fixture-input"
+                        if fixture.exists() and fixture.stat().st_size:
+                            line = subprocess.check_output(["./nexus-kv-publish"], input=fixture.read_bytes())
+                            publish(root, models, json.loads(line))
+                            break
                         time.sleep(0.005)
                     if p.wait(timeout=10):
                         raise RuntimeError("bridge failed")
