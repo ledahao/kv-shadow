@@ -20,6 +20,27 @@ class Forecast:
         self.revision, self.model = revision, model
         self.scopes = OrderedDict()
         self.stats = Counter()
+        self.pending = OrderedDict()
+
+    def feedback(self,event):
+        ticket=event["ticket"]
+        item=self.pending.pop(ticket,None)
+        q=event["cached"]
+        if (not item or time.monotonic()-item[0]>600 or event["count"]!=item[1]
+                or type(q) is not int or not 0 <= q <= item[1]):
+            self.stats["unmatched"]+=1
+            return
+        predicted=item[2]
+        self.stats.update(dict(scored=1,actual_tokens=q,scored_inputs=item[1],
+                               exact=int(predicted==q),absolute_error=abs(predicted-q),
+                               hit_correct=int(bool(predicted)==bool(q))))
+
+    def report(self):
+        n=self.stats["scored"]
+        return dict(self.stats,at=time.time(),mode="shadow",pending=len(self.pending),
+                    token_exact_pct=100*self.stats["exact"]/n if n else None,
+                    hit_accuracy_pct=100*self.stats["hit_correct"]/n if n else None,
+                    paired_saving_pct=None)
 
     def accept(self, event, ids):
         scope, n = event["scope"], event["count"]
@@ -44,6 +65,12 @@ class Forecast:
         while len(self.scopes) > 128 or sum(len(v[1]) for v in self.scopes.values()) > 65536:
             self.scopes.popitem(last=False)
         self.stats.update(dict(verified=1, inputs=n, predicted_prefix_tokens=matched))
+        if ticket:=event.get("ticket"):
+            if re.fullmatch("[a-zA-Z0-9_-]{32}",ticket):
+                self.pending[ticket]=(now,n,matched)
+                if len(self.pending)>512:
+                    self.pending.popitem(last=False)
+                    self.stats["evicted"]+=1
         return matched
 
 
@@ -56,18 +83,20 @@ class Handler(socketserver.StreamRequestHandler):
             if not raw.endswith(b"\n"):
                 raise ValueError("truncated")
             event = json.loads(raw)
-            body = json.dumps(event["request"], ensure_ascii=False, separators=(",", ":")).encode()
-            srv.child.stdin.write(body+b"\n")
-            srv.child.stdin.flush()
-            line = srv.child.stdout.readline(2 << 20)
-            if not line.endswith(b"\n"):
-                raise EOFError("tokenizer stopped")
-            srv.forecast.accept(event, json.loads(line))
+            if "cached" in event:
+                srv.forecast.feedback(event)
+            else:
+                body = json.dumps(event["request"], ensure_ascii=False, separators=(",", ":")).encode()
+                srv.child.stdin.write(body+b"\n")
+                srv.child.stdin.flush()
+                line = srv.child.stdout.readline(2 << 20)
+                if not line.endswith(b"\n"):
+                    raise EOFError("tokenizer stopped")
+                srv.forecast.accept(event, json.loads(line))
         except (ValueError, TypeError, KeyError, OSError, AttributeError):
             srv.forecast.stats["skipped"] += 1
         with tempfile.NamedTemporaryFile(dir=srv.root,delete=False) as f:
-            f.write(json.dumps(dict(srv.forecast.stats, at=time.time(), mode="shadow",
-                                    actual_hits=None, paired_saving_pct=None)).encode())
+            f.write(json.dumps(srv.forecast.report()).encode())
         os.replace(f.name,srv.root/"summary.json")
 
 

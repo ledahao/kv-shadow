@@ -23,10 +23,11 @@ with tempfile.TemporaryDirectory(dir=Path.cwd()) as tmp:
             for _ in range(100):
                 if (root/"summary.json").exists():
                     data=json.loads((root/"summary.json").read_text())
-                    if data.get("verified")==3:
+                    if data.get("scored")==3:
                         break
                 time.sleep(.05)
             print(data)
+            assert data["scored"]==3 and data["token_exact_pct"]==100
             assert data["verified"]==3 and data["repeat_scope"]==1 and data["predicted_prefix_tokens"]==2304
         finally:
             proc.terminate()

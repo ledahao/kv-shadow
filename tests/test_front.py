@@ -20,3 +20,21 @@ class Front(unittest.TestCase):
                       [self.rank.replace("req 3","req 4")]):
             with self.assertRaises(ValueError):
                 sample([self.plan, self.front], lines)
+
+    def test_live(self):
+        from kvshadow.plan_watch import Watch
+        w=Watch()
+        w.feed([self.plan,self.front],1)
+        w.check([self.rank],1)
+        self.assertIsNone(w.summary()["exact_pct"])
+        w=Watch()
+        w.feed([self.plan],1)
+        w.check([self.rank],2)
+        w.feed([self.front],3)
+        w.check([],3)
+        self.assertEqual(w.summary()["exact_pct"],100)
+        self.assertEqual(w.summary()["counts"]["verified"],1)
+        w=Watch()
+        w.feed([self.plan],1)
+        w.check([],602)
+        self.assertEqual(w.summary()["pending"],0)
