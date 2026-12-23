@@ -26,7 +26,12 @@ class BlockConnector(ShadowConnector):
         opts = self._kv_transfer_config.kv_connector_extra_config
         self.ttl = int(opts.get("ttl_s", 259200))
         self.writer = None
+        self.disk_trial = opts.get("disk_trial", False)
+        if self.disk_trial and not opts.get("audit"):
+            raise ValueError("disk trial requires private audit")
         if self.store:
+            if self.disk_trial:
+                self.store.promote_writes = False
             self.store.ttl = self.ttl
             self.writer = Writer(self.store, int(opts["queue_bytes"]), save)
         self.matcher = Matcher(self.roots, self.ttl) if not self.store else None
@@ -169,9 +174,11 @@ class BlockConnector(ShadowConnector):
                   dict(self.writer.count), flush=True)
         for key, data in self.saved.items():
             if data.keys() == self.layers:
-                self.writer.submit(
-                    key, data, sum(t.numel() * t.element_size() for t in data.values())
-                )
+                size = sum(t.numel()*t.element_size() for t in data.values())
+                if not self.writer.submit(key, data, size) and self.disk_trial:
+                    self.writer.q.join()
+                    if not self.writer.submit(key, data, size):
+                        raise RuntimeError("private write queue full")
         self.saved.clear()
 
     def shutdown(self):

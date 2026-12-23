@@ -37,13 +37,13 @@ def path(root, key):
     return root / (key + ".kv")
 
 
-def hint(root, key, wait_ms):
+def hint(root, key, wait_ms, *, nonblocking=False):
     """Trusted local agent only. Return immediately after queueing a bounded hint."""
     root = private(root)
     if not 10 <= wait_ms <= 60000 or not path(root, key).is_file():
         return False
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
-        s.settimeout(0.01)
+        s.settimeout(0 if nonblocking else 0.01)
         s.sendto(
             f"{key} {time.monotonic_ns() + int(wait_ms * 1e6)}".encode(), str(root / "hint.sock")
         )
@@ -61,6 +61,7 @@ class Tier:
         except OSError:
             self.owner.close()
             raise
+        self.promote_writes = True
         self.audit = audit
         self.ttl = ttl
         self.ram, self.disk, self.reserve = ram, disk, reserve
@@ -160,7 +161,8 @@ class Tier:
             self.used += size - self.sizes.get(key, 0)
             self.sizes[key] = size
             self.count["written"] += size
-            self.promote(key, bytes(data))
+            if self.promote_writes:
+                self.promote(key, bytes(data))
             self.trace("store", key)
             return True
 

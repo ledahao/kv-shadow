@@ -12,6 +12,7 @@ from pathlib import Path
 from statistics import median
 
 from bench.tier_gpu import evidence
+from bench import long_policy
 from kvshadow.blocks import chain, layout
 from kvshadow.tier import hint, path
 
@@ -72,6 +73,9 @@ async def trial(root):
     workload = os.getenv("KV_WORKLOAD", "random")
     if workload not in ("random", "repeat16"):
         raise ValueError("unknown workload")
+    long = os.getenv("KV_CONTEXT")=="32768"
+    if long and workload!="repeat16":
+        raise ValueError("32K trial requires repeat16")
     opts = dict(
         epoch=root.name,
         root=str(root),
@@ -83,6 +87,10 @@ async def trial(root):
         disk_bytes=(192 // tp) << 20,
         audit=True,
     )
+    if long:
+        opts.update(disk_trial=True, max_write_blocks=64,
+                    ram_bytes=(4096//tp)<<20, disk_bytes=(6144//tp)<<20,
+                    queue_bytes=(256//tp)<<20)
     revision, roots = layout(root, opts["revision"], opts["epoch"], tp)
     transfer = KVTransferConfig(
         kv_connector="BlockConnector",
@@ -100,7 +108,8 @@ async def trial(root):
             block_size=16,
             enforce_eager=True,
             async_scheduling=False,
-            max_model_len=1024,
+            max_model_len=32800 if long else 1024,
+            **(dict(max_num_batched_tokens=1024,enable_chunked_prefill=True) if long else {}),
             max_num_seqs=1,
             gpu_memory_utilization=0.12,
             disable_log_stats=False,
@@ -152,7 +161,7 @@ async def trial(root):
             raise RuntimeError("private reset failed")
 
     async def committed(keys):
-        deadline = now() + 5_000_000_000
+        deadline = now() + (60 if long else 5)*1_000_000_000
         while not all(path(folder, k).exists() for folder in roots for k in keys):
             if now() > deadline:
                 counts = [sum(path(f,k).exists() for k in keys) for f in roots]
@@ -168,11 +177,13 @@ async def trial(root):
         for i in range(13):
             # Use a deterministic continuation task instead of out-of-distribution noise.
             pattern = random.Random(623 + i).sample(range(100, 30000), 16)
-            ids = (pattern * 31 if workload == "repeat16" else
+            ids = (pattern * (2047 if long else 31) if workload == "repeat16" else
                    random.Random(623 + i).choices(range(100, 30000), k=496))
             wait = (500, 1500)[(i // 2) % 2]
-            target = (288, 496, 512)[i % 3]
+            target = 32768 if long else (288, 496, 512)[i % 3]
             row = dict(wait=wait, target=target)
+            if long:
+                row["decision"] = long_policy.select(rows,target,wait)
             pairs = {}
             for arm in list(itertools.permutations(("cold", "demand", "warm")))[i % 6]:
                 salt = arm + str(i) if arm != "cold" else None
@@ -185,7 +196,7 @@ async def trial(root):
                     await committed(keys(salt, full))
                     row[arm + "_drain_ms"] = (now() - drain) / 1e6
                     matched = keys(salt, full[:target])
-                    for p in ("x", "y"):
+                    for p in (() if long else ("x", "y")):
                         await reset()
                         await send(ids, p + salt, 0)
                         await committed(keys(p + salt, full))
@@ -194,13 +205,31 @@ async def trial(root):
                 if arm == "warm":
                     for key in matched:
                         remaining = (deadline - now()) // 1000000
+                        if long and remaining < 15:
+                            break
+                        if long:
+                            # A saturated hint queue is a miss, never delay inference for it.
+                            for folder in roots:
+                                if now() >= deadline:
+                                    break
+                                try:
+                                    hint(folder,key,remaining,nonblocking=True)
+                                except BlockingIOError:
+                                    pass
+                            await asyncio.sleep(0)
+                            continue
                         if not all(hint(folder, key, remaining) for folder in roots):
                             raise RuntimeError("hint rejected")
                         await asyncio.sleep(0.003)
                 await asyncio.sleep(max(0, deadline - now()) / 1e9)
                 start, tokens, m = await send(follow, salt, target if salt else 0)
                 m["input_tokens"] = len(follow)
-                if salt:
+                if long:
+                    m["overrun_ms"] = max(0,(start-deadline)/1e6)
+                    m["ttft_ms"] += m["overrun_ms"]
+                if salt and long:
+                    m["ranks"] = [long_policy.verify(f,matched,start,arm=="warm") for f in roots]
+                elif salt:
                     for key in matched:
                         for folder in roots:
                             evidence(folder, key, start, arm == "warm")
@@ -218,6 +247,9 @@ async def trial(root):
         arm: 100 * sum(r[arm]["cached"] for r in rows) / sum(r[arm]["input_tokens"] for r in rows)
         for arm in ("cold", "demand", "warm")
     }
+    if long:
+        return dict(protocol="block-long-v1",workload=workload,tp=tp,rows=rows,
+                    summary=report(rows),holdout=long_policy.summary(rows,tp),followup_hit_pct=hits)
     return dict(protocol="block-stream-v4", workload=workload, tp=tp, rows=rows, summary=report(rows), followup_hit_pct=hits)
 
 
