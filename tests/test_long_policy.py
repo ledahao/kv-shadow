@@ -1,7 +1,7 @@
 import unittest
 import tempfile
 from pathlib import Path
-from bench.long_policy import verify, select, summary
+from bench.long_policy import verify, select, summary, by_wait
 from kvshadow.tier import Tier
 
 
@@ -34,6 +34,22 @@ class LongPolicy(unittest.TestCase):
                               ranks=[dict(demand=2048) for _ in range(8)])
             rows.append(row)
         self.assertEqual(summary(rows,8)["prefetch"],4)
+        for row in rows:
+            for arm in ("cold", "warm", "demand"):
+                row[arm]["two_turn_prefill_ms"] = 2 * row[arm]["prefill_ms"]
+            row.update(warm_drain_ms=350, demand_drain_ms=100)
+        data = dict(rows=rows, tp=8, protocol="block-long-v1", workload="repeat16",
+                    holdout=summary(rows, 8))
+        view = by_wait(data)
+        self.assertEqual(view["500"]["warm_blocks"], {"demand": 65536})
+        self.assertEqual(view["500"]["gains_vs_recompute"]["policy"]["ttft_ms"], 0)
+        policy = view["1500"]["gains_vs_recompute"]["policy"]
+        self.assertEqual(policy["ttft_ms"], 300)
+        self.assertEqual(policy["serial_drain_ttft_ms"], -50)
+        self.assertEqual(policy["serial_wins"], 0)
+        rows[-1]["warm"]["ranks"][-1] = dict(early=2049, demand=-1)
+        with self.assertRaises(ValueError):
+            by_wait(data)
         rows[-1]["warm"]["ranks"].pop()
         with self.assertRaises(ValueError):
             summary(rows,8)

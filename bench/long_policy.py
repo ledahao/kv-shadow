@@ -63,3 +63,63 @@ def summary(rows, tp):
         result[key]={a:median(r[a][key]-r[arm(r)][key] for r in test)
                      for a in ("cold","warm","demand")}
     return result
+
+
+def by_wait(data):
+    """Re-evaluate completed v1 artifacts without changing the running workers."""
+    import math
+
+    if (data.get("protocol") != "block-long-v1" or data.get("tp") != 8
+            or data.get("workload") != "repeat16"):
+        raise ValueError("requires TP8 long replay")
+    rows = data["rows"]
+    if summary(rows, 8) != data["holdout"]:
+        raise ValueError("inconsistent holdout")
+    for r in rows:
+        for a in ("cold", "warm", "demand"):
+            m = r[a]
+            for key in ("ttft_ms", "prefill_ms", "two_turn_active_ms", "two_turn_prefill_ms"):
+                v = m[key]
+                if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
+                    raise ValueError("invalid timing")
+            if a == "cold":
+                continue
+            drain = r[a + "_drain_ms"]
+            if type(drain) not in (int, float) or not math.isfinite(drain) or drain < 0:
+                raise ValueError("invalid write delay")
+            allowed = {"demand"} if a == "demand" else {"demand", "early", "late"}
+            for rank in m["ranks"]:
+                if set(rank) - allowed or any(type(n) is not int or n < 0 for n in rank.values()):
+                    raise ValueError("invalid restore counts")
+
+    result = {}
+    for wait in (500, 1500):
+        group = [r for r in rows[4:] if r["wait"] == wait]
+        gains = {}
+        for mode in ("warm", "demand", "policy"):
+            ttft, serial, prefill = [], [], []
+            for r in group:
+                a = mode if mode != "policy" else (
+                    "warm" if r["decision"] == "prefetch" else "cold")
+                delta = r["cold"]["ttft_ms"] - r[a]["ttft_ms"]
+                ttft.append(delta)
+                serial.append(delta - (0 if a == "cold" else r[a + "_drain_ms"]))
+                prefill.append(r["cold"]["two_turn_prefill_ms"] - r[a]["two_turn_prefill_ms"])
+            gains[mode] = dict(ttft_ms=median(ttft), serial_drain_ttft_ms=median(serial),
+                               two_turn_prefill_ms=median(prefill),
+                               serial_wins=sum(x > 0 for x in serial))
+        counts = Counter()
+        for r in group:
+            for rank in r["warm"]["ranks"]:
+                counts.update(rank)
+        result[str(wait)] = dict(pairs=len(group), warm_blocks=dict(counts),
+                                 gains_vs_recompute=gains)
+    return result
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+    from pathlib import Path
+
+    print(json.dumps(by_wait(json.loads(Path(sys.argv[1]).read_text())), allow_nan=False))
