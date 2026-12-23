@@ -112,3 +112,21 @@ class Blocks(unittest.TestCase):
             self.assertEqual(probe(roots, **args)["matched_tokens"], 16)
             with self.assertRaises(ValueError):
                 probe([roots[0]] * 8, **args)
+
+    def test_advice_is_shadow_only(self):
+        from kvshadow.advice import probe
+        from kvshadow.route import advice
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            ids=list(range(33))
+            for k in chain("team","v","agent",ids,16):
+                path(root,k).write_bytes(b"sample")
+            args=dict(ranks=1,domain="team",revision="v",salt="agent",ids=ids,
+                      size=16,queue_ms=5,restore_ms=90,ms_per_token=.5)
+            base=probe([root],**args)
+            new=probe([root],**args,policy=dict(wait_ms=500,read_ms=55,install_ms=35,
+                      probability=1,overhead_ms=0,miss_penalty_ms=0))
+            a,b=advice("a"*64,"model",dict(old=base,new=new))["choices"]
+            self.assertNotIn("shadow_decision",a)
+            self.assertEqual(b["shadow_decision"]["action"],"recompute")
+            self.assertEqual(a["estimated_ttft_ms"],b["estimated_ttft_ms"])

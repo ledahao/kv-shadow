@@ -25,6 +25,7 @@ def advice(key, model, choices):
         choices=[
             dict(
                 backend=name,
+                **({"shadow_decision":row["decision"]} if "decision" in row else {}),
                 **{
                     k: row[k]
                     for k in ("input_tokens", "matched_tokens", "estimated_ttft_ms", "rank_count")

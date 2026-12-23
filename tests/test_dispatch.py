@@ -50,6 +50,12 @@ class Dispatch(unittest.TestCase):
                 publish(root,models,dict(event,salt=salt))
                 result = json.loads((root/event["key"]).read_text())
                 self.assertEqual(result["choices"][0]["matched_tokens"],expect)
+            src["policy"]=dict(wait_ms=500, read_ms=20, install_ms=2, probability=1,
+                               overhead_ms=1, miss_penalty_ms=1)
+            for extra,expected in [({},"recompute"),({"tool_remaining_ms":50},"prefetch")]:
+                publish(root,models,dict(event,**extra))
+                choice=json.loads((root/event["key"]).read_text())["choices"][0]
+                self.assertEqual(choice["shadow_decision"]["action"],expected)
             with self.assertRaises(ValueError):
                 publish(root,models,dict(event,key="../invalid"))
 

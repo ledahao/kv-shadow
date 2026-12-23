@@ -24,10 +24,18 @@ def publish(root, models, event):
         roots = [Path(p) for p in src["roots"]]
         if any(not r.is_absolute() or not r.is_dir() for r in roots):
             raise ValueError("invalid rank path")
+        policy = src.get("policy")
+        if policy is not None:
+            # Trusted local event duration can only shorten the configured overlap.
+            remaining = event.get("tool_remaining_ms", 0)
+            if type(remaining) not in (int,float) or not 0 <= remaining <= 600000:
+                raise ValueError("invalid tool wait")
+            policy = dict(policy, wait_ms=min(policy["wait_ms"],remaining))
         choices[name] = probe(
             roots, ranks=src["ranks"], domain=config["domain"], revision=src["revision"],
             salt=salt, ids=ids, size=config["size"], queue_ms=src["queue_ms"],
-            restore_ms=src["restore_ms"], ms_per_token=src["ms_per_token"])
+            restore_ms=src["restore_ms"], ms_per_token=src["ms_per_token"],
+            policy=policy)
     reply = advice(event["key"], model, choices)
     raw = json.dumps(reply, allow_nan=False).encode()
     now = time.time()

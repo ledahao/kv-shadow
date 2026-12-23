@@ -2,6 +2,7 @@
 
 import time
 
+from .decision import choose
 from .blocks import chain, estimate, longest
 
 
@@ -17,6 +18,7 @@ def probe(
     queue_ms,
     restore_ms,
     ms_per_token,
+    policy=None,
     ttl=72 * 3600,
     now=None,
 ):
@@ -26,6 +28,8 @@ def probe(
     keys = chain(domain, revision, salt, ids[:-1], size)
     n = longest(roots, keys, ttl, now) * size
     cost = estimate(len(ids), n, queue_ms, restore_ms if n else 0, ms_per_token)
+    if policy is not None:
+        cost["decision"] = choose(len(ids), n, queue_ms, ms_per_token, **policy)
     return dict(
         schema="kv-shadow.advice.v2", mode="shadow", rank_count=ranks, observed_unix=now, **cost
     )
