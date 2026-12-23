@@ -36,6 +36,7 @@ class LongPolicy(unittest.TestCase):
         self.assertEqual(summary(rows,8)["prefetch"],4)
         for row in rows:
             for arm in ("cold", "warm", "demand"):
+                row[arm]["overrun_ms"] = 10 if arm == "warm" else 0
                 row[arm]["two_turn_prefill_ms"] = 2 * row[arm]["prefill_ms"]
             row.update(warm_drain_ms=350, demand_drain_ms=100)
         data = dict(rows=rows, tp=8, protocol="block-long-v1", workload="repeat16",
@@ -47,6 +48,14 @@ class LongPolicy(unittest.TestCase):
         self.assertEqual(policy["ttft_ms"], 300)
         self.assertEqual(policy["serial_drain_ttft_ms"], -50)
         self.assertEqual(policy["serial_wins"], 0)
+        self.assertEqual(policy["two_turn_serial_ms"], 240)
+        self.assertEqual(policy["two_turn_serial_wins"], 4)
+        self.assertEqual(view["500"]["prefetch_vs_demand_ms"], 1100)
+        self.assertEqual(view["500"]["prefetch_vs_demand_wins"], 4)
+        rows[-1]["warm"]["overrun_ms"] = float("nan")
+        with self.assertRaises(ValueError):
+            by_wait(data)
+        rows[-1]["warm"]["overrun_ms"] = 10
         rows[-1]["warm"]["ranks"][-1] = dict(early=2049, demand=-1)
         with self.assertRaises(ValueError):
             by_wait(data)

@@ -82,6 +82,10 @@ def by_wait(data):
                 v = m[key]
                 if type(v) not in (int, float) or not math.isfinite(v) or v <= 0:
                     raise ValueError("invalid timing")
+            overrun = m["overrun_ms"]
+            if (type(overrun) not in (int, float) or not math.isfinite(overrun)
+                    or not 0 <= overrun < m["ttft_ms"]):
+                raise ValueError("invalid launch delay")
             if a == "cold":
                 continue
             drain = r[a + "_drain_ms"]
@@ -97,22 +101,32 @@ def by_wait(data):
         group = [r for r in rows[4:] if r["wait"] == wait]
         gains = {}
         for mode in ("warm", "demand", "policy"):
-            ttft, serial, prefill = [], [], []
+            ttft, serial, prefill, total = [], [], [], []
             for r in group:
                 a = mode if mode != "policy" else (
                     "warm" if r["decision"] == "prefetch" else "cold")
                 delta = r["cold"]["ttft_ms"] - r[a]["ttft_ms"]
                 ttft.append(delta)
-                serial.append(delta - (0 if a == "cold" else r[a + "_drain_ms"]))
+                drain = 0 if a == "cold" else r[a + "_drain_ms"]
+                serial.append(delta - drain)
+                # active_ms omits the interval before send(), unlike adjusted TTFT.
+                baseline = r["cold"]["two_turn_active_ms"] + r["cold"]["overrun_ms"]
+                actual = r[a]["two_turn_active_ms"] + r[a]["overrun_ms"] + drain
+                total.append(baseline - actual)
                 prefill.append(r["cold"]["two_turn_prefill_ms"] - r[a]["two_turn_prefill_ms"])
             gains[mode] = dict(ttft_ms=median(ttft), serial_drain_ttft_ms=median(serial),
                                two_turn_prefill_ms=median(prefill),
-                               serial_wins=sum(x > 0 for x in serial))
+                               serial_wins=sum(x > 0 for x in serial),
+                               two_turn_serial_ms=median(total),
+                               two_turn_serial_wins=sum(x > 0 for x in total))
         counts = Counter()
         for r in group:
             for rank in r["warm"]["ranks"]:
                 counts.update(rank)
+        incremental = [r["demand"]["ttft_ms"] - r["warm"]["ttft_ms"] for r in group]
         result[str(wait)] = dict(pairs=len(group), warm_blocks=dict(counts),
+                                 prefetch_vs_demand_ms=median(incremental),
+                                 prefetch_vs_demand_wins=sum(x > 0 for x in incremental),
                                  gains_vs_recompute=gains)
     return result
 
