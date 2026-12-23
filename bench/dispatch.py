@@ -103,6 +103,27 @@ def run(selected):
         proc.wait()
 
 
+class IdleWindow:
+    """Do not count unobserved time, partial inventories or host suspend as idle."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.since = {}
+        self.last = None
+        self.peak = 0
+
+    def observe(self, free, now):
+        if self.last is None or not 0 < now - self.last <= 25:
+            self.since = {}
+        self.last = now
+        self.since = {u: self.since.get(u, now) for u in free}
+        span = int(now - max(self.since.values())) if len(free) == 8 else 0
+        self.peak = max(self.peak, span)
+        return {u for u in free if now - self.since[u] >= 120}, span
+
+
 def targets(mode):
     if mode not in ("both", "1", "8"):
         raise ValueError("invalid KV_TARGET")
@@ -115,7 +136,7 @@ def main():
         raise SystemExit("not armed")
     selected_outputs = targets(os.getenv("KV_TARGET", "both"))
     deadline = time.monotonic() + 72 * 3600
-    seen, results = {}, {}
+    window, results = IdleWindow(), {}
     attempts = {1: 0, 8: 0}
     while time.monotonic() < deadline:
         pending = [t for t in selected_outputs if not OUT[t].exists() and attempts[t] < 2]
@@ -124,21 +145,22 @@ def main():
             return
         try:
             cards, blocked, free, mem, reserved = inventory()
-            now = time.monotonic()
-            seen = {u: seen.get(u, now) for u in free}
-            selected = choose(cards, {u for u in seen if now - seen[u] >= 120}, mem, pending)
+            now = time.clock_gettime(time.CLOCK_BOOTTIME)
+            ready, span = window.observe(free, now)
+            selected = choose(cards, ready, mem, pending)
             state("observing" if free else "blocked_by_workload", pending=pending,
                   reserved=reserved, unavailable=len(blocked), free=len(free), ram_gib=mem,
-                  results=results, attempts=attempts)
+                  results=results, attempts=attempts, tp8_idle_s=span,
+                  tp8_peak_idle_s=window.peak, remaining_s=max(0,int(deadline-time.monotonic())))
             if selected:
                 with (Path.home() / ".kv-shadow-gpu.lock").open("a") as lock:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     tp = len(selected)
                     attempts[tp] += 1
                     results[tp] = run(selected)
-                    seen.clear()
+                    window.reset()
         except Exception as exc:
-            seen.clear()
+            window.reset()
             state("blocked", error=type(exc).__name__, results=results)
         time.sleep(15)
     state("expired", results=results)

@@ -69,3 +69,18 @@ class Watch(unittest.TestCase):
         self.assertEqual(set(targets("1")), {1})
         with self.assertRaises(ValueError):
             targets("")
+
+    def test_continuous_idle_window(self):
+        from bench.dispatch import IdleWindow
+        window = IdleWindow()
+        cards = set(range(8))
+        for t in range(0,120,15):
+            self.assertEqual(window.observe(cards,t), (set(),t))
+        self.assertEqual(window.observe(cards,120), (cards,120))
+        self.assertEqual(window.observe(cards-{0},135), (cards-{0},0))
+        self.assertEqual(window.observe(cards,150), (cards-{0},0))
+        self.assertEqual(window.peak,120)
+        self.assertEqual(window.observe(cards,300), (set(),0))
+        self.assertEqual(window.observe(cards,299), (set(),0))
+        window.reset()
+        self.assertEqual(window.observe(cards,315), (set(),0))
