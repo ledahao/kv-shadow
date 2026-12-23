@@ -23,6 +23,23 @@ class Decision(unittest.TestCase):
                    probability=1,overhead_ms=0,miss_penalty_ms=0)
         self.assertAlmostEqual(row["selected_ms"],21.4)
 
+    def test_break_even_and_exposed_io(self):
+        # 100 ms saved compute, 10 ms exposed read and 10 ms install.
+        def plan(p, n=100, install=10):
+            return choose(104,n,20,1,wait_ms=30,read_ms=60,install_ms=install,
+                          probability=p,overhead_ms=3,miss_penalty_ms=20)
+        at = plan(.25)
+        self.assertEqual(at["probability_must_exceed"], .25)
+        self.assertEqual(at["action"], "recompute")
+        self.assertEqual(at["selected_cost_ms"], 124)
+        yes = plan(.5)
+        self.assertEqual(yes["action"], "prefetch")
+        self.assertEqual(yes["exposed_read_ms"], 10)
+        self.assertEqual(yes["selected_cost_ms"], yes["selected_ms"] + 3)
+        self.assertEqual(yes["net_gain_ms"], 124 - yes["selected_cost_ms"])
+        self.assertIsNone(plan(1, install=85)["probability_must_exceed"])
+        self.assertIsNone(plan(1, n=0)["probability_must_exceed"])
+
     def test_holdout_cannot_change_calibration(self):
         from bench.decision_replay import replay
         rows=[]

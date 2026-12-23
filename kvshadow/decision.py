@@ -16,6 +16,13 @@ def choose(total, matched, queue_ms, ms_per_token, *, wait_ms, read_ms, install_
     expected = probability*hit + (1-probability)*(cold+miss_penalty_ms)
     gain = cold - expected - overhead_ms
     use = matched > 0 and gain > min_gain_ms
+    # p * (cold - hit + miss) must strictly exceed all fixed costs plus miss.
+    span = cold - hit + miss_penalty_ms
+    hurdle = overhead_ms + miss_penalty_ms + min_gain_ms
+    threshold = hurdle / span if matched and span > hurdle else None
     return dict(action="prefetch" if use else "recompute",
                 recompute_ms=cold, prefetch_expected_ms=expected if matched else None,
+                probability_must_exceed=threshold,
+                exposed_read_ms=max(0, read_ms - wait_ms - queue_ms) if matched else None,
+                selected_cost_ms=expected + overhead_ms if use else cold,
                 net_gain_ms=gain if matched else None, selected_ms=expected if use else cold)
