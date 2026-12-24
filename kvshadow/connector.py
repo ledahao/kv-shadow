@@ -11,6 +11,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
+from .hardware import require_tier
 from .tier import Tier, path, prefix, private
 
 
@@ -25,6 +26,7 @@ class ShadowConnector(KVConnectorBase_V1):
     allow_tp8 = False
 
     def __init__(self, vllm_config, role, kv_cache_config):
+        require_tier()
         super().__init__(vllm_config, role, kv_cache_config)
         opts = self._kv_transfer_config.kv_connector_extra_config
         self.root = private(opts["root"])

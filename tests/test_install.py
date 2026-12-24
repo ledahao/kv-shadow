@@ -45,8 +45,12 @@ class Lifecycle(unittest.TestCase):
         self.call("install", "--port", 9021, fail=True)
         self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
         result = self.call("doctor", installed=True)
+        self.assertEqual((result["hardware"], result["kv_policy"]), ("gb10", "native_nvme_only"))
         self.assertFalse(result["inference_modified"])
-        self.call("sample", installed=True)
+        self.assertEqual(self.call("sample", installed=True)["disk_evidence"], "none")
+        report = json.loads(Path(result["cold_report"]).read_text())
+        self.assertIsNone(report["Cold"]["CapacityGiB"])
+        self.assertIsNone(report["nvme_verified"])
         feed = json.loads(Path(result["feed"]).read_text())
         self.assertEqual(feed["schema"], "ardelva.kv.v1")
         self.assertEqual(feed["asset"], json.loads(ASSET.read_text()))
@@ -54,6 +58,107 @@ class Lifecycle(unittest.TestCase):
         self.assertTrue(self.call(installed=True, script="unstall.sh")["changed"])
         self.assertFalse(self.call(script="uninstall.sh")["changed"])
         self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_gb10_policy_rejects_tier_before_install(self):
+        opts = ("--manifest", TIER, "--cpu-mib", 8, "--disk-mib", 4)
+        for flags in (("--hardware", "gb10"), ("--log", LOG, "--asset", ASSET)):
+            for args in (opts, ("--disk-mib", 4), ("--cpu-mib", 1),
+                         ("--vllm-python", sys.executable), ("--manifest", TIER)):
+                with self.subTest(flags=flags, args=args):
+                    error = self.call("install", *flags, *args, fail=True)["error"]
+                    self.assertIn("native NVMe only", error)
+                    self.assertEqual(list(self.home.iterdir()), [])
+        self.call("install", "--hardware", "gb10", "--native", "required", fail=True)
+        manifest = self.home / "tier"
+        manifest.write_text(json.dumps(dict(json.loads(TIER.read_text()), hardware_profile="4xGB10")))
+        result = self.call("install", "--dry-run", *opts, "--manifest", manifest, fail=True)
+        self.assertIn("native NVMe only", result["error"])
+        self.assertEqual(list(self.home.iterdir()), [manifest])
+
+    def test_detected_gb10_stays_restricted_after_removing_probe(self):
+        smi = self.home / "nvidia-smi"
+        smi.write_text('#!/bin/sh\necho "NVIDIA RTX PRO 6000"\necho "NVIDIA GB10"\n')
+        smi.chmod(0o700)
+        self.env["PATH"] = str(self.home) + ":" + self.env["PATH"]
+        params = ("install", "--port", 9021)
+        cfg = self.call(*params, "--dry-run")["config"]
+        self.assertEqual(cfg["kv_policy"], "native_nvme_only")
+        self.assertEqual(cfg["native"], "off")
+        self.assertIn("native NVMe only", self.call(*params, "--cpu-mib", 1, fail=True)["error"])
+        result = self.call(*params)
+        smi.unlink()
+        self.assertEqual(result["cpu_mib"], 0)
+        self.assertEqual(result["disk_mib"], 0)
+        self.assertIsNone(result["connector"])
+        self.assertIsNone(result["cold_report"])
+        self.assertFalse((self.root / "cache").exists())
+        self.assertFalse((self.root / "kv-transfer.json").exists())
+        self.assertEqual(self.call("doctor", installed=True)["hardware"], "gb10")
+        script = """import sys
+sys.path.insert(0, sys.argv[1])
+from kvshadow.tier import Tier
+try:
+    Tier(sys.argv[2], 1, 4096)
+except ValueError as e:
+    assert 'native NVMe only' in str(e)
+else:
+    raise AssertionError("unprotected install")
+"""
+        subprocess.run([sys.executable, "-I", "-B", "-c", script, self.root, self.home / "tier"],
+                       cwd=self.home, env=self.env, check=True)
+        self.call("uninstall", installed=True)
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_native_spill_file_and_recovery_are_independent(self):
+        log, spill = self.home / "rank.log", self.home / "original.spill"
+        log.write_bytes(LOG.read_bytes() + b"\nsession store's disk tier: 32.0 GiB\n")
+        spill.write_bytes(b"external")
+        opts = ("install", "--hardware", "gb10", "--log", log, "--spill-file")
+        self.call("install", "--hardware", "gb10", "--log", spill, fail=True)
+        self.call(*opts, log, fail=True)
+        installed = self.call(*opts, spill)
+        cold = Path(installed["cold_report"])
+        cold.write_text("personal")
+        self.call("sample", fail=True)
+        self.assertEqual(cold.read_text(), "personal")
+        cold.unlink()
+        self.assertEqual(self.call("sample")["disk_evidence"], "capacity_only")
+        data = json.loads(cold.read_text())
+        self.assertEqual(data["Cold"]["CapacityGiB"], 32)
+        self.assertEqual(data["Cold"]["Restores"], 0)
+        self.assertEqual(data["allocated_bytes"], spill.stat().st_blocks * 512)
+        self.assertEqual(data["logical_bytes"], 8)
+        with log.open("a") as f:
+            f.write("state: session 12 spilled to disk (30 MiB; 2.5 of 32 GiB)\n"
+                    "serve: session 99 back from disk: 30 MiB, 100 positions, in 8 ms\n")
+        os.utime(log, (1700000000, 1700000000))
+        sampled = self.call("sample")
+        self.assertEqual(sampled["disk_evidence"], "io")
+        self.assertEqual(sampled["log_modified"], 1700000000)
+        data = json.loads(cold.read_text())
+        self.assertEqual(data["Cold"]["Restores"], 1)
+        self.assertEqual(data["Cold"]["P95"], 8)
+        self.assertEqual(data["Cold"]["Matched"], 0)
+        self.assertEqual(data["Cold"]["LastSpillGiB"], 2.5)
+        self.assertNotIn("session 99", cold.read_text())
+        self.assertNotIn(str(spill), cold.read_text())
+        self.assertEqual(spill.read_bytes(), b"external")
+        saved = spill.rename(self.home / "original")
+        spill.symlink_to(saved)
+        self.call("sample")
+        self.assertEqual(json.loads(cold.read_text())["file_state"], "unavailable")
+        spill.unlink()
+        os.link(log, spill)
+        self.call("sample", fail=True)
+        spill.unlink()
+        self.call("sample")
+        original_log = log.rename(self.home / "source.log")
+        log.symlink_to(saved)
+        self.call("sample", fail=True)
+        self.call("uninstall")
+        self.assertEqual(saved.read_bytes(), b"external")
+        self.assertTrue(log.is_symlink() and original_log.exists())
+        self.assertFalse(self.root.exists())
 
     def test_vllm_metrics_only(self):
         seen = []
@@ -148,7 +253,8 @@ class Lifecycle(unittest.TestCase):
                 dst.parent.mkdir(exist_ok=True, parents=True)
                 dst.write_bytes(archive.extractfile(entry).read())
         verify_release(folder)
-        for rel in ("kvshadow/nvme/plugin.py", "docs/install.md", "examples/kv-tier.json.in"):
+        for rel in ("kvshadow/nvme/plugin.py", "kvshadow/hardware.py",
+                    "docs/install.md", "examples/kv-tier.json.in"):
             with self.subTest(rel=rel):
                 f = folder / rel
                 data = f.read_bytes()
@@ -258,6 +364,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(list(self.home.iterdir()), [])
         self.call(*args, "--disk-mib", "99999999999", fail=True)
         info = self.call(*args)
+        self.assertEqual(info["kv_policy"], "vllm_cpu_nvme")
         cfg = json.loads(Path(info["connector"]).read_text())["kv_connector_extra_config"]
         self.assertEqual(cfg["cpu_bytes_to_use"], 8 << 20)
         tier = cfg["secondary_tiers"][0]

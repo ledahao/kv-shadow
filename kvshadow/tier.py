@@ -14,6 +14,8 @@ import time
 from collections import Counter, OrderedDict
 from pathlib import Path
 
+from .hardware import require_tier, restricted
+
 
 def prefix(domain, revision, salt, ids):
     if not domain or not revision or not salt or not ids:
@@ -39,6 +41,8 @@ def path(root, key):
 
 def hint(root, key, wait_ms, *, nonblocking=False):
     """Trusted local agent only. Return immediately after queueing a bounded hint."""
+    if restricted():
+        return False
     root = private(root)
     if not 10 <= wait_ms <= 60000 or not path(root, key).is_file():
         return False
@@ -52,6 +56,7 @@ def hint(root, key, wait_ms, *, nonblocking=False):
 
 class Tier:
     def __init__(self, root, ram, disk, reserve=8 << 30, listen=False, audit=False, ttl=None):
+        require_tier()
         if not 0 < ram <= disk or reserve < 0:
             raise ValueError("invalid limits")
         self.root = private(root)

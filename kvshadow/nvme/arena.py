@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+from ..hardware import require_tier
 from .shadow_resources import reserve, workers
 
 try:
@@ -19,6 +20,7 @@ except (ImportError, OSError):
 
 class Arena:
     def __init__(self, root, size, generation):
+        require_tier()
         self.root = Path(root)
         if not generation or not 0 < size <= (1 << 30):
             raise ValueError("invalid cache layout")

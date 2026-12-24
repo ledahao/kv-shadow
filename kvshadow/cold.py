@@ -2,7 +2,9 @@
 
 import argparse
 import math
+import os
 import re
+import stat
 import time
 from pathlib import Path
 from statistics import median
@@ -35,8 +37,8 @@ def collect(lines):
     cancelled = 0
     rates = {}
     for line_no, s in enumerate(lines):
-        if s.startswith("session store's disk tier:"):
-            capacity = float(s.split(": ")[1].split()[0])
+        if m := re.match(r"session store's disk tier: (\d+(?:\.\d+)?) GiB\b", s):
+            capacity = float(m[1])
         if "dropped from the disk tier to make room" in s:
             evicted += 1
         if "blocks read back from the disk differ" in s:
@@ -146,25 +148,77 @@ def collect(lines):
     )
 
 
+def scan_window(log, limit):
+    with log.open("rb") as f:
+        modified = os.fstat(f.fileno()).st_mtime
+        end = f.seek(0, 2)
+        start = max(0, end - limit)
+        f.seek(max(0, start - 1))
+
+        def lines():
+            skip = bool(start and f.read(1) != b"\n")
+            while f.tell() < end:
+                raw = f.readline(min(65536, end - f.tell()))
+                if not raw:
+                    break
+                if raw.endswith(b"\n"):
+                    if not skip:
+                        yield raw.decode(errors="replace")
+                    skip = False
+                else:
+                    skip = True
+
+        cold = collect(lines())
+    cold["Partial"] = bool(start)
+    return cold, modified
+
+
+def scan(log, limit=8 << 20):
+    return scan_window(log, limit)[0]
+
+
+def local_nvme(device, sysfs=Path("/sys")):
+    """Only confirm direct PCIe NVMe. A volume mapper or hidden sysfs is ambiguous."""
+    try:
+        dev = f"{os.major(device)}:{os.minor(device)}"
+        name = (sysfs / "dev/block" / dev).resolve(strict=True).name
+        match = re.fullmatch(r"(nvme\d+)n\d+(?:p\d+)?", name)
+        if match:
+            transport = sysfs / "class/nvme" / match[1] / "transport"
+            return transport.read_text().strip() == "pcie"
+    except (OSError, RuntimeError, UnicodeError):
+        pass
+    return None
+
+
+def observe(log, spill_file, out):
+    """Keep rank-zero log events separate from a local file's allocation."""
+    cold, modified = scan_window(log, limit=1 << 20)
+    evidence = "io" if cold["Spills"] or cold["Restores"] else (
+        "capacity_only" if cold["CapacityGiB"] is not None else "none"
+    )
+    data = dict(schema="kv-shadow.native.v1", generated=int(time.time()), Cold=cold,
+                log_modified=int(modified), window_bytes=1 << 20,
+                disk_evidence=evidence, nvme_verified=None, file_state="unspecified",
+                logical_bytes=None, allocated_bytes=None)
+    if spill_file:
+        data["file_state"] = "unavailable"
+        try:
+            st = Path(spill_file).lstat()
+            if stat.S_ISREG(st.st_mode):
+                data.update(file_state="observed", logical_bytes=st.st_size,
+                            allocated_bytes=st.st_blocks * 512, nvme_verified=local_nvme(st.st_dev))
+        except OSError:
+            pass
+    publish(out, data)
+    return data
+
+
 def sample(log, source, out):
     feed = read(source)
     if feed["schema"] != "ardelva.kv.v2" or abs(time.time() - feed["generated"]) > 60:
         raise ValueError("stale or incompatible source")
-    with log.open("rb") as f:
-        end = f.seek(0, 2)
-        start = max(0, end - 8 * 1024**2)
-        f.seek(start)
-        if start:
-            f.readline(65536)
-
-        def lines():
-            while f.tell() < end:
-                raw = f.readline(65536)
-                if raw.endswith(b"\n"):
-                    yield raw.decode(errors="replace")
-
-        cold = collect(lines())
-    cold["Partial"] = bool(start)
+    cold = scan(log)
     publish(out, dict(feed, Cold=cold))
     return cold
 

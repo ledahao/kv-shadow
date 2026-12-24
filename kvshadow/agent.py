@@ -8,10 +8,13 @@ import shutil
 import time
 from pathlib import Path
 
+from .hardware import require_tier, restricted
 from .nexus import publish, read
 
 
 def profile(root, revision, domain, arm, now):
+    # All historical trial arms explicitly allocate a session pool.
+    require_tier()
     root = Path(root)
     if (
         not root.is_absolute()
@@ -70,6 +73,8 @@ def profile(root, revision, domain, arm, now):
 
 def hint(sock, pid, session, eta_ms, expected_ms, read_ms, probability):
     # Caller is the trusted session owner. The engine rechecks idleness and space.
+    if restricted():
+        return False
     if not (
         0 < pid < 2**31
         and 0 < session < 2**64

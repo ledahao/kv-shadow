@@ -1,15 +1,15 @@
-# KV Shadow 1.0.1 安装与卸载
+# KV Shadow 1.0.2 安装与卸载
 
 从发布包或项目根目录执行。安装和卸载均由部署者发起，不需要管理员权限。每个实例占用一个新的私有目录，默认是 `$HOME/.kv-shadow`。不同模型或租户使用不同目录。请使用运行该实例的同一个用户操作。
 
 ## 快速开始
 
-发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.0.1.tar.gz.sha256`。
+发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.0.2.tar.gz.sha256`。
 
 ```sh
-sha256sum -c kv-shadow-1.0.1.tar.gz.sha256
-tar -xzf kv-shadow-1.0.1.tar.gz
-cd kv-shadow-1.0.1
+sha256sum -c kv-shadow-1.0.2.tar.gz.sha256
+tar -xzf kv-shadow-1.0.2.tar.gz
+cd kv-shadow-1.0.2
 ./kv-shadow install --dry-run
 ./install.sh
 "$HOME/.kv-shadow/kv-shadow" doctor
@@ -17,7 +17,34 @@ cd kv-shadow-1.0.1
 
 默认仅安装程序并运行合成自检，不申请 GPU，不启动常驻服务，不接入生产。下面列出的安装方式是不同配置示例。在第一次安装前选定模式。再次安装相同版本和参数会校验已有文件并返回 `changed=false`。变更参数或升级时请使用新的独立目录，不会接管或覆盖旧目录。不要把新版本指向原有引擎、模型、spill 或旧的 KV Shadow 工作目录。
 
-1.0.1 使用固定的模块清单。归档必须包含所有列出的运行组件、手册、示例和完整的 `SHA256SUMS`。删除 NVMe 插件、篡改示例或重复校验条目都会导致安装预检失败。包内校验用于发现文件损坏，外部校验仍应在解压和执行脚本之前完成。
+自 1.0.1 起使用固定的模块清单。归档必须包含所有列出的运行组件、手册、示例和完整的 `SHA256SUMS`。删除 NVMe 插件、篡改示例或重复校验条目都会导致安装预检失败。包内校验用于发现文件损坏，外部校验仍应在解压和执行脚本之前完成。
+
+## GB10 只复用引擎原生 NVMe
+
+DGX Spark 和其他 GB10 设备使用 `native_nvme_only`。此处的零内存预算指 KV Shadow 额外驻留的 KV 数据。引擎的活跃 KV、Session Pool、Prefill 工作区、原生 I/O 缓冲及观测进程仍需内存。保留原有四个长槽和原生落盘配置。安装、采样和卸载均不创建、修改、回收或预热原生缓存。引擎没有磁盘层时仅提供观测，容量不会自动增加。
+
+- 在目标机执行时，默认检查设备树、DMI 和 `nvidia-smi` 返回的全部 GPU 名称。安装器也接受 `--hardware gb10`、环境变量 `KV_SHADOW_HARDWARE=gb10`、资产文件的 `hardware_profile` 或身份文件的 `hardware_profile`、`hardware`。任一来源命中即限制。设备隐藏或异地准备时显式指定 GB10。无法识别 GPU 的 Linux ARM64 节点标记为 `unknown_arm64`，同样只读。
+- 预演检查 `config.kv_policy`，安装、`doctor` 和 `status` 检查顶层 `kv_policy`。要求 `native_nvme_only`、`cpu_mib=0`、`disk_mib=0`，安装后 `connector=null`。两项为 KV Shadow 额外预算，和引擎原有的容量分开。实例保留限制标记。运行时禁止本包的 RAM LRU、异步写回队列、第二写入器和主动预热。
+- 禁用 `--manifest`、非零 `--cpu-mib`、非零 `--disk-mib`、`--vllm-python` 及 `--native required`，跳过可选编译。当前 vLLM 二级插件依赖 CPU 暂存，在 GB10 不生成挂载配置。已有引擎配置和老版本实例不因本包改变，不能把其他节点的 `kv-transfer.json` 移到 GB10 使用。
+
+使用目标机上已有的 Rank 0 日志。可选参数 `--spill-file` 只对指定的同 Rank 原生文件读取文件系统元数据，路径由部署者确认。不要将 spill 文件传给 `--log`。
+
+```sh
+./install.sh --prefix "$HOME/kv-spark" --hardware gb10 \
+  --log "$RANK_ZERO_LOG" --spill-file "$RANK_ZERO_SPILL" --dry-run
+# 核对资源预算后以相同参数去掉 --dry-run 安装
+"$HOME/kv-spark/kv-shadow" sample
+cat "$HOME/kv-spark/run/cold.json"
+```
+
+`run/cold.json` 为独立的本地报告，不修改 Nexus v1。按最近 1 MiB 完整日志行做窗口统计，`Partial` 标明截取。相邻采样可能重叠，禁止累加。`generated` 为采样时刻，`log_modified` 为源文件最后修改时间，两者均为 Unix 秒，均不能确定单次恢复的时间或业务归属。日志与文件分开取证，不能凭设备型号、目录名或文件长度认定发生了磁盘命中。
+
+| 字段 | 含义 |
+| --- | --- |
+| `file_state`、`logical_bytes`、`allocated_bytes` | 未指定、不可见或已观察的本地文件，逻辑长度与文件系统已分配的字节数 |
+| `nvme_verified` | Linux sysfs 能确认直接挂载的 PCIe NVMe 时为 true，已知其他 NVMe 传输为 false，映射卷、容器不可见或缺少证据时为 null。无法单凭文件元数据证明引擎正在使用该文件 |
+| `disk_evidence` | `none` 未见证据，`capacity_only` 仅见日志容量，`io` 见到写出或恢复。只有写出仍不能计为恢复 |
+| `Cold` | `Spills` 写出次数、`Restores` 恢复次数、`Matched` 匹配成功请求的恢复次数、`Reused` 对应 Token、`P95` 恢复毫秒、`Errors` 校验异常。缺失的容量和耗时留空。估算节省时间独立于实测 TTFT |
 
 ## 采集与验证
 
@@ -32,7 +59,7 @@ vLLM 只读观测示例。端口须指向本机单模型实例，采集仅使用
 Spark 从 Rank 0 日志生成报告。将样例换成真实日志与经过核对的资产文件。已有采集器的实例请避免重复采集。外部日志、资产和身份文件由部署者保管，卸载不会修改它们。
 
 ```sh
-./install.sh --prefix "$HOME/kv-spark" --log "$PWD/examples/synthetic.txt" \
+./install.sh --prefix "$HOME/kv-spark" --hardware gb10 --log "$PWD/examples/synthetic.txt" \
   --asset "$PWD/examples/nexus-asset.example.json.in"
 "$HOME/kv-spark/kv-shadow" sample
 cat "$HOME/kv-spark/run/summary.md"
@@ -42,7 +69,7 @@ cat "$HOME/kv-spark/run/summary.md"
 
 需要自动采样时，在安装命令上加入 `--systemd --interval 120`。仅适用有可用用户管理器的 Linux，间隔范围为 15–300 秒。每个目录有独立的 service 和 timer，单核上限 20%，内存上限 128 MiB。启动前检查冲突，失败时回滚。使用标准 `~/.config/systemd/user` 和用户级 timers.target，登录生命周期由系统管理。安装器不启用 linger。没有 systemd 时使用 `sample` 单次调用，由 Nexus 或其他调度器定时执行。
 
-## 可选的 Linux vLLM 分层存储
+## 可选的 Linux vLLM 分层存储（不适用于 GB10）
 
 本包包含从单机 vLLM V1 现场版本抽离的 NVMe 二级存储和可选原生读库。安装程序将磁盘文件放在指定前缀之下，父目录应位于目标独占本地文件系统。要求支持文件锁、SQLite WAL、O_DIRECT、4 KiB 对齐和 posix_fallocate。先复制并填写 `examples/kv-tier.json.in`，用不可变身份值区分租户、模型权重、物理布局、引擎构建、并行方式、KV 格式、分词器和模板。其他影响缓存表示的参数也应加入身份文件。示例占位值不可用于业务。
 
@@ -80,7 +107,7 @@ cat "$HOME/kv-spark/run/summary.md"
 
 ### 保护报告和缓存
 
-1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.0.1，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
+1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.0.2，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
 
 1.0.1 每次采集后原子更新 `.kv-shadow-outputs.json`，记录本实例生成的报告身份、时间戳、大小和 SHA-256。SQLite 采样库只记录文件身份、大小和时间戳，避免每次扫描全库。采集和卸载前会拒绝未经登记的同名文件、已编辑或被替换的报告，临时文件也不能冒充输出。请把需要保留的编辑稿移出该目录，再执行 `sample` 重建报告。回读期间不可修改或替换安装目录内容。突然中断导致记录未更新时，先备份并检查冲突文件。
 

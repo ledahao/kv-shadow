@@ -4,11 +4,13 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
     _JobRecord,
 )
 
+from ..hardware import require_tier
 from .arena import Arena
 
 
 class KVShadow(FileSystemTierManager):
     def __init__(self, generation, root_dir, **kwargs):
+        require_tier()
         super().__init__(root_dir=root_dir, **kwargs)
         try:
             self.arena = Arena(root_dir, self._block_size, generation)

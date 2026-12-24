@@ -17,7 +17,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -26,7 +26,7 @@ ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
 # Explicit release inventory. A missing plugin must not shrink the expected payload.
 MODULES = """
 __init__ advice agent agent_sink blocks capacity capture catalog cold cold_ab comparison
-connector cost decision fast fleet_feed front live long_ab metrics nexus node p0 plan_watch
+connector cost decision fast fleet_feed front hardware live long_ab metrics nexus node p0 plan_watch
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
 """.split()
@@ -150,6 +150,8 @@ def output_stamp(p):
 
 def output_names(config):
     allowed = set(RUN_FILES) if config["log"] else set()
+    if config["log"] and config.get("kv_policy") == "native_nvme_only":
+        allowed.add("cold.json")
     if not config["asset"]:
         allowed.discard("feed.json")
     if config["port"]:
@@ -225,6 +227,8 @@ def check_state(root, d):
 
 
 def config(args):
+    from kvshadow.hardware import NATIVE_ONLY, detect, require_tier, restricted
+
     require(args.port is None or 1 <= args.port <= 65535, "invalid metrics port")
     require(15 <= args.interval <= 300, "interval must be 15..300 seconds")
     require(not args.systemd or args.port or args.log, "timer requires --port or --log")
@@ -232,6 +236,7 @@ def config(args):
     log = str(args.log.resolve(strict=True)) if args.log else None
     if log:
         require(Path(log).is_file() and os.access(log, os.R_OK), "invalid input log")
+        require(not log.lower().endswith(".spill"), "use --spill-file for spill metadata, not --log")
     asset = None
     if args.asset:
         from kvshadow.nexus import ASSETS
@@ -239,13 +244,28 @@ def config(args):
         require(set(a) == set(ASSETS) and all(isinstance(v, str) and
                 re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", v) for v in a.values()), "invalid asset")
         asset = a
+    manifest = json.loads(args.manifest.read_text()) if args.manifest else {}
+    require(isinstance(manifest, dict), "invalid manifest")
+    hardware = detect(args.hardware, (asset or {}).get("hardware_profile"),
+                      manifest.get("hardware_profile"), manifest.get("hardware"))
+    policy = NATIVE_ONLY if restricted(hardware) else "observe"
+    if args.manifest or args.cpu_mib or args.disk_mib or args.vllm_python:
+        require_tier(hardware)
+    spill = None
+    if args.spill_file:
+        require(log and policy == NATIVE_ONLY, "--spill-file needs native NVMe mode and --log")
+        require(not args.spill_file.is_symlink() and args.spill_file.is_file(),
+                "expected a regular native spill file")
+        spill = str(args.spill_file.resolve(strict=True))
+        require(not Path(spill).samefile(log), "spill file cannot be the input log")
+    if restricted(hardware):
+        require(args.native != "required", "native NVMe observation does not build tier libraries")
     ns = None
     if args.manifest or args.cpu_mib or args.disk_mib:
         from kvshadow.nvme.shadow_resources import namespace
         require(sys.platform == "linux" and args.manifest and args.cpu_mib > 0
                 and args.disk_mib > 0, "tier needs Linux, --manifest, --cpu-mib and --disk-mib")
-        manifest = json.loads(args.manifest.read_text())
-        require(isinstance(manifest, dict) and all(isinstance(manifest.get(k), str)
+        require(all(isinstance(manifest.get(k), str)
                 and manifest[k].strip() for k in
                 ("tenant", "weights", "engine", "dtype", "tokenizer", "template")),
                 "nonempty tenant, weights, engine, dtype, tokenizer and template required")
@@ -255,9 +275,12 @@ def config(args):
                 and isinstance(manifest.get("layout"), dict) and manifest["layout"],
                 "requires one replica and an explicit KV layout")
         ns = namespace(**manifest)
+        policy = "vllm_cpu_nvme"
     require(not args.vllm_python or ns, "--vllm-python requires a tier")
     return dict(port=args.port, log=log, interval=args.interval, systemd=args.systemd,
-                asset=asset, native=args.native, generation=ns, cpu_mib=args.cpu_mib,
+                hardware=hardware, kv_policy=policy, spill_file=spill,
+                asset=asset, native="off" if restricted(hardware) else args.native,
+                generation=ns, cpu_mib=args.cpu_mib,
                 disk_mib=args.disk_mib, vllm_python=str(args.vllm_python.absolute())
                 if args.vllm_python else None)
 
@@ -466,6 +489,8 @@ def disable(root, d):
 def status(root, d):
     c = d["config"]
     return dict(installed=True, version=d["version"], native=d["native"],
+                hardware=c.get("hardware"), kv_policy=c.get("kv_policy"),
+                cold_report=str(root / "run/cold.json") if "cold.json" in output_names(c) else None,
                 private_runtime=d["private_runtime"], cpu_mib=c["cpu_mib"],
                 disk_mib=c["disk_mib"], timer=timer_paths(root)[1][0].name if c["systemd"] else None,
                 connector=str(root / "kv-transfer.json") if c["disk_mib"] else None,
@@ -493,8 +518,22 @@ def collect_sample(root, d):
     py = interpreter(root, d)
     require(c["log"] or c["port"], "no input configured, use --log or --port at install")
     out = root / "run"
+    results = dict(sampled=True, output=str(out))
     if c["log"]:
+        if "cold.json" in output_names(c):
+            log = Path(c["log"])
+            require(log.is_file() and log.resolve() == log, "invalid or redirected input log")
+            if c.get("spill_file"):
+                spill = Path(c["spill_file"])
+                if not spill.is_symlink() and spill.is_file():
+                    require(not spill.samefile(log), "spill file cannot be the input log")
         run_module(root, py, "p0", ["--log", c["log"], "--meter", "--out", out], out)
+        if "cold.json" in output_names(c):
+            from kvshadow.cold import observe
+            report = observe(Path(c["log"]), c.get("spill_file"), out / "cold.json")
+            results["disk_evidence"] = report["disk_evidence"]
+            results["log_modified"] = report["log_modified"]
+            results["nvme_verified"] = report["nvme_verified"]
         if c["asset"]:
             from kvshadow.nexus import collect, read
             data = collect(c["asset"], read(out / "nexus.json"))
@@ -505,7 +544,7 @@ def collect_sample(root, d):
         run_module(root, py, "live", [c["port"]], out)
         result = json.loads((out / f'live-{c["port"]}.json').read_text())
         require(result.get("status") == "observed", "metrics endpoint unavailable")
-    return dict(sampled=True, output=str(out))
+    return results
 
 
 def install(root, args):
@@ -542,6 +581,9 @@ def install(root, args):
         else:
             (stage / "interpreter").write_text(sys.executable + "\n")
         (stage / "run").mkdir()
+        if c["kv_policy"] == "native_nvme_only":
+            from kvshadow.hardware import MARKER
+            (stage / "kvshadow" / MARKER.name).write_text(c["hardware"] + "\n")
         native = build(stage, c["native"])
         if c["disk_mib"]:
             tier(stage, root, c)
@@ -620,6 +662,10 @@ def parser():
             src.add_argument("--log", type=Path, help="read dsgb10 rank 0 log")
             src.add_argument("--port", type=int, help="read loopback vLLM metrics")
             sub.add_argument("--asset", type=Path, help="emit Nexus v1 file for --log")
+            sub.add_argument("--hardware", choices=["auto", "gb10"], default="auto",
+                             help="GB10 permits only engine-owned NVMe and observation")
+            sub.add_argument("--spill-file", type=Path,
+                             help="optional native file for allocation and device metadata only")
             sub.add_argument("--interval", type=int, default=120)
             sub.add_argument("--systemd", action="store_true", help="user observation timer")
             sub.add_argument("--native", choices=["auto", "off", "required"], default="auto")
@@ -656,6 +702,9 @@ def main(args):
         if args.action == "sample":
             return root, sample(root, d)
         if args.action == "doctor":
+            if d["config"]["disk_mib"]:
+                from kvshadow.hardware import require_tier
+                require_tier()
             self_test(root, interpreter(root, d))
             if d["config"]["vllm_python"]:
                 probe(root, d["config"]["vllm_python"])

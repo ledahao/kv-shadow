@@ -8,6 +8,7 @@ import threading
 import time
 from collections import Counter
 
+from .hardware import require_tier
 from .tier import path
 
 
@@ -64,6 +65,7 @@ def estimate(total, matched, queue_ms, restore_ms, ms_per_token):
 
 class Writer:
     def __init__(self, store, limit, encode, slots=64):
+        require_tier()
         if limit <= 0 or slots <= 0:
             raise ValueError("invalid queue")
         self.store, self.limit, self.encode = store, limit, encode
