@@ -6,6 +6,26 @@ from tools.bench_catalog import request
 
 
 class Catalog(unittest.TestCase):
+    def test_validated_run_ttl_fork_and_eviction(self):
+        i = Index(":memory:", limit=3, ttl=90)
+        x = dict(request(1), hashes=["a", "b", "c"])
+        def hit(**kwargs):
+            return i.apply(dict(x, **kwargs), validated_lookup=True)
+        with patch("kvshadow.catalog.time.time", return_value=10000):
+            i.apply(dict(x, op="store"))
+            self.assertEqual(hit(), 48)
+            self.assertEqual(hit(hashes=["a", "x", "c"]), 16)
+            self.assertEqual(hit(), 48)
+            self.assertEqual(hit(hashes=["a"]), 16)
+            self.assertEqual(hit(), 48)
+        with patch("kvshadow.catalog.time.time", return_value=10090):
+            self.assertEqual(hit(), 0)
+            i.apply(dict(x, op="store"))
+            self.assertEqual(hit(), 48)
+            i.apply(dict(x, op="store", tenant="elsewhere", hashes=["other"]))
+            self.assertEqual(hit(), 0)
+        i.db.close()
+
     def test_long(self):
         i = Index(":memory:")
         x = request(8)

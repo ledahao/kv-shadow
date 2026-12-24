@@ -1,0 +1,42 @@
+{
+  "model": "m",
+  "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "block_tokens": 16,
+  "min_gain_ms": 5,
+  "sources": {
+    "east": {
+      "backend": "fs",
+      "hardware": "rtx",
+      "ranks": 1,
+      "epoch": "boot1",
+      "generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "ms_per_token": 0.2,
+      "read_ms": 30,
+      "install_ms": 2,
+      "overhead_ms": 1,
+      "miss_penalty_ms": 8,
+      "probability": 0.98,
+      "min_host_mib": 2048,
+      "min_disk_mib": 8192,
+      "max_queue_ms": 50,
+      "load_cap_supported": false
+    },
+    "west": {
+      "backend": "fs",
+      "hardware": "rtx",
+      "ranks": 8,
+      "epoch": "boot1",
+      "generation": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "ms_per_token": 0.2,
+      "read_ms": 30,
+      "install_ms": 2,
+      "overhead_ms": 1,
+      "miss_penalty_ms": 8,
+      "probability": 0.98,
+      "min_host_mib": 2048,
+      "min_disk_mib": 8192,
+      "max_queue_ms": 50,
+      "load_cap_supported": false
+    }
+  }
+}

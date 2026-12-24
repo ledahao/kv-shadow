@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -12,6 +13,23 @@ from kvshadow.publish import publish
 from kvshadow.blocks import chain
 from kvshadow.route import Server
 from kvshadow.tier import path
+
+
+def native(root, request):
+    from examples.demo import events
+    from kvshadow.control import Control
+
+    config = json.loads(Path("examples/control.json.in").read_text())
+    ctl = Control(config, nexus_dir=root)
+    try:
+        for row in events():
+            if row["op"] == "predict":
+                result = ctl.handle(dict(row, key=request["key"]))
+                assert result["published"] and result["backend"] == "west"
+                return
+            ctl.handle(row)
+    finally:
+        ctl.close()
 
 
 def main():
@@ -44,7 +62,10 @@ def main():
                         fixture = root / "fixture-input"
                         if fixture.exists() and fixture.stat().st_size:
                             line = subprocess.check_output(["./nexus-kv-publish"], input=fixture.read_bytes())
-                            publish(root, models, json.loads(line))
+                            if "--native" in sys.argv:
+                                native(root, json.loads(line))
+                            else:
+                                publish(root, models, json.loads(line))
                             break
                         time.sleep(0.005)
                     if p.wait(timeout=10):

@@ -1,0 +1,205 @@
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+from examples.demo import events
+from kvshadow.control import Control
+from kvshadow.hints import Inbox
+from kvshadow.vllm_events import native_event, native_prefix
+
+
+class ControlTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.agent = self.root / "h"
+        self.agent.mkdir(mode=0o700)
+        self.cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        self.src = self.cfg["sources"]["west"]
+        self.src.update(layout="full-single-group", agent_dir=str(self.agent),
+                        block_bytes=4096, cpu_mib=16, load_cap_supported=True)
+        *self.batch, self.query, self.feedback, self.stats = events()
+        self.feedback["prefix_anchor"] = self.query["hashes"][-1]
+
+    def open(self, dispatch=False):
+        ctl = Control(self.cfg, dispatch, self.root)
+        self.addCleanup(ctl.close)
+        for event in self.batch:
+            ctl.handle(event)
+        return ctl
+
+    def test_missing_rank_and_reset(self):
+        ctl = self.open()
+        q = self.query
+        result = ctl.handle(q)
+        self.assertEqual(result["backend"], "west")
+        self.assertEqual(result["kv_transfer_params"], {"max_load_tokens": 480})
+        self.assertTrue(result["published"])
+        reply = json.loads((self.root / q["key"]).read_text())
+        self.assertEqual(reply["choices"][1]["matched_tokens"], 480)
+        self.assertNotIn(q["hashes"][0], json.dumps(reply))
+        ctl.handle(dict(self.batch[-1], op="drop", hashes=q["hashes"][15:16]))
+        self.assertEqual(ctl.handle(dict(q, key="0"*64))["matched_tokens"], 240)
+        ctl.handle(dict(self.batch[-1], op="reset"))
+        self.assertEqual(ctl.handle(dict(q, key="1"*64))["action"], "fallback")
+        self.assertEqual(ctl.handle(self.stats)["metadata_rows"], 0)
+
+    def test_scope_epoch_generation_staleness(self):
+        ctl = self.open()
+        for change in (dict(generation="e"*64), dict(epoch="dead"), dict(storage_generation="e"*64),
+                       dict(stamp_ms=self.query["stamp_ms"] - 2100)):
+            with self.assertRaises(ValueError):
+                ctl.handle(dict(self.batch[1], **change))
+        self.assertNotIn("west", ctl.health)
+        ctl.handle(self.batch[1])
+        result = ctl.handle(dict(self.query, scope="f"*64, base="west"))
+        self.assertEqual(result["action"], "native")
+        self.assertEqual(result["kv_transfer_params"], {})
+        with self.assertRaises(ValueError):
+            ctl.handle(self.query)
+        with self.assertRaises(ValueError):
+            ctl.handle(dict(self.feedback, source="untrusted"))
+
+    def test_no_dispatch_under_pressure_or_covered_io(self):
+        ctl = self.open(True)
+        for i, change in enumerate(({"queue_ms": 30}, {"disk_free_mib": 100},
+                                    {"host_free_mib": 100}, {"kv_fill": .9})):
+            ctl.handle(dict(self.batch[1], **change))
+            result = ctl.handle(dict(self.query, key=str(i)*64, tool_remaining_ms=250))
+            self.assertFalse(result["submitted"])
+            self.assertNotEqual(result["action"], "prefetch")
+        self.assertFalse(ctl.channels)
+
+    def test_expensive_disk_and_low_probability(self):
+        self.src.update(read_ms=200, probability=.02)
+        ctl = self.open()
+        result = ctl.handle(dict(self.query, base="west"))
+        self.assertEqual(result["action"], "recompute")
+        self.assertEqual(result["kv_transfer_params"], {"max_load_tokens": 0})
+        result = ctl.handle(dict(self.query, key="0"*64, base="west", tool_remaining_ms=300))
+        self.assertNotEqual(result["action"], "prefetch")
+
+    def test_bounded_partial_warmup_after_device_hit(self):
+        self.src["block_bytes"] = 65536
+        ctl = self.open()
+        for rank in self.batch[2:]:
+            ctl.handle(dict(rank, medium="GPU", hashes=rank["hashes"][:5]))
+        forecast = ctl.handle(dict(self.query, tool_remaining_ms=200))
+        self.assertEqual(forecast["action"], "prefetch")
+        self.assertEqual(forecast["warm_offset"], 80)
+        self.assertEqual(forecast["warm_tokens"], 256)
+        with self.assertRaises(ValueError):
+            ctl.handle(dict(self.feedback, prefix_anchor="0"*64))
+        ctl.handle(dict(self.feedback, input_tokens=580))
+        final = ctl.handle(dict(self.query, ticket="7"*64))
+        self.assertEqual(final["kv_transfer_params"], {"max_load_tokens": 400})
+
+    def test_feedback_is_not_prefetch_proof(self):
+        ctl = self.open()
+        for i in range(8):
+            ticket = str(i)*64
+            result = ctl.handle(dict(self.query, ticket=ticket, tool_remaining_ms=250))
+            self.assertEqual(result["action"], "prefetch")
+            self.assertFalse(result["submitted"])
+            self.assertFalse(result["published"])
+            self.assertIsNone(ctl.handle(dict(self.feedback, ticket=ticket, cached_tokens=0))["consumed"])
+        self.assertEqual(ctl.handle(dict(self.query, tool_remaining_ms=250))["action"], "demand")
+        ctl.handle(dict(self.feedback, cached_tokens=None))
+        stats = ctl.handle(self.stats)
+        self.assertEqual(stats["backend_feedback"]["west"]["rated"], 8)
+        self.assertIsNone(stats["consumption_pct"])
+
+    def test_gb10(self):
+        self.src["hardware"] = "NVIDIA GB10"
+        with self.assertRaises(ValueError):
+            Control(self.cfg, True)
+        self.src.pop("agent_dir")
+        self.src.update(backend="native_nvme_only", ranks=4)
+        del self.batch[6:]
+        ctl = self.open(True)
+        result = ctl.handle(dict(self.query, tool_remaining_ms=200))
+        self.assertEqual(result["action"], "demand")
+        self.assertFalse(result["submitted"])
+        self.assertFalse(result["published"])
+        with self.assertRaises(ValueError):
+            ctl.handle(dict(self.batch[-1], medium="CPU"))
+        with patch.dict(os.environ, KV_SHADOW_HARDWARE="gb10"):
+            with self.assertRaises(ValueError):
+                Inbox(self.root, "b"*64, 1 << 24, 4096)
+
+    def test_private_hint_roundtrip(self):
+        inbox = Inbox(self.agent, "b"*64, 1 << 24, 4096)
+        self.addCleanup(inbox.close)
+        ctl = self.open(True)
+        result = ctl.handle(dict(self.query, tool_remaining_ms=500))
+        self.assertTrue(result["submitted"])
+        self.assertTrue(inbox.pending())
+        states = ["HIT"]*29 + ["HIT_PENDING"] + ["HIT"]*30
+        started, ended = [], []
+        parent = NS(on_new_request=started.append, on_request_finished=ended.append,
+                    lookup=lambda key, req: NS(name=states.pop(0)))
+        for _ in range(2):
+            inbox.poll(parent, NS, lambda h, group: h + bytes(4))
+        self.assertFalse(states)
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started, ended)
+        stats = ctl.handle(self.stats)
+        self.assertEqual(stats["pending_to_ready"], 1)
+        self.assertIsNone(stats["consumption_pct"])
+        proof = dict(self.feedback, consumed_tokens=480, consumed_ticket=self.query["key"])
+        with self.assertRaises(ValueError):
+            ctl.handle(dict(proof, request_mono=0))
+        ok = ctl.handle(dict(proof, request_mono=time.monotonic()))
+        self.assertTrue(ok["consumed"])
+        self.assertEqual(ctl.handle(self.stats)["consumption_pct"], 100)
+        with self.assertRaises(ValueError):
+            ctl.handle(self.feedback)
+
+    def test_tool_prefix_change_and_malformed_blocks(self):
+        ctl = self.open()
+        for item in ("z"*64, "a"*63, "A"*64):
+            with self.assertRaises(ValueError):
+                ctl.handle(dict(self.query, hashes=[item]))
+        ctl.handle(dict(self.query, tool_remaining_ms=300))
+        reply = ctl.handle(dict(self.feedback, prefix_anchor="0"*64, prefix_changed=True))
+        self.assertTrue(reply["prefix_changed"])
+        self.assertIsNone(reply["consumed"])
+        self.assertEqual(ctl.handle(self.stats)["backend_feedback"]["west"]["rated"], 1)
+
+    def test_limits_and_unknown_receipt(self):
+        inbox = Inbox(self.agent, "b"*64, 16 * 4096, 4096)
+        self.addCleanup(inbox.close)
+        ctl = self.open(True)
+        ctl.handle(dict(self.query, tool_remaining_ms=500))
+        inbox.poll(None, None, None)
+        self.assertEqual(inbox.stats["rejected"], 1)
+        self.assertIsNone(ctl.handle(self.feedback)["consumed"])
+        stats = ctl.handle(self.stats)
+        self.assertEqual(stats["coverage_pct"], 0)
+        self.assertIsNone(stats["consumption_pct"])
+
+    def test_native_adapters(self):
+        req = NS(cache_salt="my-private-salt", num_tokens=32,
+                 block_hashes=[b"a"*32, b"b"*32], prompt_token_ids=[9999])
+        info = native_prefix(req, 16, cache_salt=req.cache_salt)
+        self.assertEqual(info, dict(hashes=[(b"a"*32).hex()], input_tokens=32))
+        with self.assertRaises(ValueError):
+            native_prefix(req, 16, cache_salt="other")
+        stored = type("BlockStored", (), {})()
+        stored.block_hashes, stored.token_ids, stored.medium = req.block_hashes, [9999], "CPU"
+        binding = dict(self.batch[-1], secret="must not leak")
+        result = native_event(stored, binding, 16)
+        self.assertNotIn("token_ids", result)
+        self.assertNotIn("secret", result)
+        self.assertEqual(result["hashes"][0], info["hashes"][0])
+        stored.block_hashes = [123]
+        with self.assertRaises(ValueError):
+            native_event(stored, binding, 16)
+        clear = type("AllBlocksCleared", (), {})()
+        self.assertEqual(native_event(clear, binding, 16)["op"], "reset")

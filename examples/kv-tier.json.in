@@ -1,7 +1,7 @@
 {
   "tenant": "example-isolated",
   "weights": "example-weight-revision",
-  "layout": {"block_tokens": 64, "groups": 1},
+  "layout": {"block_tokens": 64, "groups": 1, "attention": "full"},
   "engine": "example-engine-build",
   "parallel": {"tp": 8, "pp": 1, "dp": 1},
   "dtype": "fp8",

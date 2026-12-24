@@ -1,15 +1,15 @@
-# KV Shadow 1.0.2 安装与卸载
+# KV Shadow 1.1.0 安装与卸载
 
 从发布包或项目根目录执行。安装和卸载均由部署者发起，不需要管理员权限。每个实例占用一个新的私有目录，默认是 `$HOME/.kv-shadow`。不同模型或租户使用不同目录。请使用运行该实例的同一个用户操作。
 
 ## 快速开始
 
-发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.0.2.tar.gz.sha256`。
+发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.1.0.tar.gz.sha256`。
 
 ```sh
-sha256sum -c kv-shadow-1.0.2.tar.gz.sha256
-tar -xzf kv-shadow-1.0.2.tar.gz
-cd kv-shadow-1.0.2
+sha256sum -c kv-shadow-1.1.0.tar.gz.sha256
+tar -xzf kv-shadow-1.1.0.tar.gz
+cd kv-shadow-1.1.0
 ./kv-shadow install --dry-run
 ./install.sh
 "$HOME/.kv-shadow/kv-shadow" doctor
@@ -69,7 +69,27 @@ cat "$HOME/kv-spark/run/summary.md"
 
 需要自动采样时，在安装命令上加入 `--systemd --interval 120`。仅适用有可用用户管理器的 Linux，间隔范围为 15–300 秒。每个目录有独立的 service 和 timer，单核上限 20%，内存上限 128 MiB。启动前检查冲突，失败时回滚。使用标准 `~/.config/systemd/user` 和用户级 timers.target，登录生命周期由系统管理。安装器不启用 linger。没有 systemd 时使用 `sample` 单次调用，由 Nexus 或其他调度器定时执行。
 
-## 可选的 Linux vLLM 分层存储（不适用于 GB10）
+可在 `--port` 或 `--log` 模式添加 `--group-hour 36 --currency CNY`。36 为演示费率，按整个推理组每小时计价一次。vLLM 至少需要两次连续成功采样。对照实验与预取归因见[控制面手册](control.md)。
+
+## 首选 Linux vLLM 原生缓存
+
+无参数时使用 `observe`，沿用已有 GPU 前缀缓存和卸载配置。需要生成独显原生后端参数时，先复制并填写 `examples/kv-tier.json.in`。使用真实、不可变的租户、权重、布局、引擎构建、并行组、KV 精度、分词器、模板、哈希种子等标识。每个独立写入者另加实例 ID。TP 可配置，PP 和 DP 均为 1。使用已拥有且权限为 0700 的独立绝对目录，不能指向模型、旧缓存或应用安装目录。
+
+```sh
+./install.sh --prefix "$HOME/kv-native" --manifest /path/to/identity.json \
+  --backend fs --cpu-mib 2048 --cache-root /path/to/private-nvme \
+  --vllm-python /path/to/vllm/bin/python --dry-run
+```
+
+- 上例生成内置 fs 的预演计划。去掉 `--dry-run` 后安装工具并生成 `kv-transfer.json`。引擎所有者在隔离副本验证后自行指定唯一的 `--kv-transfer-config`。已有 PD、Mooncake 或其他连接器时先保留原配置，禁止直接叠加或替换。安装不预分配原生文件，也不修改推理参数。
+- 仅用 CPU 时去掉 `--cache-root` 并改用 `--backend cpu`。直接存储需 `--backend gds --gds-verified`，保留 `--cache-root`，去掉 CPU 预算。此选项表示操作者已独立验证硬件、驱动、cuFile、文件系统与容器。GB10 禁止上述全部配置。
+- 默认 `auto` 下，`--cache-root` 选择 fs，仅 `--cpu-mib` 和身份文件选择 CPU。新路径不接受 `--disk-mib`，需要由独立卷或项目配额限制磁盘。引擎在 `cache-root/generation` 下管理文件，卸载只移除本工具，不改动引擎数据。每个后端用独立目录，禁止复用原生 spill 或旧插件文件。
+- `--cache-decode` 显式启用生成块卸载。只有模板保留上轮输出且哈希一致才可能复用。仅 fs 支持可选 `--agent-dir`，须同时提供 `--vllm-python` 并通过版本检查。详见[配置和例子](control.md)。其余原生模式可省略解释器离线生成配置，状态会标记尚未验证。探测只导入目标接口，无法确认真实设备能力或性能。
+- CPU 预算是所有 worker 的合计值。安装前按 Linux 可用内存和可见 cgroup v2 有限父级余量取小值，申请超过一半或无法读取时退出。文件系统最低剩余空间为总量的 1/32，限制在 256 MiB 至 256 GiB。状态中的 `resources` 报告当前可用量和预算检查，不代表已分配量或系统硬限制。安装器和引擎的 cgroup 不同时必须在目标容器重新核验。
+
+## 兼容旧版固定槽插件（仅 Linux 独显）
+
+沿用 `--disk-mib` 且不指定原生目录时选择旧版 `arena`，也可显式指定 `--backend arena`。此兼容路径依赖特定旧版 vLLM 私有接口，不声明兼容 0.35.0。
 
 本包包含从单机 vLLM V1 现场版本抽离的 NVMe 二级存储和可选原生读库。安装程序将磁盘文件放在指定前缀之下，父目录应位于目标独占本地文件系统。要求支持文件锁、SQLite WAL、O_DIRECT、4 KiB 对齐和 posix_fallocate。先复制并填写 `examples/kv-tier.json.in`，用不可变身份值区分租户、模型权重、物理布局、引擎构建、并行方式、KV 格式、分词器和模板。其他影响缓存表示的参数也应加入身份文件。示例占位值不可用于业务。
 
@@ -89,12 +109,12 @@ cat "$HOME/kv-spark/run/summary.md"
 - 入口使用 POSIX sh 和常见系统文件工具。先检查 Python 3.11+、SQLite JSON、SSL、ctypes、文件锁。优先使用兼容的本机环境，也可显式给 `KV_SHADOW_PYTHON` 传入可执行路径。独立分析工具只依赖标准库，运行时隔离 PYTHONPATH 和用户 site-packages。
 - 无可用解释器时，通过 curl 或 wget 获取 Astral Python Build Standalone 3.12.13，先校验内置 SHA-256 再用 tar 解包。摘要按 uv 0.11.7 元数据固定。下载渠道为 releases.astral.sh 和 GitHub 官方发行页。支持 Linux glibc 与 macOS 的 x86_64、arm64。需要 sha256sum 或 shasum。临时目录和目标文件系统应允许执行。不会执行远程安装脚本或调用系统包管理器。
 - 断网可设置 `KV_SHADOW_OFFLINE=1`。有合适 Python 时无需下载。也可给 `KV_SHADOW_RUNTIME_ARCHIVE` 设置对应平台的绝对归档路径，安装时强制使用此私有解释器。文件名为 `cpython-3.12.13+20260414-<target>-install_only_stripped.tar.gz`，target 取 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-apple-darwin` 或 `aarch64-apple-darwin`。归档也可按该名称放到解压包的启动脚本旁。校验失败终止安装。
-- 默认 `--native auto` 在 Linux 尝试使用 C++17、C11 编译器和 libcrypto.so.3 构建前缀索引与读取器。缺少可选依赖时自动使用 Python 实现，返回 native 数组列出实际构建项。可选 `--native off` 或 `--native required`，后者要求两项均成功。安装器不会接管系统编译工具链。原生校验以目标机器实际加载和存储自检为准。
+- `--native` 只控制可选本地编译。默认 `--native auto` 仅在 Linux 的 arena 模式尝试使用 C++17、C11 编译器和 libcrypto.so.3 构建前缀索引与读取器。缺少可选依赖时自动使用 Python 实现，返回 native 数组列出实际构建项。可选 `--native off` 或 `--native required`，后者要求两项均成功。安装器不会接管系统编译工具链。原生校验以目标机器实际加载和存储自检为准。
 - `--dry-run` 检查参数、资源和已有目录，不写入目标、不编译、不分配缓存、不启动服务。若系统缺少 Python，入口仍可能在临时目录准备解释器。严格断网环境请提前设置离线选项。
 
 ## 卸载与回退
 
-先从引擎启动配置移除本实例的插件路径和连接器配置，等待原实例排空并释放 arena 锁。停止外部调度器及手动启动的进程。独立只读采集无需改动推理服务器。自带定时器由卸载器停用。运行以下命令前，另存所需历史报告。成功卸载会删除本实例的专用 NVMe 冷缓存、索引、日志和监控报告。
+先从引擎启动配置移除本实例的插件路径和连接器配置，等待原实例排空并释放 arena 锁。停止外部调度器及手动启动的进程。独立只读采集无需改动推理服务器。自带定时器由卸载器停用。运行以下命令前，另存所需历史报告。成功卸载会删除本实例的报告及旧版 arena 专用缓存、索引和日志。外部原生缓存、原生 spill 和部署方管理的目录均保留。按需停用 Agent 与路由进程，正常退出会释放自有套接字，外部路由目录的短期建议由该目录所有者管理。
 
 ```sh
 ./kv-shadow uninstall --dry-run
@@ -107,11 +127,11 @@ cat "$HOME/kv-spark/run/summary.md"
 
 ### 保护报告和缓存
 
-1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.0.2，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
+1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.1.0，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
 
 1.0.1 每次采集后原子更新 `.kv-shadow-outputs.json`，记录本实例生成的报告身份、时间戳、大小和 SHA-256。SQLite 采样库只记录文件身份、大小和时间戳，避免每次扫描全库。采集和卸载前会拒绝未经登记的同名文件、已编辑或被替换的报告，临时文件也不能冒充输出。请把需要保留的编辑稿移出该目录，再执行 `sample` 重建报告。回读期间不可修改或替换安装目录内容。突然中断导致记录未更新时，先备份并检查冲突文件。
 
-开启 NVMe 时预建专有的索引和 I/O 日志，按设备号和 inode 验证身份。缓存的实际内容由引擎持续更新，不对整个缓存盘做摘要。写锁仍在使用或 SQLite 存在 WAL、SHM、回滚日志时，卸载及预演都会拒绝操作。先确认引擎已正常关闭并处理数据库恢复，不要强制删除这些文件。启用 systemd 的实例在卸载预演时也会核对所有单元链接。
+仅旧版 arena 预建专有的索引和 I/O 日志，按设备号和 inode 验证身份。缓存的实际内容由引擎持续更新，不对整个缓存盘做摘要。写锁仍在使用或 SQLite 存在 WAL、SHM、回滚日志时，卸载及预演都会拒绝操作。先确认引擎已正常关闭并处理数据库恢复，不要强制删除这些文件。启用 systemd 的实例在卸载预演时也会核对所有单元链接。
 
 卸载器先核对目录身份、清单、文件摘要、外来文件、别名和活动写锁。只移除安装器管理的运行时、程序、配置、采集文件、缓存文件、专属定时单元以及自己创建且仍为空的单元目录。不会删除安装包、外部业务日志、原始模型、旧部署、系统 Python 或他人的定时器。主机 journal 由操作系统保留。磁盘删除为文件系统释放，不含介质擦除。发现外部文件、文件损坏、挂载冲突或仍有读写者时会拒绝清理，请先恢复清单或移走非托管内容。强制断电或 SIGKILL 等异常中止可能留下暂存目录，检查归属后单独处理。
 
@@ -119,7 +139,7 @@ cat "$HOME/kv-spark/run/summary.md"
 
 节点代理以固定的可信用户直接执行 `kv-shadow`，参数用数组传递。只允许预先批准的安装父目录、日志来源、运行时和资源预算，不能接受外部用户指定任意解释器或 shell 代码。控制面先核对发布包 SHA-256，再运行 install --dry-run、install、doctor。按需安排 sample。撤销时运行 uninstall --dry-run 和 uninstall。既有实例的参数不同则拒绝覆盖。业务切流和 vLLM 挂载由独立的推理部署流程控制。
 
-成功退出码为 0。标准输出为单行 JSON，含 ok、action 和 prefix，安装和卸载还含 changed。资源或运行错误返回非零和错误信息，参数解析错误使用退出码 2。代理要同时检查退出码与 JSON，超时或输出缺失按失败处理。不要把应用安装成功作为在线命中证明。Nexus 管理端按钮与实际生产发布不在此包中。
+生命周期命令成功退出码为 0。标准输出为单行 JSON，含 ok、action 和 prefix，安装和卸载还含 changed。资源或运行错误返回非零和错误信息，参数解析错误使用退出码 2。代理要同时检查退出码与 JSON，超时或输出缺失按失败处理。不要把应用安装成功作为在线命中证明。Nexus 管理端按钮与实际生产发布不在此包中。
 
 ## 构建与复验
 

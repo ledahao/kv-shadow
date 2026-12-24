@@ -13,10 +13,11 @@ from pathlib import Path
 
 
 class Index:
-    def __init__(self, path, limit=50000):
+    def __init__(self, path, limit=50000, ttl=3600):
         if limit < 1:
             raise ValueError()
         self.limit = limit
+        self.ttl = ttl
         self.db = sqlite3.connect(path)
         self.db.execute(
             "create table if not exists logical(ns blob,h text,parent text,mask blob,stamps blob, primary key(ns,h))"
@@ -25,6 +26,7 @@ class Index:
 
     def reload(self):
         self.rows = OrderedDict()
+        self.recent = OrderedDict()
         self.payload = 0
         self.version = self.db.execute("pragma data_version").fetchone()[0]
         for ns, h, p, b, t in self.db.execute("select * from logical order by rowid"):
@@ -32,7 +34,7 @@ class Index:
             mask = int.from_bytes(b, "little")
             self.rows[ns, h] = (p, mask, t, min(v for (v,) in struct.iter_unpack("<I", t)))
 
-    def apply(self, x):
+    def apply(self, x, *, validated_lookup=False):
         keys = [
             "engine",
             "tenant",
@@ -77,19 +79,44 @@ class Index:
                 or len(hashes) > 65536
             ):
                 raise ValueError()
-            if any(not isinstance(h, str) or not 0 < len(h) <= 256 for h in hashes):
+            if not (op == "lookup" and validated_lookup) and any(
+                    not isinstance(h, str) or not 0 < len(h) <= 256 for h in hashes):
                 raise ValueError()
         full = (1 << ranks) - 1
         if op == "lookup":
             hit = 0
-            for h in hashes:
+            # A handful of verified runs accelerate repeated tool turns.
+            # Invalidate affected runs on writes and cross-namespace eviction.
+            # Reuse requires an exact prefix, not just a tail key.
+            prior = self.recent.get(ns) if validated_lookup and not parent else None
+            if prior is not None:
+                run, oldest, newest = prior
+                if newest <= now < oldest + self.ttl and hashes[:len(run)] == run:
+                    hit = len(run)*n
+                    parent = run[-1]
+                    if len(hashes) == len(run):
+                        return hit
+            if not hit:
+                oldest, newest = now, 0
+            for h in (hashes[hit // n:] if hit else hashes):
                 row = rows.get((ns, h))
-                if not row or row[0] != parent or row[1] != full or row[3] <= now - 3600:
+                if not row or row[0] != parent or row[1] != full or not 0 <= now - row[3] < self.ttl:
                     break
                 hit += n
                 parent = h
+                if validated_lookup:
+                    if row[3] < oldest:
+                        oldest = row[3]
+                    if row[3] > newest:
+                        newest = row[3]
+            if validated_lookup and not x.get("parent") and hit and len(hashes) <= 8192:
+                self.recent[ns] = (hashes[:hit // n], oldest, newest)
+                self.recent.move_to_end(ns)
+                if len(self.recent) > 4:
+                    self.recent.popitem(last=False)
             return hit
 
+        self.recent.pop(ns, None)
         bit = 1 << k
         dirty = {}
         try:
@@ -125,6 +152,7 @@ class Index:
                     dirty[key] = None
                     while len(rows) > self.limit or self.payload > 16 * 1024**2:
                         expired, item = rows.popitem(last=False)
+                        self.recent.pop(expired[0], None)
                         self.payload -= len(item[2])
                         dirty[expired] = None
                 db.executemany(

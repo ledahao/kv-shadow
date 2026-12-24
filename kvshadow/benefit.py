@@ -1,0 +1,166 @@
+"""Measured serial comparisons. No hit-rate or model-based extrapolation."""
+import math
+import re
+
+from .hints import digest
+from .metrics import economics, ratio, summarize
+
+
+def validate(value):
+    if not value:
+        raise ValueError("incomplete or incompatible comparison")
+
+
+def amount(n, positive=False):
+    validate(type(n) in (int, float) and 0 <= n <= 1e15 and (not positive or n > 0))
+    return n
+
+
+def distribution(values):
+    if not values:
+        return None
+    return dict(summarize(values), p99=round(sorted(values)[math.ceil(.99*len(values))-1], 4)
+                if len(values) >= 100 else None)
+
+
+def report(data):
+    # Each window is a whole replica group, including idle and failed work.
+    # Timed per-request pairs are a separate measure of foreground service.
+    source = data["source"]
+    validate(source in ("synthetic", "isolated", "business")
+             and type(data["concurrency"]) is int and data["concurrency"] == 1
+             and digest(data["workload"]) and digest(data["generation"]))
+    currency = data.get("currency")
+    validate(currency is None or re.fullmatch("[A-Z]{3}", currency))
+    slo = data.get("slo")
+    if slo is not None:
+        amount(slo["ttft_ms"], True)
+        amount(slo["tpot_ms"], True)
+    arms, rows, tickets = {}, {}, set()
+    for name in ("baseline", "candidate"):
+        arm = data[name]
+        validate(arm["mode"] in ("recompute", "demand", "prefetch", "adaptive")
+                 and arm["workload"] == data["workload"] and arm["generation"] == data["generation"]
+                 and digest(arm["group"]))
+        rate = arm.get("group_hour")
+        if rate is not None:
+            amount(rate, True)
+            validate(currency)
+        seconds = amount(arm["elapsed_s"], True)
+        window_cost = arm.get("extra_cost")
+        if window_cost is not None:
+            amount(window_cost)
+            validate(currency)
+        series = arm["requests"]
+        validate(isinstance(series, list) and 0 < len(series) <= 4096)
+        indexed = {}
+        ttft, prefill, tpot = [], [], []
+        compliant = 0
+        spent = prompts = outputs = consumed = dispatched = resolved = 0
+        known = reused = covered = 0
+        for row in series:
+            key = row["pair"]
+            validate(digest(key) and key not in indexed and digest(row["input_digest"]))
+            indexed[key] = row
+            n, out = row["input_tokens"], row["output_tokens"]
+            validate(type(n) is int and 0 < n <= 10**7 and type(out) is int and 0 <= out <= 10**7)
+            wall = amount(row["wall_ms"], True)
+            spent += wall
+            success = row["finish"] in ("stop", "length") and out > 0
+            if success:
+                validate(digest(row["output_digest"]))
+                first = amount(row["ttft_ms"], True)
+                decode = amount(row["decode_ms"])
+                validate(first + decode <= wall + .001 and wall > decode)
+                ttft.append(first)
+                prefill.append(wall - decode)
+                validate(out == 1 or decode > 0)
+                if out > 1 and decode > 0:
+                    tpot.append(decode / (out - 1))
+                    if slo and first <= slo["ttft_ms"] and tpot[-1] <= slo["tpot_ms"]:
+                        compliant += 1
+                prompts += n
+                outputs += out
+                cached = row.get("cached_tokens")
+                if cached is not None:
+                    validate(type(cached) is int and 0 <= cached <= n)
+                    known += 1
+                    covered += n
+                    reused += cached
+            evidence = row.get("prefetch")
+            if evidence is not None:
+                validate(arm["mode"] in ("prefetch", "adaptive") and digest(evidence["ticket"])
+                         and evidence["ticket"] not in tickets and evidence["submitted"] is True)
+                tickets.add(evidence["ticket"])
+                dispatched += 1
+                if evidence.get("consumed_ticket") is not None:
+                    validate(success and evidence["consumed_ticket"] == evidence["ticket"]
+                             and evidence["source"] == "engine"
+                             and evidence["pending_to_ready"] is True
+                             and amount(evidence["submit_ms"]) <= amount(evidence["ready_ms"])
+                             < amount(evidence["request_ms"])
+                             and evidence["request_ms"] + wall <= seconds * 1000 + .001
+                             and type(evidence["tokens"]) is int
+                             and cached is not None and 0 < evidence["tokens"] <= cached
+                             and evidence["input_digest"] == row["input_digest"])
+                    consumed += 1
+                    resolved += 1
+                elif (evidence.get("source") == "engine" and type(evidence.get("tokens")) is int
+                      and evidence["tokens"] == 0):
+                    resolved += 1
+        validate(spent <= seconds * 1000 + .001 * len(series))
+        cost = economics(seconds, prompts, outputs, rate, currency)
+        if rate is not None and window_cost is not None and prompts + outputs:
+            cost["all_in_per_million"] = ratio(seconds * rate / 3600 + window_cost,
+                                               prompts + outputs, 1e6)
+        else:
+            cost["all_in_per_million"] = None
+        arms[name] = dict(mode=arm["mode"], requests=len(series), successful=len(ttft),
+                          success_pct=ratio(len(ttft), len(series)),
+                          slo_rps=ratio(compliant, seconds, 1) if slo and len(tpot) == len(ttft) else None,
+                          ttft_ms=distribution(ttft), tpot_ms=distribution(tpot),
+                          synchronous_prefill_ms=sum(prefill),
+                          cache_coverage_pct=ratio(known, len(ttft)), token_hit_pct=ratio(reused, covered),
+                          submitted=dispatched, consumed=consumed, resolved=resolved,
+                          consumption_pct=ratio(consumed, resolved), cost=cost)
+        rows[name] = indexed
+    a, b = arms.values()
+    left, right = rows.values()
+    reason = None
+    if data["baseline"]["group"] != data["candidate"]["group"]:
+        reason = "different_replica_group"
+    elif list(left) != list(right) or any(
+        left[k]["input_digest"] != right[k]["input_digest"]
+        or left[k]["input_tokens"] != right[k]["input_tokens"] for k in left
+    ):
+        reason = "unpaired_workload"
+    elif any(v["successful"] != v["requests"] for v in arms.values()):
+        reason = "failed_requests"
+    elif any(any(left[k][f] != right[k][f] for f in ("output_digest", "output_tokens", "finish"))
+             for k in left):
+        reason = "output_mismatch"
+    elif a["mode"] == b["mode"]:
+        reason = "same_mode"
+    paired = reason is None
+    # Paired arms have equal successful token counts. Compare unrounded
+    # window costs to preserve very small differences.
+    def total(arm):
+        if arm.get("group_hour") is not None and arm.get("extra_cost") is not None:
+            return arm["elapsed_s"] * arm["group_hour"] / 3600 + arm["extra_cost"]
+
+    base, alt = total(data["baseline"]), total(data["candidate"])
+    same_rate = data["baseline"].get("group_hour") == data["candidate"].get("group_hour")
+    saved = None
+    if paired and same_rate:
+        saved = ratio(a["synchronous_prefill_ms"] - b["synchronous_prefill_ms"],
+                      a["synchronous_prefill_ms"])
+    return dict(schema="kv-shadow.benefit.v1", source=source, arms=arms,
+                generation=data["generation"], workload=data["workload"], slo=slo,
+                paired=paired, excluded_reason=reason,
+                paired_ttft_delta_ms=summarize(
+                    [left[k]["ttft_ms"] - right[k]["ttft_ms"] for k in left]) if paired else None,
+                effective_prefill_saving_pct=saved,
+                cost_saving_pct=ratio(base - alt, base)
+                if paired and base is not None and alt is not None else None,
+                prefetch_attributable=paired and a["mode"] == "demand" and b["mode"] == "prefetch"
+                and b["consumed"] == b["requests"] and source != "synthetic")

@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.0.2"
+VERSION = "1.1.0"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -25,12 +26,14 @@ CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
 ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
 # Explicit release inventory. A missing plugin must not shrink the expected payload.
 MODULES = """
-__init__ advice agent agent_sink blocks capacity capture catalog cold cold_ab comparison
+__init__ advice agent agent_sink agent_tier benefit blocks capacity capture catalog cold cold_ab comparison
+control hints native
 connector cost decision fast fleet_feed front hardware live long_ab metrics nexus node p0 plan_watch
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
 """.split()
-EXTRAS = ("docs/install.md", "examples/kv-tier.json.in", "examples/nexus-asset.example.json.in")
+EXTRAS = ("examples/demo.py", "docs/install.md", "docs/control.md", "examples/control.json.in",
+          "examples/kv-tier.json.in", "examples/nexus-asset.example.json.in")
 
 
 def require(condition, message):
@@ -228,6 +231,7 @@ def check_state(root, d):
 
 def config(args):
     from kvshadow.hardware import NATIVE_ONLY, detect, require_tier, restricted
+    from kvshadow.native import private_dir
 
     require(args.port is None or 1 <= args.port <= 65535, "invalid metrics port")
     require(15 <= args.interval <= 300, "interval must be 15..300 seconds")
@@ -249,8 +253,33 @@ def config(args):
     hardware = detect(args.hardware, (asset or {}).get("hardware_profile"),
                       manifest.get("hardware_profile"), manifest.get("hardware"))
     policy = NATIVE_ONLY if restricted(hardware) else "observe"
-    if args.manifest or args.cpu_mib or args.disk_mib or args.vllm_python:
+    if args.group_hour is not None or args.currency is not None:
+        require(args.group_hour and 0 < args.group_hour < math.inf
+                and re.fullmatch("[A-Z]{3}", args.currency or "") and (log or args.port),
+                "pricing needs an input, positive --group-hour and three-letter --currency")
+    backend = args.backend
+    if backend == "auto":
+        # Retain the original explicit arena budget contract for 1.0 clients.
+        backend = ("fs" if args.cache_root else "arena" if args.disk_mib else
+                   "cpu" if args.cpu_mib else "observe")
+    if (backend != "observe" or args.manifest or args.cpu_mib or args.disk_mib
+            or args.vllm_python or args.agent_dir or args.cache_root or args.cache_decode):
         require_tier(hardware)
+    require(not args.cache_decode or backend in ("cpu", "fs", "gds"), "invalid decode backend")
+    require(not args.agent_dir or backend == "fs", "Agent hints require native fs")
+    require(not args.cache_root or backend in ("fs", "gds"), "unexpected --cache-root")
+    require(not args.disk_mib or backend == "arena", "native storage uses an external quota")
+    require(not args.gds_verified or backend == "gds", "unexpected --gds-verified")
+    require(backend != "gds" or args.gds_verified, "GDS needs verified device and filesystem")
+    cache_root = agent_dir = None
+    if backend in ("fs", "gds"):
+        require(args.cache_root, "native filesystem needs --cache-root")
+        cache_root = str(private_dir(args.cache_root))
+        if args.agent_dir:
+            require(args.vllm_python, "Agent hints require --vllm-python API validation")
+            agent_dir = str(private_dir(args.agent_dir))
+            require(not Path(agent_dir).is_relative_to(cache_root)
+                    and not Path(cache_root).is_relative_to(agent_dir), "use separate directories")
     spill = None
     if args.spill_file:
         require(log and policy == NATIVE_ONLY, "--spill-file needs native NVMe mode and --log")
@@ -261,10 +290,12 @@ def config(args):
     if restricted(hardware):
         require(args.native != "required", "native NVMe observation does not build tier libraries")
     ns = None
-    if args.manifest or args.cpu_mib or args.disk_mib:
+    if backend != "observe" or args.manifest or args.cpu_mib:
         from kvshadow.nvme.shadow_resources import namespace
-        require(sys.platform == "linux" and args.manifest and args.cpu_mib > 0
-                and args.disk_mib > 0, "tier needs Linux, --manifest, --cpu-mib and --disk-mib")
+        require(sys.platform == "linux" and args.manifest and backend != "observe",
+                "tier needs Linux, --manifest and an offloading backend")
+        require((args.cpu_mib == 0 if backend == "gds" else args.cpu_mib > 0)
+                and (backend != "arena" or args.disk_mib > 0), "invalid tier budget")
         require(all(isinstance(manifest.get(k), str)
                 and manifest[k].strip() for k in
                 ("tenant", "weights", "engine", "dtype", "tokenizer", "template")),
@@ -275,32 +306,41 @@ def config(args):
                 and isinstance(manifest.get("layout"), dict) and manifest["layout"],
                 "requires one replica and an explicit KV layout")
         ns = namespace(**manifest)
-        policy = "vllm_cpu_nvme"
+        if agent_dir:
+            require(manifest["layout"].get("groups") == 1
+                    and manifest["layout"].get("attention") == "full"
+                    and type(manifest["layout"].get("block_tokens")) is int
+                    and 16 <= manifest["layout"]["block_tokens"] <= 4096,
+                    "Agent hints need one full-attention group with explicit block_tokens")
+        policy = "vllm_cpu_nvme" if backend == "arena" else "vllm_native_" + backend
+        if cache_root:
+            path = Path(cache_root) / ns
+            require(not os.path.lexists(path) or private_dir(path), "invalid cache namespace")
     require(not args.vllm_python or ns, "--vllm-python requires a tier")
     return dict(port=args.port, log=log, interval=args.interval, systemd=args.systemd,
                 hardware=hardware, kv_policy=policy, spill_file=spill,
-                asset=asset, native="off" if restricted(hardware) else args.native,
+                asset=asset, native="off" if args.native == "auto" and backend != "arena" else args.native,
+                backend=backend, cache_root=cache_root, agent_dir=agent_dir,
+                block_tokens=manifest["layout"]["block_tokens"] if agent_dir else None,
+                group_hour=args.group_hour, currency=args.currency, decode=args.cache_decode,
                 generation=ns, cpu_mib=args.cpu_mib,
                 disk_mib=args.disk_mib, vllm_python=str(args.vllm_python.absolute())
                 if args.vllm_python else None)
 
 
 def reserve_check(parent, c, private):
+    from kvshadow.native import resources
+    budget = resources(c)
+    require(budget["storage_ok"] is not False, "native cache filesystem under pressure")
     space = shutil.disk_usage(parent)
     floor = min(256 << 30, space.total // 32) if c["disk_mib"] else 0
     need = (c["disk_mib"] + (256 if private else 8)) << 20
     require(space.free >= need + floor, "not enough disk after free-space reserve")
     if c["cpu_mib"]:
-        ram = next(int(line.split()[1]) * 1024 for line in Path("/proc/meminfo").read_text()
-                   .splitlines() if line.startswith("MemAvailable:"))
-        cg = Path("/sys/fs/cgroup")
-        try:
-            ram = min(ram, int((cg / "memory.max").read_text())
-                      - int((cg / "memory.current").read_text()))
-        except (ValueError, OSError):
-            pass
-        require(c["cpu_mib"] << 20 <= ram // 2, "CPU staging exceeds half of available RAM")
-    return dict(free_bytes=space.free, minimum_free_bytes=need + floor)
+        ram = budget["available_bytes"]
+        require(ram is not None and c["cpu_mib"] << 20 <= ram // 2,
+                "CPU staging exceeds half of available RAM or headroom unknown")
+    return dict(free_bytes=space.free, minimum_free_bytes=need + floor, resources=budget)
 
 
 def build(stage, mode):
@@ -487,13 +527,19 @@ def disable(root, d):
 
 
 def status(root, d):
+    from kvshadow.native import resources
     c = d["config"]
+    require(c["generation"] is None or re.fullmatch("[0-9a-f]{64}", c["generation"]),
+            "invalid cache generation")
     return dict(installed=True, version=d["version"], native=d["native"],
+                backend=c.get("backend"), generation=c["generation"], resources=resources(c),
+                agent_hints=bool(c.get("agent_dir")), group_hour=c.get("group_hour"),
+                currency=c.get("currency"),
                 hardware=c.get("hardware"), kv_policy=c.get("kv_policy"),
                 cold_report=str(root / "run/cold.json") if "cold.json" in output_names(c) else None,
                 private_runtime=d["private_runtime"], cpu_mib=c["cpu_mib"],
                 disk_mib=c["disk_mib"], timer=timer_paths(root)[1][0].name if c["systemd"] else None,
-                connector=str(root / "kv-transfer.json") if c["disk_mib"] else None,
+                connector=str(root / "kv-transfer.json") if c["generation"] else None,
                 vllm_import_checked=bool(c["vllm_python"]), feed=str(root / "run/feed.json")
                 if c["asset"] else None, inference_modified=False)
 
@@ -519,6 +565,7 @@ def collect_sample(root, d):
     require(c["log"] or c["port"], "no input configured, use --log or --port at install")
     out = root / "run"
     results = dict(sampled=True, output=str(out))
+    price = ["--group-hour", c["group_hour"], "--currency", c["currency"]] if c.get("group_hour") else []
     if c["log"]:
         if "cold.json" in output_names(c):
             log = Path(c["log"])
@@ -527,7 +574,7 @@ def collect_sample(root, d):
                 spill = Path(c["spill_file"])
                 if not spill.is_symlink() and spill.is_file():
                     require(not spill.samefile(log), "spill file cannot be the input log")
-        run_module(root, py, "p0", ["--log", c["log"], "--meter", "--out", out], out)
+        run_module(root, py, "p0", ["--log", c["log"], "--meter", "--out", out, *price], out)
         if "cold.json" in output_names(c):
             from kvshadow.cold import observe
             report = observe(Path(c["log"]), c.get("spill_file"), out / "cold.json")
@@ -541,7 +588,7 @@ def collect_sample(root, d):
             tmp.write_text(json.dumps(data, allow_nan=False))
             tmp.replace(out / "feed.json")
     if c["port"]:
-        run_module(root, py, "live", [c["port"]], out)
+        run_module(root, py, "live", [c["port"], *price], out)
         result = json.loads((out / f'live-{c["port"]}.json').read_text())
         require(result.get("status") == "observed", "metrics endpoint unavailable")
     return results
@@ -550,6 +597,10 @@ def collect_sample(root, d):
 def install(root, args):
     src = verify_release(BASE)
     c = config(args)
+    for path in (c["cache_root"], c["agent_dir"]):
+        if path:
+            require(not root.is_relative_to(path) and not Path(path).is_relative_to(root),
+                    "engine data and sockets must be outside the installation")
     private = bool(args.bootstrap_runtime)
     if os.path.lexists(root):
         d = metadata(root)
@@ -587,6 +638,11 @@ def install(root, args):
         native = build(stage, c["native"])
         if c["disk_mib"]:
             tier(stage, root, c)
+        elif c["generation"]:
+            from kvshadow import native as backend
+            (stage / "kv-transfer.json").write_text(json.dumps(backend.connector(c), indent=2) + "\n")
+            if c["vllm_python"]:
+                backend.probe(stage, c)
         if c["systemd"]:
             timer_files(stage, root, c)
         d = dict(schema=SCHEMA, prefix=str(root), version=VERSION, uid=os.getuid(),
@@ -651,6 +707,11 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bootstrap-runtime", type=Path, help=argparse.SUPPRESS)
     cmds = p.add_subparsers(dest="action", required=True)
+    control = cmds.add_parser("control", help="process trusted JSONL from stdin")
+    control.add_argument("config", type=Path)
+    control.add_argument("--dispatch", action="store_true", help="allow local Agent hints")
+    control.add_argument("--nexus-dir", type=Path, help="publish final request choices")
+    cmds.add_parser("benefit", help="analyse paired JSON from stdin")
     for cmd in ("install", "uninstall", "status", "doctor", "sample"):
         sub = cmds.add_parser(cmd, aliases=["unstall"] if cmd == "uninstall" else [])
         default = BASE if (BASE / MARK).is_file() else Path.home() / ".kv-shadow"
@@ -670,6 +731,14 @@ def parser():
             sub.add_argument("--systemd", action="store_true", help="user observation timer")
             sub.add_argument("--native", choices=["auto", "off", "required"], default="auto")
             sub.add_argument("--manifest", type=Path, help="opt-in vLLM tier identity")
+            sub.add_argument("--backend", choices=["auto", "observe", "cpu", "fs", "gds", "arena"],
+                             default="auto")
+            sub.add_argument("--cache-root", type=Path, help="engine-owned private filesystem root")
+            sub.add_argument("--agent-dir", type=Path, help="private directory for Agent hint socket")
+            sub.add_argument("--cache-decode", action="store_true", help="also save decode blocks")
+            sub.add_argument("--gds-verified", action="store_true", help="operator verified GDS support")
+            sub.add_argument("--group-hour", type=float, help="whole replica group hourly cost")
+            sub.add_argument("--currency")
             sub.add_argument("--cpu-mib", type=int, default=0)
             sub.add_argument("--disk-mib", type=int, default=0)
             sub.add_argument("--vllm-python", type=Path, help="check existing host engine imports")
@@ -702,12 +771,16 @@ def main(args):
         if args.action == "sample":
             return root, sample(root, d)
         if args.action == "doctor":
-            if d["config"]["disk_mib"]:
+            if d["config"]["generation"]:
                 from kvshadow.hardware import require_tier
                 require_tier()
             self_test(root, interpreter(root, d))
             if d["config"]["vllm_python"]:
-                probe(root, d["config"]["vllm_python"])
+                if d["config"]["disk_mib"]:
+                    probe(root, d["config"]["vllm_python"])
+                else:
+                    from kvshadow.native import probe as native_probe
+                    native_probe(root, d["config"])
             if d["config"]["systemd"]:
                 check_timer(root, True)
                 ctl("is-active", timer_paths(root)[1][0].name)
@@ -718,8 +791,23 @@ if __name__ == "__main__":
     args = parser().parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
+        if args.action in ("control", "benefit"):
+            os.umask(0o077)
+            sys.path.insert(0, str(BASE))
+            if (BASE / MARK).is_file():
+                check_inventory(BASE, metadata(BASE))
+            if args.action == "control":
+                from kvshadow.control import stream
+                stream(args, sys.stdin.buffer)
+            else:
+                from kvshadow.benefit import report
+                raw = sys.stdin.buffer.read((4 << 20) + 1)
+                require(len(raw) <= 4 << 20, "oversize evidence")
+                print(json.dumps(report(json.loads(raw)), allow_nan=False))
+            sys.exit(0)
         root, result = main(args)
         print(json.dumps(dict(ok=True, action=args.action, prefix=str(root), **result)))
-    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as e:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
+            OverflowError, sqlite3.Error, subprocess.SubprocessError) as e:
         print(json.dumps(dict(ok=False, action=args.action, error=str(e))))
         sys.exit(1)

@@ -37,6 +37,12 @@ def publish(root, models, event):
             restore_ms=src["restore_ms"], ms_per_token=src["ms_per_token"],
             policy=policy)
     reply = advice(event["key"], model, choices)
+    write_reply(root, reply)
+
+
+def write_reply(root, reply):
+    if not re.fullmatch("[a-f0-9]{64}", reply["key"]):
+        raise ValueError("invalid request key")
     raw = json.dumps(reply, allow_nan=False).encode()
     now = time.time()
     if len(raw) >= 32768 or not 0 <= now * 1000 - reply["stamp_ms"] < 2000:
@@ -45,20 +51,35 @@ def publish(root, models, event):
     count = 0
     for p in root.iterdir():
         if re.fullmatch("[0-9a-f]{64}", p.name):
+            if p.is_symlink() or not p.is_file():
+                raise ValueError("unexpected route entry")
             if now - p.stat().st_mtime > 2:
+                if not owned(p):
+                    raise ValueError("foreign route entry")
                 p.unlink()
             else:
                 count += 1
     if count >= 512:
         raise ValueError("publisher full")
+    dest = root / reply["key"]
+    if dest.exists() and not owned(dest):
+        raise ValueError("foreign prediction")
     with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
         stage = Path(f.name)
         try:
             f.write(raw)
             f.close()
-            stage.replace(root / reply["key"])
+            stage.replace(dest)
         finally:
             stage.unlink(missing_ok=True)
+
+
+def owned(path):
+    from .nexus import read
+
+    obj = read(path)
+    return (isinstance(obj, dict) and obj.get("key") == path.name
+            and {"stamp_ms", "choices", "model"} <= obj.keys())
 
 
 def main():

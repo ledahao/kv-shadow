@@ -35,7 +35,10 @@ def parse(text):
             key = "ok" if re.search(r'finished_reason="(stop|length)"', labels) else "other"
         elif key not in KEYS:
             continue
-        models.add(re.search(r'model_name="([^"]+)"', labels)[1])
+        model = re.search(r'(?:^|,)\s*model_name="([^"]+)"', labels)
+        if not model:
+            raise ValueError("missing model label")
+        models.add(model[1])
         n = float(value)
         if not math.isfinite(n) or n < 0:
             raise ValueError("counter")

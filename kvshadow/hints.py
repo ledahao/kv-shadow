@@ -1,0 +1,181 @@
+"""Private, non-blocking vLLM hint transport. No token IDs, KV data or remote RPC."""
+
+import json
+import os
+import re
+import secrets
+import select
+import socket
+import stat
+import time
+from collections import Counter, OrderedDict
+from pathlib import Path
+
+from .hardware import require_tier
+from .native import private_dir
+
+LIMIT = 128
+DATAGRAM = 12288
+
+
+def digest(value):
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) is not None
+
+
+def pack(generation, ticket, keys, deadline):
+    if not digest(generation) or not digest(ticket):
+        raise ValueError("invalid hint binding")
+    return json.dumps([generation, ticket, keys, deadline], allow_nan=False).encode()
+
+
+class Channel:
+    def __init__(self, directory, name=None):
+        require_tier()
+        self.path = private_dir(directory) / (name or ("ack-" + secrets.token_hex(8)))
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        try:
+            for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                if self.sock.getsockopt(socket.SOL_SOCKET, opt) < 2 * DATAGRAM:
+                    self.sock.setsockopt(socket.SOL_SOCKET, opt, 2 * DATAGRAM)
+            self.sock.bind(str(self.path))
+            self.identity = self.path.lstat().st_ino
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def submit(self, generation, ticket, keys, deadline):
+        message = pack(generation, ticket, keys, deadline)
+        if len(message) > DATAGRAM:
+            return False
+        try:
+            path = self.path.parent / "prefetch.sock"
+            if not stat.S_ISSOCK(path.lstat().st_mode) or path.stat().st_uid != os.getuid():
+                return False
+            return self.sock.sendto(message, str(path)) == len(message)
+        except OSError:
+            return False
+
+    def receipts(self):
+        for _ in range(32):
+            try:
+                data, address = self.sock.recvfrom(256)
+            except BlockingIOError:
+                return
+            if address == str(self.path.parent / "prefetch.sock"):
+                yield json.loads(data)
+
+    def close(self):
+        self.sock.close()
+        try:
+            if self.path.lstat().st_ino == self.identity and self.path.is_socket():
+                self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+class Inbox(Channel):
+    """One pending request per engine. No file access or thread creation per poll."""
+
+    def __init__(self, directory, generation, capacity, block_bytes):
+        require_tier()
+        if not digest(generation) or block_bytes <= 0:
+            raise ValueError("invalid hint configuration")
+        self.generation = generation
+        self.limit = min(LIMIT, min(32 << 20, capacity // 16) // block_bytes)
+        super().__init__(directory, "prefetch.sock")
+        self.active = None
+        self.seen = OrderedDict()
+        self.stats = Counter()
+        self.next_at = 0
+        self.reset_at = 0
+
+    def pending(self):
+        if self.active is not None:
+            return True
+        if not self.limit or time.monotonic() < self.next_at:
+            return False
+        poll = select.poll()
+        poll.register(self.sock, select.POLLIN)
+        return bool(poll.poll(0))
+
+    def receive(self, now):
+        if now < self.next_at or not self.limit:
+            return None
+        try:
+            raw, address = self.sock.recvfrom(DATAGRAM + 1)
+        except BlockingIOError:
+            return None
+        try:
+            if (len(raw) > DATAGRAM or not isinstance(address, str)
+                    or Path(address).parent != self.path.parent
+                    or not re.fullmatch(r"ack-[a-f0-9]{16}", Path(address).name)):
+                raise ValueError()
+            generation, ticket, keys, deadline = json.loads(raw)
+            if (generation != self.generation or not digest(ticket) or ticket in self.seen
+                    or type(deadline) not in (float, int) or not 0 < deadline - now <= 3
+                    or deadline <= self.reset_at or not isinstance(keys, list)
+                    or not 0 < len(keys) <= self.limit or not all(map(digest, keys))
+                    or len(set(keys)) != len(keys)):
+                raise ValueError()
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            self.stats["rejected"] += 1
+            return None
+        self.next_at = now + .25
+        self.seen[ticket] = None
+        self.reply = address, ticket
+        self.waited = False
+        if len(self.seen) > 256:
+            self.seen.popitem(last=False)
+        return ticket, keys, deadline
+
+    def poll(self, parent, context, offload_key):
+        now = time.monotonic()
+        if self.active is None:
+            message = self.receive(now)
+            if not message:
+                return
+            ticket, hashes, deadline = message
+            req = context(req_id="kvshadow-" + ticket)
+            keys = [offload_key(bytes.fromhex(h), 0) for h in hashes]
+            parent.on_new_request(req)
+            self.active = (req, keys, deadline)
+            self.stats["accepted"] += 1
+        req, keys, deadline = self.active
+        try:
+            if now >= deadline:
+                self.stats["expired"] += 1
+            else:
+                # vLLM 0.35 lookup queues secondary->CPU promotion. No pins or
+                # store jobs: these are speculative, freely evictable reads.
+                pending = False
+                for key in keys:
+                    state = parent.lookup(key, req).name
+                    if state == "MISS":
+                        self.stats["miss"] += 1
+                        break
+                    if state in ("HIT_PENDING", "RETRY"):
+                        self.waited |= state == "HIT_PENDING"
+                        pending = True
+                    elif state != "HIT":
+                        raise ValueError("unknown native lookup state")
+                else:
+                    if pending:
+                        # No pins. Recheck the full prefix in the same callback.
+                        return
+                    self.stats["ready"] += 1
+                    address, ticket = self.reply
+                    self.sock.sendto(json.dumps([ticket, time.monotonic(), self.waited]).encode(),
+                                     address)
+        except Exception:
+            self.stats["failed"] += 1
+        self.active = None
+        parent.on_request_finished(req)
+
+    def reset(self):
+        # Ignore queued datagrams for their maximum possible lifetime. A
+        # manager handle is only valid during serve_external_requests().
+        self.reset_at = time.monotonic() + 3
+        self.next_at = self.reset_at
+        if self.active:
+            self.active = (*self.active[:2], 0)

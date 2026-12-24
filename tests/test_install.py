@@ -75,6 +75,52 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("native NVMe only", result["error"])
         self.assertEqual(list(self.home.iterdir()), [manifest])
 
+    def test_native_protection_and_metering(self):
+        for backend in ("fs", "gds", "cpu", "arena"):
+            error = self.call("install", "--hardware", "gb10", "--backend", backend,
+                              fail=True)["error"]
+            self.assertIn("native NVMe only", error)
+        params = ("install", "--hardware", "gb10", "--log", LOG, "--group-hour", 20)
+        self.call(*params, fail=True)
+        self.call(*params, "--currency", "CNY")
+        self.assertEqual(self.call("status")["group_hour"], 20)
+        self.call("sample", installed=True)
+        self.call("uninstall")
+
+    @unittest.skipUnless(sys.platform == "linux", "native vLLM config requires Linux")
+    def test_engine_owned(self):
+        data = self.home / "data"
+        data.mkdir(mode=0o700)
+        external = data / "sentinel"
+        external.write_text("keep")
+        args = ("install", "--manifest", TIER)
+        fs = ("--cache-root", data)
+        self.call(*args, *fs, "--cpu-mib", 2, "--disk-mib", 4, fail=True)
+        self.call(*args, *fs, "--backend", "gds", fail=True)
+        self.call(*args, *fs, "--cpu-mib", 2, "--vllm-python", "/missing", fail=True)
+        self.assertFalse(self.root.exists())
+        for extra, name in ((("--cpu-mib", 2), "CPUOffloadingSpec"),
+                            ((*fs, "--cpu-mib", 2), "TieringOffloadingSpec"),
+                            ((*fs, "--backend", "gds", "--gds-verified"), "FSOffloadingSpec")):
+            result = self.call(*args, *extra, "--cache-decode")
+            self.assertFalse((self.root / "cache").exists())
+            cfg = json.loads(Path(result["connector"]).read_text())
+            self.assertEqual(cfg["kv_connector"], "OffloadingConnector")
+            native = cfg["kv_connector_extra_config"]
+            self.assertEqual(native["spec_name"], name)
+            self.assertFalse(native["offload_prompt_only"])
+            if name == "TieringOffloadingSpec":
+                tier, = native["secondary_tiers"]
+                self.assertEqual(tier["type"], "fs")
+                self.assertEqual(Path(tier["root_dir"]), data / result["generation"])
+                self.assertTrue(result["resources"]["storage_ok"])
+            if name == "FSOffloadingSpec":
+                self.assertNotIn("cpu_bytes_to_use", native)
+            self.call("doctor", installed=True)
+            self.call("uninstall", installed=True)
+            self.assertEqual(external.read_text(), "keep")
+            self.assertEqual(list(self.home.iterdir()), [data])
+
     def test_detected_gb10_stays_restricted_after_removing_probe(self):
         smi = self.home / "nvidia-smi"
         smi.write_text('#!/bin/sh\necho "NVIDIA RTX PRO 6000"\necho "NVIDIA GB10"\n')
@@ -254,7 +300,8 @@ else:
                 dst.write_bytes(archive.extractfile(entry).read())
         verify_release(folder)
         for rel in ("kvshadow/nvme/plugin.py", "kvshadow/hardware.py",
-                    "docs/install.md", "examples/kv-tier.json.in"):
+                    "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
+                    "kvshadow/agent_tier.py", "docs/control.md"):
             with self.subTest(rel=rel):
                 f = folder / rel
                 data = f.read_bytes()
