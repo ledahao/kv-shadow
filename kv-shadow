@@ -1,0 +1,97 @@
+#!/bin/sh
+# Run from a release or from the private installation. Never change system Python.
+set -eu
+umask 077
+base=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+fail() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
+if [ "$#" -eq 0 ]; then set -- --help; fi
+usable() {
+    "$1" -I -B -S -c 'import sys,sqlite3,hashlib,fcntl,ssl,ctypes,socket
+assert sys.version_info >= (3,11)
+assert sqlite3.sqlite_version_info >= (3,25,0)
+assert sqlite3.connect(":memory:").execute("select json_valid(1)").fetchone()[0]' 2>/dev/null
+}
+if [ -f "$base/.kv-shadow.json" ]; then
+    if [ -x "$base/python/bin/python3" ] && usable "$base/python/bin/python3"; then
+        exec "$base/python/bin/python3" -I -B -S "$base/manage.py" "$@"
+    fi
+    if [ -f "$base/interpreter" ]; then
+        read -r py < "$base/interpreter"
+        if usable "$py"; then exec "$py" -I -B -S "$base/manage.py" "$@"; fi
+    fi
+fi
+if [ -z "${KV_SHADOW_RUNTIME_ARCHIVE:-}" ] || [ "$1" != install ]; then
+    for py in "${KV_SHADOW_PYTHON:-}" python3 python3.14 python3.13 python3.12 python3.11 "${HOME:-/nonexistent}/.local/bin/python3.12"; do
+        if [ -n "$py" ] && usable "$py"; then exec "$py" -I -B -S "$base/manage.py" "$@"; fi
+    done
+    if command -v uv >/dev/null; then
+        py=$(uv --no-config --offline --no-cache python find '>=3.11' 2>/dev/null || true)
+        if [ -n "$py" ] && usable "$py"; then exec "$py" -I -B -S "$base/manage.py" "$@"; fi
+    fi
+fi
+# Never execute an interpreter from an arbitrary --prefix supplied to the CLI.
+# For the default path, only trust an existing owner-private directory in our home.
+private="${HOME:-/nonexistent}/.kv-shadow"
+if [ "$1" != install ] && [ -d "$private" ] && [ ! -L "$private" ] && [ -f "$private/.kv-shadow.json" ] &&
+   [ ! -L "$private/python" ] && [ -x "$private/python/bin/python3" ]; then
+    case "$(uname -s)" in
+        Darwin) owner=$(stat -f '%u:%Lp' "$private") ;;
+        *) owner=$(stat -c '%u:%a' "$private") ;;
+    esac
+    if [ "$owner" = "$(id -u):700" ] && usable "$private/python/bin/python3"; then
+        exec "$private/python/bin/python3" -I -B -S "$base/manage.py" "$@"
+    fi
+fi
+if [ "$#" -eq 1 ] && [ -n "${HOME:-}" ] && [ ! -e "$private" ] && [ ! -L "$private" ] &&
+   [ ! -f "$base/.kv-shadow.json" ]; then
+    case "$1" in
+        uninstall|unstall|status)
+            printf '{"ok":true,"action":"%s","installed":false,"changed":false}\n' "$1"
+            exit 0 ;;
+    esac
+fi
+# Digests from uv 0.11.7's Python distribution metadata. Only unpack a verified archive.
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64) target=x86_64-unknown-linux-gnu; sha=3c3427e5628648478da2aa227472c350475a68bc58109f1b43849636a4aecb89 ;;
+    Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-gnu; sha=953dcf67ff395d5baff77ef60bc852aaadad4c169e9b8d65dbc40ab9461a13e3 ;;
+    Darwin-arm64) target=aarch64-apple-darwin; sha=38f71c324ae14ee5ef844c62e06b6faa5ba3040c898b4c1d03b8b6e88794356b ;;
+    Darwin-x86_64) target=x86_64-apple-darwin; sha=bf9e2eb4834272cae196e4a8473d48f15878114cedbc278fe53cd85ab28dc0ed ;;
+    *) fail "Supply Python 3.11+ using KV_SHADOW_PYTHON on this platform" ;;
+esac
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/kv-bootstrap.XXXXXXXX") || fail "Cannot create private staging directory"
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+pkg="cpython-3.12.13+20260414-$target-install_only_stripped.tar.gz"
+asset="python-build-standalone/releases/download/20260414/cpython-3.12.13%2B20260414-$target-install_only_stripped.tar.gz"
+url="https://releases.astral.sh/github/$asset"
+fallback="https://github.com/astral-sh/$asset"
+if [ -n "${KV_SHADOW_RUNTIME_ARCHIVE:-}" ]; then
+    cp "$KV_SHADOW_RUNTIME_ARCHIVE" "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
+elif [ -f "$base/$pkg" ]; then
+    cp "$base/$pkg" "$tmp/runtime.tgz" || fail "Cannot read bundled runtime"
+elif [ "${KV_SHADOW_OFFLINE:-0}" = 1 ]; then
+    fail "Offline: supply Python 3.11+ or the verified standalone runtime archive"
+elif command -v curl >/dev/null; then
+    fetch() {
+        curl -q -fsSL --proto '=https' --proto-redir '=https' --max-filesize 80000000 --connect-timeout 12 --max-time 300 -o "$tmp/runtime.tgz" "$1"
+    }
+    fetch "$url" || fetch "$fallback" || fail "Runtime download failed"
+elif command -v wget >/dev/null; then
+    wget --https-only -q -T 30 -t 2 -O "$tmp/runtime.tgz" "$url" ||
+        wget --https-only -q -T 30 -t 2 -O "$tmp/runtime.tgz" "$fallback" || fail "Runtime download failed"
+else
+    fail "Supply curl, wget or KV_SHADOW_RUNTIME_ARCHIVE"
+fi
+cd "$tmp"
+if command -v sha256sum >/dev/null; then
+    got=$(sha256sum runtime.tgz)
+elif command -v shasum >/dev/null; then
+    got=$(shasum -a 256 runtime.tgz)
+else
+    fail "A SHA-256 verification tool is required"
+fi
+[ "${got%% *}" = "$sha" ] || fail "Python runtime checksum mismatch"
+tar --no-same-owner -xzf runtime.tgz || fail "Cannot extract runtime with tar"
+usable "$tmp/python/bin/python3" || fail "Incompatible private runtime"
+cd - >/dev/null
+"$tmp/python/bin/python3" -I -B -S "$base/manage.py" --bootstrap-runtime "$tmp/python" "$@"

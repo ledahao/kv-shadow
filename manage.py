@@ -1,0 +1,576 @@
+"""KV Shadow user-local lifecycle. The CLI never starts or edits an inference engine."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+BASE = Path(__file__).resolve().parent
+MARK = ".kv-shadow.json"
+VERSION = "1.0.0"
+SCHEMA = "kv-shadow.install.v1"
+RUN_FILES = {"shadow.db", "shadow.db-shm", "shadow.db-wal", "shadow.db-journal",
+             "nexus.json", "summary.json", "summary.md", "feed.json"}
+CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
+               "index.sqlite-journal", "io.jsonl"}
+ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def payload(base):
+    files = [base / f for f in ENTRY]
+    for pattern in ("*.py", "prefix.cc", "nvme/*.py", "nvme/reader.c"):
+        files.extend((base / "kvshadow").glob(pattern))
+    files.extend(base / "examples" / f for f in ("synthetic.txt", "workspace.txt"))
+    for p in sorted(files):
+        require(p.is_file() and not p.is_symlink(), f"invalid package file {p.name}")
+        yield p.relative_to(base)
+
+
+def metadata(root):
+    require(not root.is_symlink() and root.is_dir() and not root.is_mount(),
+            "not a private installation directory")
+    st = root.stat()
+    require(st.st_uid == os.getuid() and not st.st_mode & 0o077, "unsafe owner or mode")
+    mark = root / MARK
+    require(mark.is_file() and not mark.is_symlink(), "unmanaged directory, refusing")
+    d = json.loads(mark.read_text())
+    require(d.get("schema") == SCHEMA and d["prefix"] == str(root)
+            and [st.st_dev, st.st_ino] == d["identity"] and d["uid"] == os.getuid(),
+            "installation identity mismatch")
+    return d
+
+
+def inventory(root):
+    """Compare all paths without following aliases. Hash program files, never hash the arena."""
+    result = {}
+    for here, dirs, files in os.walk(root, onerror=raise_walk):
+        if Path(here) == root:
+            dirs[:] = [name for name in dirs if name not in ("run", "cache")]
+        for name in dirs + files:
+            p = Path(here) / name
+            rel = p.relative_to(root)
+            if rel.as_posix() == MARK:
+                continue
+            if rel.parts[0] == "kvshadow" and "__pycache__" in rel.parts:
+                if p.is_dir() and not p.is_symlink() and not p.is_mount() and p.name == "__pycache__":
+                    continue
+                source = p.parent.parent / (name.split(".")[0] + ".py")
+                require(p.parent.name == "__pycache__" and p.is_file() and not p.is_symlink()
+                        and not p.is_mount() and source.is_file()
+                        and re.fullmatch(r"\w+\.cpython-\d+[a-z]*(\.opt-[12])?\.pyc", name),
+                        f"unexpected bytecode file {rel}")
+                continue
+            if p.is_symlink():
+                require(rel.parts[0] == "python" and p.resolve().is_relative_to(root / "python"),
+                        f"unexpected link {rel}")
+                record = "link:" + os.readlink(p)
+            elif p.is_dir():
+                require(not p.is_mount(), f"nested mount {rel}")
+                record = "dir"
+            else:
+                require(p.is_file(), f"unexpected object {rel}")
+                record = sha(p)
+            result[str(rel)] = record
+    return result
+
+
+def raise_walk(err):
+    raise err
+
+
+def validate(root, d, *, full=True):
+    if full:
+        check_inventory(root, d)
+    check_state(root, d)
+
+
+def check_inventory(root, d):
+    actual = inventory(root)
+    if actual != d["files"]:
+        mismatches = sorted(k for k in actual.keys() | d["files"].keys()
+                            if actual.get(k) != d["files"].get(k))
+        raise ValueError("unexpected, missing or changed files: " + ", ".join(mismatches[:5]))
+
+
+def check_state(root, d):
+    for name, allowed in (("run", RUN_FILES), ("cache", CACHE_FILES)):
+        folder = root / name
+        if name == "cache" and not d["config"]["disk_mib"]:
+            require(not os.path.lexists(folder), "foreign cache directory")
+            continue
+        require(folder.is_dir() and not folder.is_symlink() and not folder.is_mount()
+                and [folder.stat().st_dev, folder.stat().st_ino] == d["state"][name],
+                f"replaced {name} directory")
+        if name == "run":
+            allowed = set(allowed) if d["config"]["log"] else set()
+            if not d["config"]["asset"]:
+                allowed.discard("feed.json")
+            if d["config"]["port"]:
+                allowed.add(f'live-{d["config"]["port"]}.json')
+        for p in folder.iterdir():
+            valid = p.name in allowed or (name == "run" and p.name.endswith(".tmp")
+                                          and p.name[:-4] in allowed)
+            require(valid and p.is_file() and not p.is_symlink() and not p.is_mount()
+                    and p.stat().st_nlink == 1 and p.stat().st_uid == os.getuid(),
+                    f"unmanaged {name} entry {p.name}")
+    if d["config"]["disk_mib"]:
+        arena = root / "cache/arena"
+        require(arena.stat().st_size == d["config"]["disk_mib"] << 20
+                and [arena.stat().st_dev, arena.stat().st_ino] == d["arena"],
+                "arena missing, replaced or resized")
+
+
+def config(args):
+    require(args.port is None or 1 <= args.port <= 65535, "invalid metrics port")
+    require(15 <= args.interval <= 300, "interval must be 15..300 seconds")
+    require(not args.systemd or args.port or args.log, "timer requires --port or --log")
+    require(not args.asset or args.log, "Nexus feed needs --log and --asset")
+    log = str(args.log.resolve(strict=True)) if args.log else None
+    if log:
+        require(Path(log).is_file() and os.access(log, os.R_OK), "invalid input log")
+    asset = None
+    if args.asset:
+        from kvshadow.nexus import ASSETS
+        a = json.loads(args.asset.read_text())
+        require(set(a) == set(ASSETS) and all(isinstance(v, str) and
+                re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", v) for v in a.values()), "invalid asset")
+        asset = a
+    ns = None
+    if args.manifest or args.cpu_mib or args.disk_mib:
+        from kvshadow.nvme.shadow_resources import namespace
+        require(sys.platform == "linux" and args.manifest and args.cpu_mib > 0
+                and args.disk_mib > 0, "tier needs Linux, --manifest, --cpu-mib and --disk-mib")
+        manifest = json.loads(args.manifest.read_text())
+        require(isinstance(manifest, dict) and all(isinstance(manifest.get(k), str)
+                and manifest[k].strip() for k in
+                ("tenant", "weights", "engine", "dtype", "tokenizer", "template")),
+                "nonempty tenant, weights, engine, dtype, tokenizer and template required")
+        parallel = manifest.get("parallel")
+        require(isinstance(parallel, dict) and type(parallel.get("tp")) is int
+                and parallel["tp"] > 0 and parallel.get("pp") == parallel.get("dp") == 1
+                and isinstance(manifest.get("layout"), dict) and manifest["layout"],
+                "requires one replica and an explicit KV layout")
+        ns = namespace(**manifest)
+    require(not args.vllm_python or ns, "--vllm-python requires a tier")
+    return dict(port=args.port, log=log, interval=args.interval, systemd=args.systemd,
+                asset=asset, native=args.native, generation=ns, cpu_mib=args.cpu_mib,
+                disk_mib=args.disk_mib, vllm_python=str(args.vllm_python.absolute())
+                if args.vllm_python else None)
+
+
+def reserve_check(parent, c, private):
+    space = shutil.disk_usage(parent)
+    floor = min(256 << 30, space.total // 32) if c["disk_mib"] else 0
+    need = (c["disk_mib"] + (256 if private else 8)) << 20
+    require(space.free >= need + floor, "not enough disk after free-space reserve")
+    if c["cpu_mib"]:
+        ram = next(int(line.split()[1]) * 1024 for line in Path("/proc/meminfo").read_text()
+                   .splitlines() if line.startswith("MemAvailable:"))
+        cg = Path("/sys/fs/cgroup")
+        try:
+            ram = min(ram, int((cg / "memory.max").read_text())
+                      - int((cg / "memory.current").read_text()))
+        except (ValueError, OSError):
+            pass
+        require(c["cpu_mib"] << 20 <= ram // 2, "CPU staging exceeds half of available RAM")
+    return dict(free_bytes=space.free, minimum_free_bytes=need + floor)
+
+
+def build(stage, mode):
+    enabled = []
+    if mode == "off":
+        return enabled
+    for name, compiler, opts, src, out in (
+        ("prefix", "c++", ["-std=c++17"], "prefix.cc", "prefix.so"),
+        ("reader", "cc", ["-std=c11", "-pthread"], "nvme/reader.c", "nvme/reader.so"),
+    ):
+        target = stage / "kvshadow" / out
+        try:
+            require(sys.platform == "linux" and shutil.which(compiler),
+                    f"native {name} needs Linux and {compiler}")
+            subprocess.run([compiler, *opts, "-O3", "-fPIC", "-shared", "kvshadow/" + src,
+                            "-l:libcrypto.so.3", "-o", str(target)], cwd=stage, check=True,
+                           timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            import ctypes
+            getattr(ctypes.CDLL(str(target)), "lookup" if name == "prefix" else "read_kv")
+            enabled.append(name)
+        except (OSError, AttributeError, ValueError, subprocess.SubprocessError) as exc:
+            target.unlink(missing_ok=True)
+            if mode == "required":
+                raise ValueError(f"cannot build {name}, need Linux, {compiler} and libcrypto.so.3") from exc
+    return enabled
+
+
+def probe(stage, interpreter):
+    code = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from kvshadow.nvme.plugin import KVShadow, FileSystemTierManager
+assert issubclass(KVShadow, FileSystemTierManager)
+assert hasattr(FileSystemTierManager, '_materialize_under_lock')
+"""
+    subprocess.run([interpreter, "-I", "-B", "-c", code, str(stage)],
+                   env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
+                   timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def run_module(root, py, module, args, cwd):
+    code = ("import sys,runpy;sys.path.insert(0,sys.argv.pop(1));"
+            "runpy.run_module('kvshadow.'+sys.argv.pop(1),run_name='__main__')")
+    subprocess.run([py, "-I", "-B", "-S", "-c", code, str(root), module, *map(str, args)],
+                   check=True, timeout=45, cwd=cwd, stdout=subprocess.DEVNULL)
+
+
+def self_test(root, py):
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        run_module(root, py, "p0", ["--log", root / "examples/synthetic.txt", "--out", tmp], tmp)
+        require((Path(tmp) / "nexus.json").is_file(), "P0 smoke failed")
+
+
+def tier(stage, root, c):
+    from kvshadow.nvme.shadow_resources import workers
+    cache = stage / "cache"
+    cache.mkdir()
+    with (cache / "arena").open("xb") as f:
+        os.posix_fallocate(f.fileno(), 0, c["disk_mib"] << 20)
+    # Use a disposable file on the target filesystem, never live KV.
+    code = """
+import os,sys,tempfile
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from kvshadow.nvme.arena import Arena
+with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp:
+    with (Path(tmp)/"arena").open("xb") as f:
+        os.posix_fallocate(f.fileno(),0,4096*32)
+    a=Arena(tmp,4096,"dryrun")
+    src=memoryview(os.urandom(4096*32))
+    dst=memoryview(bytearray(len(src)))
+    keys=[i.to_bytes(4,"big") for i in range(32)]
+    assert a.transfer(keys,range(32),src,True)==32
+    assert a.transfer(keys,range(32),dst,False)==32 and src==dst
+    a.close()
+"""
+    subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(stage)],
+                   check=True, timeout=30)
+    threads = max(1, workers() // 2)
+    manager = dict(type="KVShadow", module_path="kvshadow.nvme.plugin",
+                   root_dir=str(root / "cache"), generation=c["generation"],
+                   n_read_threads=threads, n_write_threads=threads)
+    extra = dict(spec_name="TieringOffloadingSpec", cpu_bytes_to_use=c["cpu_mib"] << 20,
+                 secondary_tiers=[manager])
+    connector = dict(kv_connector="OffloadingConnector", kv_role="kv_both",
+                     kv_connector_extra_config=extra)
+    (stage / "kv-transfer.json").write_text(json.dumps(connector, indent=2) + "\n")
+    if c["vllm_python"]:
+        probe(stage, c["vllm_python"])
+
+
+def timer_paths(root):
+    unit = "kv-shadow-" + hashlib.sha256(os.fsencode(root)).hexdigest()[:12]
+    folder = Path.home() / ".config/systemd/user"
+    return [(folder / (unit + ".service"), root / "poll.service"),
+            (folder / (unit + ".timer"), root / "poll.timer"),
+            (folder / "timers.target.wants" / (unit + ".timer"), root / "poll.timer")]
+
+
+def ctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], timeout=20, check=True,
+                          stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+
+
+def check_timer(root, existing):
+    require(sys.platform == "linux" and shutil.which("systemctl"), "user systemd required")
+    require(re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(root)), "unsupported unit path")
+    ctl("show-environment")
+    for link, target in timer_paths(root):
+        require(link.parent.resolve() == link.parent, "linked systemd directory")
+        if os.path.lexists(link):
+            require(existing and link.is_symlink() and os.readlink(link) == str(target),
+                    f"unmanaged unit {link.name}")
+        elif existing:
+            raise ValueError(f"missing managed unit {link.name}")
+
+
+def timer_files(stage, root, c):
+    name = timer_paths(root)[0][0].name
+    (stage / "poll.service").write_text(
+        "[Unit]\nDescription=KV Shadow read-only collector\n"
+        "[Service]\nType=oneshot\nUMask=0077\nNoNewPrivileges=yes\nNice=15\n"
+        "MemoryMax=128M\nCPUQuota=20%\nTimeoutStartSec=55\n"
+        f"ExecStart={root}/kv-shadow sample\n")
+    (stage / "poll.timer").write_text(
+        "[Unit]\nDescription=KV Shadow observation\n[Timer]\n"
+        f"OnActiveSec=15s\nOnUnitInactiveSec={c['interval']}s\nAccuracySec=2s\nUnit={name}\n")
+
+
+def missing_dirs(root):
+    result = []
+    p = timer_paths(root)[-1][0].parent
+    while not p.exists() and p != Path.home():
+        result.append(p)
+        p = p.parent
+    return result
+
+
+def unlink_units(root, created):
+    for link, target in reversed(timer_paths(root)):
+        if link.is_symlink() and os.readlink(link) == str(target):
+            link.unlink()
+    for p in created:
+        with contextlib.suppress(OSError):
+            p.rmdir()
+
+
+def enable(root, created):
+    paths = timer_paths(root)
+    started = False
+    try:
+        for p in reversed(created):
+            p.mkdir(mode=0o700)
+        for link, target in paths:
+            link.symlink_to(target)
+        ctl("daemon-reload")
+        started = True
+        ctl("start", paths[1][0].name)
+        ctl("is-active", paths[1][0].name)
+    except BaseException:
+        if started:
+            with contextlib.suppress(Exception):
+                ctl("stop", paths[1][0].name, paths[0][0].name)
+        unlink_units(root, created)
+        with contextlib.suppress(Exception):
+            ctl("daemon-reload")
+        raise
+
+
+def disable(root, d):
+    check_timer(root, True)
+    paths = timer_paths(root)
+    ctl("stop", paths[1][0].name, paths[0][0].name)
+    allowed = [paths[2][0].parent, paths[0][0].parent,
+               Path.home() / ".config/systemd", Path.home() / ".config"]
+    unlink_units(root, [p for p in allowed if str(p) in d["created_dirs"]])
+    try:
+        ctl("daemon-reload")
+    except BaseException:
+        enable(root, missing_dirs(root))
+        raise
+
+
+def status(root, d):
+    c = d["config"]
+    return dict(installed=True, version=d["version"], native=d["native"],
+                private_runtime=d["private_runtime"], cpu_mib=c["cpu_mib"],
+                disk_mib=c["disk_mib"], timer=timer_paths(root)[1][0].name if c["systemd"] else None,
+                connector=str(root / "kv-transfer.json") if c["disk_mib"] else None,
+                vllm_import_checked=bool(c["vllm_python"]), feed=str(root / "run/feed.json")
+                if c["asset"] else None, inference_modified=False)
+
+
+def interpreter(root, d):
+    if d["private_runtime"]:
+        return root / "python/bin/python3"
+    return Path((root / "interpreter").read_text().strip())
+
+
+def sample(root, d):
+    c = d["config"]
+    py = interpreter(root, d)
+    require(c["log"] or c["port"], "no input configured, use --log or --port at install")
+    out = root / "run"
+    if c["log"]:
+        run_module(root, py, "p0", ["--log", c["log"], "--meter", "--out", out], out)
+        if c["asset"]:
+            from kvshadow.nexus import collect, read
+            data = collect(c["asset"], read(out / "nexus.json"))
+            tmp = out / "feed.json.tmp"
+            tmp.write_text(json.dumps(data, allow_nan=False))
+            tmp.replace(out / "feed.json")
+    if c["port"]:
+        run_module(root, py, "live", [c["port"]], out)
+        result = json.loads((out / f'live-{c["port"]}.json').read_text())
+        require(result.get("status") == "observed", "metrics endpoint unavailable")
+    return dict(sampled=True, output=str(out))
+
+
+def install(root, args):
+    c = config(args)
+    private = bool(args.bootstrap_runtime)
+    src = {str(rel): sha(BASE / rel) for rel in payload(BASE)}
+    if (BASE / "SHA256SUMS").is_file():
+        pinned = {line[66:]: line[:64] for line in
+                  (BASE / "SHA256SUMS").read_text().splitlines()}
+        require(all(pinned.get(k) == v for k, v in src.items()), "release checksum mismatch")
+    if os.path.lexists(root):
+        d = metadata(root)
+        validate(root, d)
+        require(d["source"] == src and d["config"] == c,
+                "different release or configuration, use a separate prefix")
+        if c["systemd"]:
+            check_timer(root, True)
+            ctl("is-active", timer_paths(root)[1][0].name)
+        return dict(**status(root, d), changed=False)
+    if c["systemd"]:
+        check_timer(root, False)
+    budget = reserve_check(root.parent, c, private)
+    if args.dry_run:
+        return dict(plan="install", **budget, private_runtime=private, config=c, changed=False)
+    created = missing_dirs(root) if c["systemd"] else []
+    stage = Path(tempfile.mkdtemp(dir=root.parent, prefix=".kv-stage-"))
+    try:
+        for name in src:
+            target = stage / name
+            target.parent.mkdir(exist_ok=True, parents=True)
+            shutil.copy(BASE / name, target)
+            require(sha(target) == src[name], "source changed during installation")
+        if private:
+            runtime = args.bootstrap_runtime.resolve()
+            require(runtime == Path(sys.base_prefix).resolve() and runtime.name == "python",
+                    "untrusted runtime path")
+            shutil.copytree(runtime, stage / "python", symlinks=True)
+        else:
+            (stage / "interpreter").write_text(sys.executable + "\n")
+        (stage / "run").mkdir()
+        native = build(stage, c["native"])
+        if c["disk_mib"]:
+            tier(stage, root, c)
+        if c["systemd"]:
+            timer_files(stage, root, c)
+        d = dict(schema=SCHEMA, prefix=str(root), version=VERSION, uid=os.getuid(),
+                 source=src, config=c, identity=identity(stage), private_runtime=private,
+                 native=native, created_dirs=list(map(str, created)),
+                 state={"run": identity(stage / "run")})
+        if c["disk_mib"]:
+            d["state"]["cache"] = identity(stage / "cache")
+            d["arena"] = identity(stage / "cache/arena")
+        self_test(stage, interpreter(stage, d))
+        d["files"] = inventory(stage)
+        (stage / MARK).write_text(json.dumps(d, sort_keys=True) + "\n")
+        validate(stage, d)
+        require(not os.path.lexists(root), "prefix changed during staging")
+        stage.rename(root)
+        try:
+            if c["systemd"]:
+                enable(root, created)
+        except BaseException:
+            root.rename(stage)
+            raise
+        return dict(**status(root, d), changed=True)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+
+
+def identity(path):
+    st = path.stat()
+    return [st.st_dev, st.st_ino]
+
+
+def uninstall(root, d, dry):
+    with contextlib.ExitStack() as stack:
+        if d["config"]["disk_mib"]:
+            fd = stack.enter_context((root / "cache/arena").open("rb"))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("KV arena in use, detach the tier before uninstall") from None
+        if dry:
+            return dict(plan="uninstall", changed=False, **status(root, d))
+        if d["config"]["systemd"]:
+            disable(root, d)
+        validate(root, d)
+        # Never traverse or delete any directory recorded in input flags or KV config.
+        # The directory inode, owner, inventory, mounts and mutable file types were checked.
+        require(shutil.rmtree.avoids_symlink_attacks, "safe recursive removal unavailable")
+        shutil.rmtree(root)
+    return dict(installed=False, changed=True)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--bootstrap-runtime", type=Path, help=argparse.SUPPRESS)
+    cmds = p.add_subparsers(dest="action", required=True)
+    for cmd in ("install", "uninstall", "status", "doctor", "sample"):
+        sub = cmds.add_parser(cmd, aliases=["unstall"] if cmd == "uninstall" else [])
+        default = BASE if (BASE / MARK).is_file() else Path.home() / ".kv-shadow"
+        sub.add_argument("--prefix", type=Path, default=default)
+        if cmd in ("install", "uninstall"):
+            sub.add_argument("--dry-run", action="store_true")
+        if cmd == "install":
+            src = sub.add_mutually_exclusive_group()
+            src.add_argument("--log", type=Path, help="read dsgb10 rank 0 log")
+            src.add_argument("--port", type=int, help="read loopback vLLM metrics")
+            sub.add_argument("--asset", type=Path, help="emit Nexus v1 file for --log")
+            sub.add_argument("--interval", type=int, default=120)
+            sub.add_argument("--systemd", action="store_true", help="user observation timer")
+            sub.add_argument("--native", choices=["auto", "off", "required"], default="auto")
+            sub.add_argument("--manifest", type=Path, help="opt-in vLLM tier identity")
+            sub.add_argument("--cpu-mib", type=int, default=0)
+            sub.add_argument("--disk-mib", type=int, default=0)
+            sub.add_argument("--vllm-python", type=Path, help="check existing host engine imports")
+    return p
+
+
+def main(args):
+    os.umask(0o077)
+    sys.path.insert(0, str(BASE))
+    given = args.prefix.expanduser()
+    require(given.is_absolute() and given.name and ".." not in given.parts, "use absolute prefix")
+    root = given.parent.resolve(strict=True) / given.name
+    require(not root.is_symlink() and root != Path.home().resolve(), "unsafe prefix")
+    require(not any((p / MARK).exists() for p in root.parents), "nested installation")
+    require(root.parent.is_dir(), "prefix parent must exist")
+    with contextlib.ExitStack() as stack:
+        # Directory lock leaves no lock file. Never wait for a concurrent install or sample.
+        fd = os.open(root.parent, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == "install":
+            return root, install(root, args)
+        if not os.path.lexists(root):
+            require(args.action in ("status", "uninstall", "unstall"), "not installed")
+            return root, dict(installed=False, changed=False)
+        d = metadata(root)
+        validate(root, d, full=args.action != "sample")
+        if args.action in ("uninstall", "unstall"):
+            return root, uninstall(root, d, args.dry_run)
+        if args.action == "sample":
+            return root, sample(root, d)
+        if args.action == "doctor":
+            self_test(root, interpreter(root, d))
+            if d["config"]["vllm_python"]:
+                probe(root, d["config"]["vllm_python"])
+            if d["config"]["systemd"]:
+                check_timer(root, True)
+                ctl("is-active", timer_paths(root)[1][0].name)
+        return root, status(root, d)
+
+
+if __name__ == "__main__":
+    args = parser().parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    try:
+        root, result = main(args)
+        print(json.dumps(dict(ok=True, action=args.action, prefix=str(root), **result)))
+    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as e:
+        print(json.dumps(dict(ok=False, action=args.action, error=str(e))))
+        sys.exit(1)

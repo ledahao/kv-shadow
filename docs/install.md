@@ -1,0 +1,96 @@
+# KV Shadow 1.0 安装与卸载
+
+从发布包或项目根目录执行。安装和卸载均由部署者发起，不需要管理员权限。每个实例占用一个新的私有目录，默认是 `$HOME/.kv-shadow`。不同模型或租户使用不同目录。请使用运行该实例的同一个用户操作。
+
+## 快速开始
+
+发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.0.0.tar.gz.sha256`。
+
+```sh
+sha256sum -c kv-shadow-1.0.0.tar.gz.sha256
+tar -xzf kv-shadow-1.0.0.tar.gz
+cd kv-shadow-1.0.0
+./kv-shadow install --dry-run
+./install.sh
+"$HOME/.kv-shadow/kv-shadow" doctor
+```
+
+默认仅安装程序并运行合成自检，不申请 GPU，不启动常驻服务，不接入生产。下面列出的安装方式是不同配置示例。在第一次安装前选定模式。再次安装相同版本和参数会校验已有文件并返回 `changed=false`。变更参数或升级时请使用新的独立目录，不会接管或覆盖旧目录。不要把新版本指向原有引擎、模型、spill 或旧的 KV Shadow 工作目录。
+
+## 采集与验证
+
+vLLM 只读观测示例。端口须指向本机单模型实例，采集仅使用回环地址的 `GET /metrics`。
+
+```sh
+./install.sh --prefix "$HOME/kv-observe" --port 9021
+"$HOME/kv-observe/kv-shadow" sample
+"$HOME/kv-observe/kv-shadow" status
+```
+
+Spark 从 Rank 0 日志生成报告。将样例换成真实日志与经过核对的资产文件。已有采集器的实例请避免重复采集。外部日志、资产和身份文件由部署者保管，卸载不会修改它们。
+
+```sh
+./install.sh --prefix "$HOME/kv-spark" --log "$PWD/examples/synthetic.txt" \
+  --asset "$PWD/examples/nexus-asset.example.json.in"
+"$HOME/kv-spark/kv-shadow" sample
+cat "$HOME/kv-spark/run/summary.md"
+```
+
+`--asset` 可选，输出 `run/feed.json`，格式为 `ardelva.kv.v1` 集群摘要。资产标识包括 cluster_id、group_id、replica_id、model_revision、hardware_profile。节点 v2 聚合仍由独立 fleet 采集器负责。此安装器不改写网关或上传报告。vLLM 的 `run/live-PORT.json` 为本地时间序列，不能直接作为该 v1 文件。
+
+需要自动采样时，在安装命令上加入 `--systemd --interval 120`。仅适用有可用用户管理器的 Linux，间隔范围为 15–300 秒。每个目录有独立的 service 和 timer，单核上限 20%，内存上限 128 MiB。启动前检查冲突，失败时回滚。使用标准 `~/.config/systemd/user` 和用户级 timers.target，登录生命周期由系统管理。安装器不启用 linger。没有 systemd 时使用 `sample` 单次调用，由 Nexus 或其他调度器定时执行。
+
+## 可选的 Linux vLLM 分层存储
+
+本包包含从单机 vLLM V1 现场版本抽离的 NVMe 二级存储和可选原生读库。安装程序将磁盘文件放在指定前缀之下，父目录应位于目标独占本地文件系统。要求支持文件锁、SQLite WAL、O_DIRECT、4 KiB 对齐和 posix_fallocate。先复制并填写 `examples/kv-tier.json.in`，用不可变身份值区分租户、模型权重、物理布局、引擎构建、并行方式、KV 格式、分词器和模板。其他影响缓存表示的参数也应加入身份文件。示例占位值不可用于业务。
+
+```sh
+./install.sh --prefix /data/kv-shadow-a --manifest /path/to/identity.json \
+  --cpu-mib 2048 --disk-mib 32768 --vllm-python /path/to/vllm/bin/python --dry-run
+```
+
+以上为 2 GiB CPU 预算和 32 GiB 磁盘示例。去掉 `--dry-run` 才会预分配。CPU 预算是配置值，vLLM 加载时才实际分配。安装器核对可用内存及 cgroup 限额、磁盘余量，并保留磁盘容量 1/32 与 256 GiB 中较小者。CPU 申请超过当前可用内存一半时退出。真实容量还需结合模型启动后的余量确定。磁盘用量另计索引和日志。仅配置单机单副本，PP、DP 均为 1。模板中不同的 TP 数不代表已完成对应硬件验收。
+
+安装时在私有暂存目录运行 32 个 4 KiB 块写入和回读自检。成功后生成 `kv-transfer.json`。可选的 `--vllm-python` 使用已有 Python 环境导入 vLLM 私有接口，检查时隐藏 GPU。缺少目标引擎时可先生成配置，此时 `vllm_import_checked=false`。本包不会安装、升级或卸载客户管理的 vLLM、PyTorch、CUDA 或驱动。导入校验不能代替目标镜像上的完整推理验证。
+
+**接入由推理服务所有者单独执行。** 在目标引擎可读的 PYTHONPATH 加入安装前缀，将 `kv-transfer.json` 内容作为唯一一份 `--kv-transfer-config`。容器内须能以相同绝对路径读取代码、写入 cache 目录，并使用匹配的 UID 和 ABI。与其他连接器共存前须单独验证。不得共用同一 arena 写入者。引擎负责合法租户范围、cache_salt 以及模型版本变更后的重新隔离。KV 明文存放于本地，须使用受信主机和受保护存储。本包没有部署现场 scheduler 覆盖文件。先在独立副本完成恢复、输出正确性、性能和故障回退验收，再考虑切流。
+
+## 依赖与断网安装
+
+- 入口使用 POSIX sh 和常见系统文件工具。先检查 Python 3.11+、SQLite JSON、SSL、ctypes、文件锁。优先使用兼容的本机环境，也可显式给 `KV_SHADOW_PYTHON` 传入可执行路径。独立分析工具只依赖标准库，运行时隔离 PYTHONPATH 和用户 site-packages。
+- 无可用解释器时，通过 curl 或 wget 获取 Astral Python Build Standalone 3.12.13，先校验内置 SHA-256 再用 tar 解包。摘要按 uv 0.11.7 元数据固定。下载渠道为 releases.astral.sh 和 GitHub 官方发行页。支持 Linux glibc 与 macOS 的 x86_64、arm64。需要 sha256sum 或 shasum。临时目录和目标文件系统应允许执行。不会执行远程安装脚本或调用系统包管理器。
+- 断网可设置 `KV_SHADOW_OFFLINE=1`。有合适 Python 时无需下载。也可给 `KV_SHADOW_RUNTIME_ARCHIVE` 设置对应平台的绝对归档路径，安装时强制使用此私有解释器。文件名为 `cpython-3.12.13+20260414-<target>-install_only_stripped.tar.gz`，target 取 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-apple-darwin` 或 `aarch64-apple-darwin`。归档也可按该名称放到解压包的启动脚本旁。校验失败终止安装。
+- 默认 `--native auto` 在 Linux 尝试使用 C++17、C11 编译器和 libcrypto.so.3 构建前缀索引与读取器。缺少可选依赖时自动使用 Python 实现，返回 native 数组列出实际构建项。可选 `--native off` 或 `--native required`，后者要求两项均成功。安装器不会接管系统编译工具链。原生校验以目标机器实际加载和存储自检为准。
+- `--dry-run` 检查参数、资源和已有目录，不写入目标、不编译、不分配缓存、不启动服务。若系统缺少 Python，入口仍可能在临时目录准备解释器。严格断网环境请提前设置离线选项。
+
+## 卸载与回退
+
+先从引擎启动配置移除本实例的插件路径和连接器配置，等待原实例排空并释放 arena 锁。停止外部调度器及手动启动的进程。独立只读采集无需改动推理服务器。自带定时器由卸载器停用。运行以下命令前，另存所需历史报告。成功卸载会删除本实例的专用 NVMe 冷缓存、索引、日志和监控报告。
+
+```sh
+./kv-shadow uninstall --dry-run
+./uninstall.sh
+# 自定义安装目录可直接使用该实例自带的命令
+"$HOME/kv-observe/kv-shadow" uninstall
+```
+
+`./unstall.sh` 和 `./kv-shadow unstall` 是兼容别名。也可以从原始安装包运行 `./uninstall.sh --prefix /absolute/path`。无实例时重复卸载成功并返回 changed=false。
+
+卸载器先核对目录身份、清单、文件摘要、外来文件、别名和活动写锁。只移除安装器管理的运行时、程序、配置、采集文件、缓存文件、专属定时单元以及自己创建且仍为空的单元目录。不会删除安装包、外部业务日志、原始模型、旧部署、系统 Python 或他人的定时器。主机 journal 由操作系统保留。磁盘删除为文件系统释放，不含介质擦除。发现外部文件、文件损坏、挂载冲突或仍有读写者时会拒绝清理，请先恢复清单或移走非托管内容。强制断电或 SIGKILL 等异常中止可能留下暂存目录，检查归属后单独处理。
+
+## Nexus 自动化调用约定
+
+节点代理以固定的可信用户直接执行 `kv-shadow`，参数用数组传递。只允许预先批准的安装父目录、日志来源、运行时和资源预算，不能接受外部用户指定任意解释器或 shell 代码。控制面先核对发布包 SHA-256，再运行 install --dry-run、install、doctor。按需安排 sample。撤销时运行 uninstall --dry-run 和 uninstall。既有实例的参数不同则拒绝覆盖。业务切流和 vLLM 挂载由独立的推理部署流程控制。
+
+成功退出码为 0。标准输出为单行 JSON，含 ok、action 和 prefix，安装和卸载还含 changed。资源或运行错误返回非零和错误信息，参数解析错误使用退出码 2。代理要同时检查退出码与 JSON，超时或输出缺失按失败处理。不要把应用安装成功作为在线命中证明。Nexus 管理端按钮与实际生产发布不在此包中。
+
+## 构建与复验
+
+在源码仓库根目录使用 Python 3.11+ 执行以下命令。发布包只收录固定入口、运行时代码、样例和本手册，不包含本地实验数据、预编译二进制或凭证。
+
+```sh
+python3 -B -m unittest discover -s tests
+python3 -B tools/package_release.py build
+```
+
+Linux 使用 `KV_TEST_NATIVE=required` 强制运行原生读写测试。定时器测试使用模拟的 systemctl，需在目标用户管理器上另做真实启动验收。
