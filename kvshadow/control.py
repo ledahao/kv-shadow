@@ -15,6 +15,7 @@ from .metrics import ratio
 from .native import private_dir
 from .nexus import read
 from .publish import write_reply
+from .wire import MAX_LINE, PAGE, Prefix, Sequence, decode
 
 
 def check(value):
@@ -36,63 +37,70 @@ def blocks(keys):
     return keys
 
 
+def checked_tail(run, seen, pos, tail):
+    blocks(tail)
+    check(len(set(tail)) == len(tail))
+    # A fork may include some hashes from the discarded suffix.
+    if not seen.isdisjoint(tail):
+        check(set(run[:pos]).isdisjoint(tail))
+    merged = run[:pos]
+    merged.extend(tail)
+    return merged
+
+
 def validated_prefix(keys, prior, now):
-    """Reuse only exact, already-validated elements. Check new tool output too."""
-    if prior and 0 <= now - prior[0] < 90000:
-        _, run, seen, _ = prior
-        if keys == run:
-            return run
+    """Compare each element at most once before the first changed page."""
+    if prior and prior.fresh(now):
+        run, seen = prior.hashes, prior.seen
         pos = 0
-        for stop in range(512, min(len(keys), len(run))+1, 512):
+        limit = min(len(keys), len(run))
+        while pos < limit:
+            stop = min(pos+PAGE, limit)
             if keys[pos:stop] != run[pos:stop]:
                 break
             pos = stop
+        if pos == len(run) == len(keys):
+            return run
         if pos:
-            tail = blocks(keys[pos:])
-            if seen.isdisjoint(tail):
-                check(len(set(tail)) == len(tail))
-                return run[:pos] + tail
-            # Reusing the unchanged part of a split page is common.
-            combined = run[:pos] + tail
-            check(len(set(combined)) == len(combined))
-            return combined
+            return checked_tail(run, seen, pos, keys[pos:])
     blocks(keys)
     check(len(set(keys)) == len(keys))
     return keys
 
 
 def prediction_keys(event, size, count, prior, now):
-    if "hashes_hex" in event:
-        raw = event["hashes_hex"]
-        check("hashes" not in event and isinstance(raw, str)
-              and len(raw) % 64 == 0 and len(raw)//64*size < count)
-        if prior and 0 <= now - prior[0] < 90000:
-            packed = prior[3]
-            encoded = raw.encode("ascii")
-            if encoded == packed:
-                return prior[1]
-            # Find a verified leading run even if tool output extends it.
-            limit = min(len(raw), len(packed))
-            pos = 0
-            view = memoryview(packed)
-            for stop in range(32768, limit+1, 32768):
-                if not encoded.startswith(view[pos:stop], pos):
-                    break
-                pos = stop
-            if pos:
-                tail = [raw[i:i+64] for i in range(pos, len(raw), 64)]
-                blocks(tail)
-                combined = prior[1][:pos//64] + tail
-                if prior[2].isdisjoint(tail):
-                    check(len(set(tail)) == len(tail))
-                else:
-                    check(len(set(combined)) == len(combined))
-                return combined
-        keys = [raw[i:i+64] for i in range(0, len(raw), 64)]
-    else:
+    if "hashes_hex" not in event:
         keys = event["hashes"]
+        if isinstance(keys, Prefix):
+            check(keys.sequence is prior and prior.fresh(now)
+                  and 0 < keys.count <= len(prior.hashes)
+                  and (keys.count + len(keys.tail))*size < count)
+            if keys.count == len(prior.hashes) and not keys.tail:
+                return prior.hashes
+            return checked_tail(prior.hashes, prior.seen, keys.count, keys.tail)
         check(isinstance(keys, list) and len(keys) * size < count)
-    return validated_prefix(keys, prior, now)
+        return validated_prefix(keys, prior, now)
+
+    raw = event["hashes_hex"]
+    check("hashes" not in event and isinstance(raw, str) and raw.isascii()
+          and len(raw) % 64 == 0 and len(raw)//64*size < count)
+    pos = 0
+    if prior and prior.fresh(now):
+        run, seen, packed = prior.hashes, prior.seen, prior.hex
+        encoded = raw.encode("ascii")
+        view = memoryview(packed)
+        limit = min(len(raw), len(packed))
+        while pos < limit:
+            stop = min(pos+PAGE*64, limit)
+            if not encoded.startswith(view[pos:stop], pos):
+                break
+            pos = stop
+        if pos == len(packed) == len(raw):
+            return run
+    tail = [raw[i:i+64] for i in range(pos, len(raw), 64)]
+    if pos:
+        return checked_tail(run, seen, pos//64, tail)
+    return validated_prefix(tail, None, now)
 
 
 class Control:
@@ -140,6 +148,7 @@ class Control:
         number(self.cost_gate)
         self.index = Index(None, limit=65536, ttl=90)
         self.syntax = OrderedDict()
+        self.projections = OrderedDict()
         self.dispatch = dispatch and not restricted()
         self.output = private_dir(nexus_dir) if nexus_dir else None
         agents = [s["agent_dir"] for s in self.sources.values() if s.get("agent_dir")]
@@ -156,20 +165,25 @@ class Control:
             channel.close()
         self.index.reload()
         self.syntax.clear()
+        self.projections.clear()
 
-    def entry(self, name, medium, scope, op, hashes, rank=0, parent="", group=None):
+    def record(self, name, medium, scope, op, hashes, rank=0, parent="", group=None):
         src = self.sources[name]
         check(digest(scope) and (not parent or digest(parent))
               and medium in ("GPU", "CPU", "STORAGE"))
         check(medium != "CPU" or src["backend"] != "native_nvme_only")
-        return self.index.apply(dict(
+        return dict(
             engine=medium, tenant=scope, model_digest=src.get("generation", self.generation),
             tokenizer=self.generation,
             layout=src["backend"], dtype="bound", adapter="bound", replica=name,
             epoch=src["epoch"], group=str(group.id if group else 0),
             block_size=group.tokens if group else self.size, window=group.window if group else None,
             ranks=1 if src.get("evidence") == "engine_group" else src["ranks"],
-            rank=rank, op=op, hashes=hashes, parent=parent), validated_lookup=op == "lookup")
+            rank=rank, op=op, hashes=hashes, parent=parent)
+
+    def entry(self, name, medium, scope, op, hashes, rank=0, parent="", group=None):
+        row = self.record(name, medium, scope, op, hashes, rank, parent, group)
+        return self.index.apply(row, validated_lookup=op == "lookup")
 
     def ingest(self, event, now):
         name, op = event["backend"], event["op"]
@@ -185,6 +199,7 @@ class Control:
             self.tickets.clear()
             self.index.reload()
             self.syntax.clear()
+            self.projections.clear()
         elif op == "health":
             check(0 <= age < 2000 and event["stamp_ms"] >= self.health.get(name, {}).get("stamp_ms", 0))
             for field in ("queue_ms", "host_free_mib", "disk_free_mib", "kv_fill"):
@@ -212,8 +227,17 @@ class Control:
             hashes = blocks(event.get("hashes", []))
             unique = set(hashes)
             check(len(unique) == len(hashes))
-            self.entry(name, event["medium"], event["scope"], op, hashes,
-                       rank, event.get("parent", ""), group)
+            scope = event["scope"]
+            row = self.record(name, event["medium"], scope, op, hashes,
+                              rank, event.get("parent", ""), group)
+            self.index.apply(row)
+            if layout and not group.window:
+                slots = self.projections.setdefault(scope, {})
+                self.projections.move_to_end(scope)
+                if len(self.projections) > 4:
+                    self.projections.popitem(last=False)
+                ns = self.index.namespace(row)
+                slots[name, event["medium"], group.id] = ns, group.tokens // self.size
             # Retain only the syntax of a verified dense input, never evidence
             # of residency. Every prediction still checks all native groups.
             if op == "store" and hashes and (not group or group.tokens == self.size):
@@ -221,15 +245,21 @@ class Control:
                 values = [self.index.canonical.get(h, h) for h in hashes]
                 prior = self.syntax.get(key)
                 if not event.get("parent"):
-                    self.syntax[key] = now, values, unique, bytearray("".join(hashes), "ascii")
+                    self.syntax[key] = Sequence(now)
+                    self.syntax[key].extend(values)
                     self.syntax.move_to_end(key)
                     if len(self.syntax) > 4:
                         self.syntax.popitem(last=False)
-                elif (prior and prior[1][-1] == event["parent"]
-                      and len(prior[1])+len(hashes) <= 16384 and prior[2].isdisjoint(unique)):
-                    prior[1].extend(values)
-                    prior[2].update(unique)
-                    prior[3].extend("".join(hashes).encode("ascii"))
+                elif (prior and prior.hashes[-1] == event["parent"]
+                      and len(prior.hashes)+len(hashes) <= 16384 and prior.seen.isdisjoint(unique)):
+                    prior.extend(values)
+            sequence = self.syntax.get(scope)
+            if layout and sequence:
+                if group.tokens == self.size and op == "store":
+                    for ns, step in self.projections.get(scope, {}).values():
+                        sequence.attest(self.index, ns, step)
+                elif not group.window:
+                    sequence.attest(self.index, ns, group.tokens//self.size)
             self.watermarks[stream] = event["stamp_ms"]
         return dict(ok=True, op=op)
 
@@ -243,16 +273,34 @@ class Control:
                     self.stats["ready"] += 1
                     self.stats["pending_to_ready"] += int(pending)
 
-    def match(self, name, medium, scope, keys):
+    def match(self, name, medium, scope, keys, verified=0):
         layout = self.layouts.get(name)
         if not layout:
             return self.entry(name, medium, scope, "lookup", keys)
         end = len(keys)*self.size
         end -= end % layout.alignment
         segments = {}
+        slots = self.projections.get(scope, {})
+        sequence = self.syntax.get(scope)
+        now = int(time.time())
 
         def lookup(group, boundary):
             step = group.tokens // self.size
+            if not group.window and verified and sequence:
+                slot = slots.get((name, medium, group.id))
+                if slot:
+                    ns = slot[0]
+                    run = self.index.runs.get(ns)
+                    proof = sequence.verified.get(ns)
+                    if (proof and run and proof[0] is self.index.run_ids[ns]
+                            and run[2] <= now < run[1]+self.index.ttl):
+                        n = min(verified//step, proof[1])
+                        if n*group.tokens >= boundary:
+                            return boundary
+                        if (ns, keys[(n+1)*step-1]) not in self.index.rows:
+                            return n*group.tokens
+                    elif ns not in self.index.counts:
+                        return 0
             index = (step, boundary)
             if index not in segments:
                 segments[index] = keys[step-1:boundary//self.size:step]
@@ -277,7 +325,7 @@ class Control:
             segments.clear()
         return 0
 
-    def candidate(self, name, src, event, keys, now):
+    def candidate(self, name, src, event, keys, now, verified=0):
         health = self.health.get(name)
         if not health or not (health["healthy"] and 0 <= now - health["stamp_ms"] < 2000):
             return None
@@ -302,7 +350,7 @@ class Control:
                 continue
             if medium == "STORAGE" and (low_disk or low_ram or src["backend"] in ("observe", "cpu")):
                 continue
-            hit = self.match(name, medium, event["scope"], keys)
+            hit = self.match(name, medium, event["scope"], keys, verified)
             if not hit:
                 continue
             if medium == "GPU":
@@ -358,7 +406,10 @@ class Control:
         check(digest(key) and digest(event["scope"]) and digest(ticket) and ticket not in self.tickets
               and type(count) is int and 0 < count <= 131073 and type(event["stamp_ms"]) is int
               and 0 <= now - number(event["stamp_ms"], 10**14) < 2000)
-        keys = prediction_keys(event, self.size, count, self.syntax.get(event["scope"]), now)
+        prior = self.syntax.get(event["scope"])
+        keys = prediction_keys(event, self.size, count, prior, now)
+        vector = event.get("hashes")
+        verified = vector.count if isinstance(vector, Prefix) else 0
         wait = number(event.get("tool_remaining_ms", 0), 3000)
         base = event["base"]
         check(base in self.sources)
@@ -368,7 +419,7 @@ class Control:
                 raise ValueError("expired tool prediction")
             event = dict(event, tool_remaining_ms=wait)
         choices = {name: row for name, src in self.sources.items()
-                   if (row := self.candidate(name, src, event, keys, now))}
+                   if (row := self.candidate(name, src, event, keys, now, verified))}
         if base not in choices:
             return dict(action="fallback", reason="base_unavailable", submitted=False)
         first = choices[base]
@@ -496,10 +547,10 @@ class Control:
 def stream(args, source):
     ctl = Control(read(args.config), args.dispatch, args.nexus_dir)
     try:
-        while raw := source.readline(2 << 20):
+        while raw := source.readline(MAX_LINE):
             try:
                 check(raw.endswith(b"\n"))
-                result = ctl.handle(json.loads(raw))
+                result = ctl.handle(decode(raw, ctl.syntax))
                 print(json.dumps(result, allow_nan=False), flush=True)
             except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, OverflowError):
                 print('{"action":"fallback","reason":"invalid_or_unavailable"}', flush=True)

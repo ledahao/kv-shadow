@@ -1,0 +1,38 @@
+{
+  "schema": "kv-shadow.native-check.v1",
+  "source": "synthetic",
+  "node": "109",
+  "python": "3.14.11",
+  "vllm": "0.35.0",
+  "source_files": 76,
+  "source_sha256": "59f63ebd7c600a6c290afb14f70b7797608c63451ee2155577fe82697241442f",
+  "live_tree_matches_test": true,
+  "backend": "vllm-native-fs",
+  "filesystem": "tmpfs",
+  "cpu_pool_mib": 4,
+  "tp_metadata": 8,
+  "initial_primary": "MISS",
+  "groups": 5,
+  "chunk_bytes": 4096,
+  "lookup": [
+    "RETRY",
+    "HIT_PENDING",
+    "HIT"
+  ],
+  "claim": {
+    "pending": 5,
+    "rejected": 0,
+    "missing": 0,
+    "landing": 5
+  },
+  "byte_exact": 5,
+  "restored_bytes": 20480,
+  "absent_key": "MISS",
+  "pending_work": false,
+  "requests_left": 0,
+  "jobs_left": 0,
+  "plugin_test": "local-trace-replay",
+  "plugin_in_target_process": false,
+  "nvme_measured": false,
+  "gpu_inference": false
+}

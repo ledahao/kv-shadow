@@ -32,6 +32,7 @@ class Index:
         self.rows = OrderedDict()
         self.recent = OrderedDict()
         self.runs = {}
+        self.run_ids = {}
         self.canonical = {}
         self.counts = {}
         self.payload = 0
@@ -44,7 +45,8 @@ class Index:
             self.rows[ns, h] = (p, mask, t, min(v for (v,) in struct.iter_unpack("<I", t)))
             self.counts[ns] = self.counts.get(ns, 0) + 1
 
-    def apply(self, x, *, validated_lookup=False):
+    @staticmethod
+    def namespace(x):
         keys = [
             "engine",
             "tenant",
@@ -62,6 +64,9 @@ class Index:
         ids = [x[k] for k in keys]
         if not all(isinstance(i, str) and 0 < len(i) <= 256 for i in ids[:-2]):
             raise ValueError()
+        return hashlib.sha256(json.dumps(ids).encode()).digest()
+
+    def apply(self, x, *, validated_lookup=False):
         ranks = x["ranks"]
         n = x["block_size"]
         k = x["rank"]
@@ -70,7 +75,7 @@ class Index:
             1 <= ranks <= 4096 and 0 <= k < ranks and 0 < n <= 1048576
         ):
             raise ValueError()
-        ns = hashlib.sha256(json.dumps(ids).encode()).digest()
+        ns = self.namespace(x)
         db = self.db
         if db is not None and self.version != db.execute("pragma data_version").fetchone()[0]:
             self.reload()
@@ -176,6 +181,7 @@ class Index:
                     # run. Preserve earlier batches while collecting ranks.
                     if db is None and mask == full and ns in self.runs:
                         self.runs.pop(ns)
+                        self.run_ids.pop(ns)
                     if op == "store":
                         if prev != parent:
                             mask, stamps = 0, b""
@@ -212,6 +218,7 @@ class Index:
                             info = self.runs.get(ns)
                             if not prev:
                                 self.runs[ns] = [h], oldest, now
+                                self.run_ids[ns] = object()
                             elif info and info[0][-1] == prev:
                                 run, low, high = info
                                 run.append(h)
@@ -224,6 +231,7 @@ class Index:
                         expired, item = rows.popitem(last=False)
                         self.recent.pop(expired[0], None)
                         self.runs.pop(expired[0], None)
+                        self.run_ids.pop(expired[0], None)
                         self.counts[expired[0]] -= 1
                         if not self.counts[expired[0]]:
                             del self.counts[expired[0]]

@@ -16,6 +16,7 @@ from kvshadow.hints import Channel, Inbox
 from kvshadow.layout import Layout, api
 from kvshadow.native import add_hints
 from kvshadow.vllm_events import native_event, native_prefix, offload_events
+from kvshadow.wire import Sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -261,7 +262,8 @@ class Hybrid(unittest.TestCase):
         parent.is_landing = parent.lookup
         self.assertEqual(api(parent, tier, ctx, lambda job_id,success: None), "claim")
         run = [f"{i:064x}" for i in range(1200)]
-        prior = 100, run, set(run), bytearray("".join(run), "ascii")
+        prior = Sequence(100)
+        prior.extend(run)
         for bad in ("z"*64, run[10], run[1100]):
             with self.assertRaises(ValueError):
                 validated_prefix(run[:-1]+[bad], prior, 101)
@@ -270,7 +272,8 @@ class Hybrid(unittest.TestCase):
     def test_compact_exact_fork_and_malformed(self):
         run = [f"{i:064x}" for i in range(1200)]
         packed = "".join(run)
-        prior = 100, run, set(run), bytearray(packed, "ascii")
+        prior = Sequence(100)
+        prior.extend(run)
         request = NS(cache_salt="tenant", num_tokens=len(run)*8+1,
                      block_hashes=list(map(bytes.fromhex, run)))
         event = native_prefix(request, 8, cache_salt="tenant", compact=True)

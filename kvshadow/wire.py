@@ -1,0 +1,165 @@
+"""Bounded JSONL decoder. Reuse only an exact, validated string sequence.
+
+The JSON grammar stays with the standard library. A known sequence of
+canonical hash literals can be replaced by a single literal before decoding.
+No decisions, health records or per-request fields are memoized.
+"""
+import json
+import math
+import time
+from dataclasses import dataclass, field
+
+PAGE = 512
+MAX_LINE = 2 << 20
+MAX_HASHES = 16384
+
+
+@dataclass
+class Sequence:
+    stamp: int
+    hashes: list = field(default_factory=list)
+    seen: set = field(default_factory=set)
+    hex: bytearray = field(default_factory=bytearray)
+    array: bytearray = field(default_factory=bytearray)
+    dense: bytearray = field(default_factory=bytearray)
+    verified: dict = field(default_factory=dict)
+
+    def attest(self, index, ns, step):
+        """Bind an exact projection to a complete rank run at ingestion.
+
+        Index removes the run on any invalidation. Never retain the run
+        object here: an unbounded set of evicted rows must not stay alive.
+        """
+        info = index.runs.get(ns)
+        if not info:
+            self.verified.pop(ns, None)
+            return
+        run = info[0]
+        token, pos = self.verified.get(ns, (None, 0))
+        if token != index.run_ids[ns]:
+            pos = 0
+        stop = min(len(run), len(self.hashes)//step)
+        if stop > pos and run[pos:stop] == self.hashes[(pos+1)*step-1:stop*step:step]:
+            self.verified[ns] = index.run_ids[ns], stop
+
+    def fresh(self, now):
+        return 0 <= now - self.stamp < 90000
+
+    def extend(self, values):
+        if self.hashes:
+            self.array.extend(b'", "')
+            self.dense.extend(b'","')
+        self.hashes.extend(values)
+        self.seen.update(values)
+        self.hex.extend("".join(values).encode("ascii"))
+        self.array.extend('", "'.join(values).encode("ascii"))
+        self.dense.extend('","'.join(values).encode("ascii"))
+
+    def vector(self, name, spaced):
+        if name == "hashes_hex":
+            return self.hex, 64
+        if spaced:
+            return self.array, 68
+        return self.dense, 67
+
+
+@dataclass(frozen=True, slots=True)
+class Prefix:
+    """Internal parser result. Never accepted as a client-provided mapping."""
+    sequence: Sequence
+    count: int
+    tail: list
+
+
+def flat_object(pairs):
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate field")
+    return out
+
+
+def finite(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("non-finite JSON number")
+    return number
+
+
+def parse(raw):
+    return json.loads(raw, object_pairs_hook=flat_object, parse_constant=finite, parse_float=finite)
+
+
+def decode(raw, sequences):
+    """Decode a UTF-8 JSON line, reusing canonical syntax if possible."""
+    if len(raw) > MAX_LINE:
+        raise ValueError("oversize JSON record")
+    if not isinstance(raw, bytes) or len(raw) < PAGE*64 or not sequences:
+        return parse(raw)
+    # JSON objects are unordered. Probe either side of the long vector,
+    # then recheck scope and shape against the decoded object.
+    header = raw[:4096]
+    envelope = header + b"\x00" + raw[-4096:]
+    for sep in (b": ", b":"):
+        marker = b'"scope"' + sep + b'"'
+        idx = envelope.find(marker)
+        if idx >= 0:
+            break
+    else:
+        return parse(raw)
+    start = idx + len(marker)
+    if not envelope[start:start+64].isascii():
+        return parse(raw)
+    scope = envelope[start:start+64].decode("ascii")
+    prior = sequences.get(scope)
+    if not prior or not prior.fresh(int(time.time()*1000)):
+        return parse(raw)
+    for name, opening in (("hashes_hex", b'"'), ("hashes", b'["')):
+        marker = b'"' + name.encode() + b'"' + sep + opening
+        idx = header.find(marker)
+        if idx >= 0:
+            break
+    else:
+        return parse(raw)
+    # Do not rewrite a tag inside a string, nested object or array.
+    preamble = header[:idx]
+    if (any(ch in preamble for ch in (b"\\", b"[", b"}"))
+            or preamble.count(b"{") != 1):
+        return parse(raw)
+    begin = idx + len(marker)
+    packed, width = prior.vector(name, sep == b": ")
+    view = memoryview(packed)
+    count = 0
+    # Compare all bytes, including quotes and delimiters, in bounded pages.
+    while count < len(prior.hashes):
+        stop = min(count+PAGE, len(prior.hashes))
+        lo = count*width - (width-64 if count else 0)
+        hi = stop*width - (width-64)
+        if not raw.startswith(view[lo:hi], begin+lo):
+            break
+        count = stop
+    if not count:
+        return parse(raw)
+    end = begin + count*width - (width-64)
+    if name == "hashes" and raw[end:end+1] != b'"':
+        return parse(raw)
+    # Keep the closing quote and every following byte. In particular, a
+    # trailing comma or an extra element cannot disappear during decoding.
+    event = parse(raw[:begin] + raw[end:])
+    if not isinstance(event, dict) or event.get("op") != "predict" or event.get("scope") != scope:
+        return parse(raw)
+    if "hashes" in event and "hashes_hex" in event:
+        raise ValueError("conflicting vectors")
+    if name == "hashes":
+        tail = event[name]
+        if not isinstance(tail, list) or not tail or tail[0] != "":
+            return parse(raw)
+        tail = tail[1:]
+    else:
+        suffix = event.pop(name)
+        if not isinstance(suffix, str) or len(suffix) % 64:
+            raise ValueError("invalid hex suffix")
+        tail = [suffix[i:i+64] for i in range(0, len(suffix), 64)]
+    if len(tail)+count > MAX_HASHES:
+        raise ValueError("too many hashes")
+    event["hashes"] = Prefix(prior, count, tail)
+    return event

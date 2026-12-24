@@ -18,7 +18,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -27,7 +27,7 @@ ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
 # Explicit release inventory. A missing plugin must not shrink the expected payload.
 MODULES = """
 __init__ advice agent agent_sink agent_tier benefit blocks capacity capture catalog cold cold_ab comparison
-control hints native layout
+control hints native layout wire
 connector cost decision fast fleet_feed front hardware live long_ab metrics nexus node p0 plan_watch
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources

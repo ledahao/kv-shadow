@@ -11,15 +11,22 @@ from examples.demo import events
 from kvshadow.control import Control
 from kvshadow.layout import Layout
 from kvshadow.metrics import summarize
+from kvshadow.wire import Prefix, decode
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", type=int, default=16384, help="store event size in chunks")
     parser.add_argument("--compact", action="store_true", help="concatenated predict hashes")
+    parser.add_argument("--minify", action="store_true", help="no whitespace in JSON")
+    parser.add_argument("--scope-last", action="store_true", help="place scope after vector")
+    parser.add_argument("--reference", action="store_true", help="standard JSON with ordinary lookup")
+    parser.add_argument("--gate-ms", type=float, help="fail unless fresh P95 including JSON is below this")
     parser.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
     parser.add_argument("--profile", choices=("classic", "mixed10", "hybrid5"), default="classic")
     args = parser.parse_args()
+    if args.gate_ms is not None and not 0 < args.gate_ms <= 600000:
+        parser.error("gate must be a positive finite number in milliseconds")
     if not 1 <= args.batch <= 16384:
         parser.error("batch must be 1..16384")
     profile = args.profile
@@ -63,6 +70,7 @@ def main():
         metrics = {}
         for phase in ("fresh", "repeated"):
             compute, parsed = [], []
+            accelerated = 0
             for i in range(105):
                 now = int(time.time()*1000)
                 for record in (east, west):
@@ -72,24 +80,38 @@ def main():
                 query = keys[:split] + [hashlib.sha256(f"{i}-{j}".encode()).hexdigest()
                                         for j in range(split, len(keys))]
                 wire = dict(hashes_hex="".join(query)) if args.compact else dict(hashes=query)
-                raw = json.dumps(dict(q, stamp_ms=now, **wire, input_tokens=131072,
-                                      key=f"{len(metrics)*200+i:064x}"))
+                event = dict(q, stamp_ms=now, **wire, input_tokens=131072,
+                             key=f"{len(metrics)*200+i:064x}")
+                if args.scope_last:
+                    event["scope"] = event.pop("scope")
+                raw = (json.dumps(event, separators=(",", ":") if args.minify else None)
+                       +"\n").encode("utf-8")
                 start = time.perf_counter()
-                request = json.loads(raw)
+                request = json.loads(raw) if args.reference else decode(raw, control.syntax)
                 ready = time.perf_counter()
                 reply = control.handle(request)
                 end = time.perf_counter()
-                assert reply["matched_tokens"] == expected and reply["backend"] == "west"
+                if reply["matched_tokens"] != expected or reply["backend"] != "west":
+                    raise RuntimeError("incorrect matching boundary or target")
                 if i >= 5:
+                    accelerated += int(isinstance(request.get("hashes"), Prefix))
                     compute.append((end-ready)*1000)
                     parsed.append((end-start)*1000)
-            metrics[phase] = dict(decision_ms=summarize(compute), with_json_ms=summarize(parsed))
-        print(json.dumps(dict(source="synthetic", profile=profile, fork=args.fork, compact=args.compact,
+            metrics[phase] = dict(decision_ms=summarize(compute), with_json_ms=summarize(parsed),
+                                  verified_vectors=accelerated)
+        p95 = metrics["fresh"]["with_json_ms"]["p95"]
+        print(json.dumps(dict(schema="kv-shadow.control-bench.v1", source="synthetic",
+                              profile=profile, fork=args.fork, compact=args.compact,
+                              minify=args.minify, scope_last=args.scope_last,
+                              reference=args.reference, input_tokens=131072,
+                              wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,
                               metadata_rows=len(control.index.rows),
                               **metrics,
                               peak_rss_mib=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
                                                  / (1024 if sys.platform == "linux" else 2**20), 1))))
+        if args.gate_ms is not None and not p95 < args.gate_ms:
+            raise SystemExit("fresh P95 including JSON exceeded budget")
     finally:
         control.close()
 
