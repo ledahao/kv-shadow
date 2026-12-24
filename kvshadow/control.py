@@ -11,10 +11,11 @@ from .decision import choose
 from .hardware import is_gb10, restricted
 from .hints import LIMIT, Channel, digest
 from .layout import Layout
+from .local import Writer
 from .metrics import ratio
 from .native import private_dir
 from .nexus import read
-from .publish import write_reply
+from .publish import publish_reply
 from .wire import MAX_LINE, PAGE, Prefix, Sequence, decode
 
 
@@ -156,16 +157,28 @@ class Control:
         self.health = {}
         self.channels = {}
         self.tickets = OrderedDict()
+        self.recent_tickets = OrderedDict()
         self.history = {name: Counter() for name in self.sources}
         self.watermarks = {}
         self.stats = Counter()
+        self.closed = False
+        self.writer = Writer(self.output) if self.output else None
 
     def close(self):
-        for channel in self.channels.values():
-            channel.close()
-        self.index.reload()
-        self.syntax.clear()
-        self.projections.clear()
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            for channel in self.channels.values():
+                channel.close()
+            self.index.reload()
+            self.syntax.clear()
+            self.projections.clear()
+            self.tickets.clear()
+            self.recent_tickets.clear()
+        finally:
+            if self.writer:
+                self.writer.close()
 
     def record(self, name, medium, scope, op, hashes, rank=0, parent="", group=None):
         src = self.sources[name]
@@ -404,6 +417,7 @@ class Control:
         key, count = event["key"], event["input_tokens"]
         ticket = event.get("ticket", key)
         check(digest(key) and digest(event["scope"]) and digest(ticket) and ticket not in self.tickets
+              and ticket not in self.recent_tickets
               and type(count) is int and 0 < count <= 131073 and type(event["stamp_ms"]) is int
               and 0 <= now - number(event["stamp_ms"], 10**14) < 2000)
         prior = self.syntax.get(event["scope"])
@@ -432,12 +446,12 @@ class Control:
         stamp = min(event["stamp_ms"], *(c["stamp_ms"] for c in choices.values()))
         check(0 <= time.time() * 1000 - stamp < 2000)
         published = False
-        if self.output and not wait and len(choices) > 1 and all(
+        if self.writer and not wait and len(choices) > 1 and all(
                 c["rank_count"] in (1, 8) for c in choices.values()):
             fields = ("backend", "input_tokens", "matched_tokens", "estimated_ttft_ms", "rank_count")
             reply = dict(key=key, stamp_ms=stamp, model=self.model,
                          choices=[{k: c[k] for k in fields} for c in choices.values()])
-            write_reply(self.output, reply)
+            publish_reply(self.writer, reply)
             published = True
         start = time.monotonic()
         submitted = False
@@ -461,6 +475,9 @@ class Control:
         if len(self.tickets) > 512:
             self.tickets.popitem(last=False)
             self.stats["expired"] += 1
+        self.recent_tickets[ticket] = None
+        if len(self.recent_tickets) > 512:
+            self.recent_tickets.popitem(last=False)
         params = {}
         if (not wait and best["action"] != "native" and src.get("load_cap_supported") is True
                 and src["backend"] in ("cpu", "fs", "arena", "gds") and not restricted()):
@@ -470,11 +487,17 @@ class Control:
                     kv_transfer_params=params, mode="advice", observed_saving_pct=None)
 
     def feedback(self, event):
-        key = event.get("ticket") or event["key"]
+        key = event["ticket"] if "ticket" in event else event["key"]
+        check(digest(key))
         ticket = self.tickets.get(key)
         count = event["input_tokens"]
         check(ticket and ticket["scope"] == event["scope"] and ticket["backend"] == event["backend"]
               and type(count) is int and 0 < count <= 131073)
+        cached = event["cached_tokens"]
+        check(cached is None or type(cached) is int and 0 <= cached <= count)
+        check(cached is None or event.get("source") == "engine")
+        if event.get("consumed_ticket") is None and event.get("consumed_tokens") is not None:
+            check(type(event["consumed_tokens"]) is int and event["consumed_tokens"] == 0)
         if ticket["tool"] and ticket["hit"]:
             # Tool results can extend the prompt. Match the actual engine
             # prefix at the predicted boundary, not a session handle.
@@ -488,9 +511,7 @@ class Control:
                 return dict(ok=True, consumed=None, ready="ready" in ticket, prefix_changed=True)
         else:
             check(ticket["count"] == count)
-        cached = event["cached_tokens"]
-        check(cached is None or type(cached) is int and 0 <= cached <= count)
-        check(cached is None or event.get("source") == "engine")
+        check(event.get("prefix_changed", False) is False)
         consumed = None
         if event.get("consumed_ticket") is not None:
             # Requires separate trusted proof from engine-side consumption tracing.
@@ -500,6 +521,7 @@ class Control:
                   and ticket["warm"] == event["consumed_tokens"]
                   and ticket["offset"] + ticket["warm"] <= cached
                   and (ticket["backend"] not in self.layouts or ticket["hit"] <= cached)
+                  and type(event.get("request_mono")) in (int, float)
                   and ticket["ready"] < event["request_mono"]
                   <= time.monotonic())
             consumed = True
@@ -519,6 +541,7 @@ class Control:
                     submit_mono=ticket["start"] if ticket["submitted"] else None)
 
     def handle(self, event):
+        check(not self.closed)
         self.receipts()
         while self.tickets and time.monotonic() - next(iter(self.tickets.values()))["start"] > 600:
             self.tickets.popitem(last=False)

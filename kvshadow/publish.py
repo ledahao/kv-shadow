@@ -1,18 +1,24 @@
 """Trusted Agent stream to a bounded, private Nexus prediction directory."""
 import json
+import os
 import re
+import stat
 import sys
-import tempfile
 import time
 from pathlib import Path
 
 from .advice import probe
+from .local import Writer
 from .route import advice
 from .tier import private
 
 
 def publish(root, models, event):
-    root = private(root)
+    with Writer(private(root)) as writer:
+        _publish(writer, models, event)
+
+
+def _publish(writer, models, event):
     model, ids, salt = event["model"], event["ids"], event["salt"]
     if (not isinstance(ids, list) or not 1 <= len(ids) <= 131073
             or not all(type(i) is int and 0 <= i <= 2147483647 for i in ids)
@@ -37,10 +43,16 @@ def publish(root, models, event):
             restore_ms=src["restore_ms"], ms_per_token=src["ms_per_token"],
             policy=policy)
     reply = advice(event["key"], model, choices)
-    write_reply(root, reply)
+    publish_reply(writer, reply)
 
 
 def write_reply(root, reply):
+    with Writer(root) as writer:
+        publish_reply(writer, reply)
+
+
+def publish_reply(writer, reply):
+    writer.check()
     if not re.fullmatch("[a-f0-9]{64}", reply["key"]):
         raise ValueError("invalid request key")
     raw = json.dumps(reply, allow_nan=False).encode()
@@ -49,48 +61,48 @@ def write_reply(root, reply):
         raise ValueError("invalid or expired prediction")
     # One writer per dedicated directory. Never remove other service files.
     count = 0
-    for p in root.iterdir():
-        if re.fullmatch("[0-9a-f]{64}", p.name):
-            if p.is_symlink() or not p.is_file():
+    key = reply["key"]
+    with os.scandir(writer.fd) as entries:
+        for entry in entries:
+            name = entry.name
+            if not re.fullmatch("[0-9a-f]{64}", name):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
                 raise ValueError("unexpected route entry")
-            if now - p.stat().st_mtime > 2:
-                if not owned(p):
-                    raise ValueError("foreign route entry")
-                p.unlink()
-            else:
+            expired = now - st.st_mtime > 2
+            if (expired or name == key) and not owned(writer.fd, name):
+                raise ValueError("foreign route entry")
+            if expired:
+                os.unlink(name, dir_fd=writer.fd)
+            elif name != key:
                 count += 1
-    if count >= 512:
-        raise ValueError("publisher full")
-    dest = root / reply["key"]
-    if dest.exists() and not owned(dest):
-        raise ValueError("foreign prediction")
-    with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
-        stage = Path(f.name)
-        try:
-            f.write(raw)
-            f.close()
-            stage.replace(dest)
-        finally:
-            stage.unlink(missing_ok=True)
+            if count >= 512:
+                raise ValueError("publisher full")
+    writer.replace(key, raw)
 
 
-def owned(path):
-    from .nexus import read
-
-    obj = read(path)
-    return (isinstance(obj, dict) and obj.get("key") == path.name
+def owned(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as f:
+        raw = f.read(32768)
+    if len(raw) == 32768:
+        return False
+    obj = json.loads(raw)
+    return (isinstance(obj, dict) and obj.get("key") == name
             and {"stamp_ms", "choices", "model"} <= obj.keys())
 
 
 def main():
     models = json.loads(Path(sys.argv[2]).read_text())
-    while line := sys.stdin.buffer.readline(2 << 20):
-        if not line.endswith(b"\n"):
-            raise ValueError("oversize event")
-        try:
-            publish(Path(sys.argv[1]), models, json.loads(line))
-        except (KeyError, ValueError, TypeError, OSError) as exc:
-            print("prediction skipped", type(exc).__name__, file=sys.stderr, flush=True)
+    with Writer(private(Path(sys.argv[1]))) as writer:
+        while line := sys.stdin.buffer.readline(2 << 20):
+            if not line.endswith(b"\n"):
+                raise ValueError("oversize event")
+            try:
+                _publish(writer, models, json.loads(line))
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                print("prediction skipped", type(exc).__name__, file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

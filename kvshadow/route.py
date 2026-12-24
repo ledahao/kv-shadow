@@ -1,11 +1,14 @@
 """Nexus local advice responder. Trusted agent publishes precomputed, scoped choices."""
 
 import json
+import os
 import re
 import socketserver
+import stat
 import time
 from pathlib import Path
 
+from .local import LocalServer
 from .tier import private
 
 
@@ -44,7 +47,14 @@ class Handler(socketserver.StreamRequestHandler):
             key = q["key"]
             if not re.fullmatch("[0-9a-f]{64}", key):
                 return
-            with (self.server.root / key).open("rb") as f:
+            entry = self.server.root / key
+            info = entry.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or info.st_uid != os.getuid() or info.st_size > 32768):
+                return
+            with os.fdopen(os.open(entry, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                if not os.path.samestat(os.fstat(f.fileno()), info):
+                    return
                 data = f.read(32769)
             if len(data) > 32768:
                 return
@@ -55,22 +65,18 @@ class Handler(socketserver.StreamRequestHandler):
                 and 0 <= time.time() * 1000 - a["stamp_ms"] <= 2000
             ):
                 self.wfile.write(data + b"\n")
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return
 
 
-class Server(socketserver.UnixStreamServer):
+class Server(LocalServer):
     def __init__(self, root):
         self.root = private(Path(root))
         super().__init__(str(self.root / "route.sock"), Handler)
-
-    def server_close(self):
-        super().server_close()
-        Path(self.server_address).unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
     import sys
 
     with Server(sys.argv[1]) as server:
-        server.serve_forever()
+        server.run()

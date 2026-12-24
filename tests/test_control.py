@@ -34,6 +34,35 @@ class ControlTests(unittest.TestCase):
             ctl.handle(event)
         return ctl
 
+    def test_exclusive_publisher_handover(self):
+        from kvshadow.publish import write_reply
+
+        first = self.open()
+        with self.assertRaisesRegex(ValueError, "writer"):
+            self.open()
+        with self.assertRaisesRegex(ValueError, "writer"):
+            write_reply(self.root, dict(key="b"*64, stamp_ms=int(time.time()*1000)))
+        self.assertTrue(first.handle(self.query)["published"])
+        first.close()
+        second = self.open()
+        self.assertTrue(second.handle(self.query)["published"])
+        with self.assertRaises(ValueError):
+            first.handle(dict(self.query, key="1"*64))
+        self.assertFalse((self.root / ("1"*64)).exists())
+
+    def test_publisher_rejects_replaced_directory(self):
+        folder = self.root / "routes"
+        folder.mkdir(mode=0o700)
+        ctl = Control(self.cfg, nexus_dir=folder)
+        self.addCleanup(ctl.close)
+        for event in self.batch:
+            ctl.handle(event)
+        folder.rename(self.root / "previous")
+        folder.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            ctl.handle(self.query)
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_missing_rank_and_reset(self):
         ctl = self.open()
         q = self.query
@@ -99,6 +128,21 @@ class ControlTests(unittest.TestCase):
         ctl.handle(dict(self.feedback, input_tokens=580))
         final = ctl.handle(dict(self.query, ticket="7"*64))
         self.assertEqual(final["kv_transfer_params"], {"max_load_tokens": 400})
+
+    def test_inconsistent_feedback_and_replayed_prediction(self):
+        ctl = self.open()
+        query = dict(self.query, tool_remaining_ms=200, ticket="9"*64)
+        ctl.handle(query)
+        reply = dict(self.feedback, ticket=query["ticket"])
+        for change in (dict(prefix_changed=True), dict(prefix_anchor="f"*64,
+                       prefix_changed=True, cached_tokens=600), dict(consumed_tokens=10)):
+            with self.assertRaises(ValueError):
+                ctl.handle(dict(reply, **change))
+        self.assertEqual(ctl.handle(self.stats)["pending"], 1)
+        ctl.handle(reply)
+        with self.assertRaises(ValueError):
+            ctl.handle(query)
+        self.assertEqual(ctl.handle(self.stats)["predictions"], 1)
 
     def test_feedback_is_not_prefetch_proof(self):
         ctl = self.open()

@@ -56,7 +56,8 @@ def report(data):
         indexed = {}
         ttft, prefill, tpot = [], [], []
         compliant = 0
-        spent = prompts = outputs = consumed = dispatched = resolved = 0
+        prompts = outputs = consumed = dispatched = resolved = 0
+        earliest_start = 0
         known = reused = covered = 0
         for row in series:
             key = row["pair"]
@@ -65,7 +66,7 @@ def report(data):
             n, out = row["input_tokens"], row["output_tokens"]
             validate(type(n) is int and 0 < n <= 10**7 and type(out) is int and 0 <= out <= 10**7)
             wall = amount(row["wall_ms"], True)
-            spent += wall
+            cached = None
             success = row["finish"] in ("stop", "length") and out > 0
             if success:
                 validate(digest(row["output_digest"]))
@@ -100,15 +101,20 @@ def report(data):
                              and amount(evidence["submit_ms"]) <= amount(evidence["ready_ms"])
                              < amount(evidence["request_ms"])
                              and evidence["request_ms"] + wall <= seconds * 1000 + .001
+                             and evidence["request_ms"] + .001 >= earliest_start
                              and type(evidence["tokens"]) is int
                              and cached is not None and 0 < evidence["tokens"] <= cached
                              and evidence["input_digest"] == row["input_digest"])
+                    earliest_start = max(earliest_start, evidence["request_ms"])
                     consumed += 1
                     resolved += 1
                 elif (evidence.get("source") == "engine" and type(evidence.get("tokens")) is int
                       and evidence["tokens"] == 0):
                     resolved += 1
-        validate(spent <= seconds * 1000 + .001 * len(series))
+            # A serial arm must accommodate uninstrumented requests before,
+            # between and after every timestamped request in the given order.
+            earliest_start += wall
+        validate(earliest_start <= seconds * 1000 + .001 * len(series))
         cost = economics(seconds, prompts, outputs, rate, currency)
         if rate is not None and window_cost is not None and prompts + outputs:
             cost["all_in_per_million"] = ratio(seconds * rate / 3600 + window_cost,
@@ -163,4 +169,5 @@ def report(data):
                 cost_saving_pct=ratio(base - alt, base)
                 if paired and base is not None and alt is not None else None,
                 prefetch_attributable=paired and a["mode"] == "demand" and b["mode"] == "prefetch"
-                and b["consumed"] == b["requests"] and source != "synthetic")
+                and b["consumed"] == b["requests"] and source != "synthetic"
+                and all(left[k].get("cached_tokens") == right[k]["cached_tokens"] for k in left))

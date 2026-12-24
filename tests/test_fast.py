@@ -32,6 +32,46 @@ class Fast(unittest.TestCase):
             path(roots[7], keys[1]).unlink()
             self.assertEqual(m.match(scope, ids, 16), 16)
 
+    def test_failed_bind_preserves_existing_socket_or_file(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            path = root / "route.sock"
+            path.write_bytes(b"user data")
+            with self.assertRaises(OSError):
+                Server(root)
+            self.assertEqual(path.read_bytes(), b"user data")
+            path.unlink()
+            with Server(root):
+                inode = path.stat().st_ino
+                with self.assertRaises(OSError):
+                    Server(root)
+                self.assertEqual(path.stat().st_ino, inode)
+                path.unlink()
+                path.write_bytes(b"replacement")
+            self.assertEqual(path.read_bytes(), b"replacement")
+
+    def test_nexus_rejects_linked_prediction(self):
+        from kvshadow.publish import write_reply
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            key = "b"*64
+            record = dict(key=key, model="m", choices=[], stamp_ms=int(time.time()*1000))
+            original = root / "customer"
+            original.write_text(json.dumps(record))
+            (root / key).symlink_to(original)
+            with self.assertRaises(ValueError):
+                write_reply(root, record)
+            with Server(root) as server:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(server.server_address)
+                    client.sendall(json.dumps(dict(key=key, model="m")).encode() + b"\n")
+                    server.handle_request()
+                    self.assertEqual(client.recv(4096), b"")
+            self.assertTrue((root / key).is_symlink())
+            self.assertEqual(json.loads(original.read_text()), record)
+
     def test_nexus(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

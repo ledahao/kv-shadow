@@ -59,6 +59,30 @@ class Benefit(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(case)
 
+    def test_prefetch_attribution_requires_matching_demand_reuse(self):
+        for count in (None, 0, 479):
+            case = evidence()
+            case["source"] = "isolated"
+            case["baseline"]["requests"][0]["cached_tokens"] = count
+            result = report(case)
+            self.assertTrue(result["paired"])
+            self.assertFalse(result["prefetch_attributable"])
+
+    def test_serial_window_rejects_overlapping_consumption(self):
+        case = evidence()
+        case["source"] = "isolated"
+        for arm in ("baseline", "candidate"):
+            other = dict(case[arm]["requests"][0], pair="9"*64)
+            if "prefetch" in other:
+                other["prefetch"] = dict(other["prefetch"], ticket="2"*64, consumed_ticket="2"*64)
+            case[arm]["requests"].append(other)
+            case[arm]["elapsed_s"] *= 2
+        with self.assertRaises(ValueError):
+            report(case)
+        case["candidate"]["requests"][1]["prefetch"].update(
+            submit_ms=250, ready_ms=275, request_ms=300)
+        self.assertTrue(report(case)["prefetch_attributable"])
+
     def test_slo_from_successful_requests(self):
         arms = report(dict(evidence(), slo={"ttft_ms": 80, "tpot_ms": 10}))["arms"]
         self.assertEqual(arms["baseline"]["slo_rps"], 0)

@@ -4,6 +4,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import sys
@@ -301,7 +302,7 @@ else:
         verify_release(folder)
         for rel in ("kvshadow/nvme/plugin.py", "kvshadow/hardware.py",
                     "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
-                    "kvshadow/agent_tier.py", "docs/control.md"):
+                    "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md"):
             with self.subTest(rel=rel):
                 f = folder / rel
                 data = f.read_bytes()
@@ -357,6 +358,47 @@ else:
         self.assertTrue(other.exists())
         self.call("uninstall")
         self.assertEqual(foreign.read_text(), "untouched")
+
+    def test_invalid_arguments_return_json_without_echoing_values(self):
+        for argv in (("install", "--port", "private-value"), ("uninstall", "--private-value"),
+                     ("private-value",)):
+            proc = subprocess.run([REPO / "kv-shadow", *argv], env=self.env, cwd=self.home,
+                                  text=True, capture_output=True, timeout=8)
+            self.assertEqual(proc.returncode, 2)
+            self.assertNotIn("private-value", proc.stdout + proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), dict(ok=False, error="invalid_arguments"))
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_drain_control_before_removal(self):
+        self.call("install", "--native", "off", "--log", LOG)
+        config = REPO / "examples/control.json.in"
+        routes = self.home / "routes"
+        routes.mkdir(mode=0o700)
+        with subprocess.Popen([self.root / "kv-shadow", "control", config, "--nexus-dir", routes],
+                              env=self.env, cwd=self.home, text=True, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            def ping():
+                proc.stdin.write('{"op":"stats"}\n')
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 8)[0])
+                self.assertEqual(json.loads(proc.stdout.readline())["pending"], 0)
+
+            try:
+                ping()
+                self.assertTrue(self.call("status")["installed"])
+                self.call("sample")
+                busy = self.call("control", config, "--nexus-dir", routes, fail=True)
+                self.assertIn("writer", busy["error"])
+                for argv in (("uninstall", "--dry-run"), ("uninstall",), ("unstall",)):
+                    self.assertIn("drain", self.call(*argv, fail=True)["error"])
+                ping()
+            finally:
+                out, err = proc.communicate(timeout=8)
+            self.assertEqual((proc.returncode, out, err), (0, "", ""))
+        self.assertTrue(self.call("uninstall", "--dry-run")["installed"])
+        self.assertTrue(self.call("unstall", installed=True)["changed"])
+        routes.rmdir()
+        self.assertEqual(list(self.home.iterdir()), [])
 
     def test_lock_blocks_install_and_delete(self):
         fd = os.open(self.home, os.O_RDONLY | os.O_DIRECTORY)

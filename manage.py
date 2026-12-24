@@ -18,7 +18,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -27,7 +27,7 @@ ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
 # Explicit release inventory. A missing plugin must not shrink the expected payload.
 MODULES = """
 __init__ advice agent agent_sink agent_tier benefit blocks capacity capture catalog cold cold_ab comparison
-control hints native layout wire
+control hints native layout local wire
 connector cost decision fast fleet_feed front hardware live long_ab metrics nexus node p0 plan_watch
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
@@ -680,8 +680,40 @@ def identity(path):
     return [st.st_dev, st.st_ino]
 
 
+@contextlib.contextmanager
+def instance_lock(root, mode):
+    # Separate from the short lifecycle lock on the parent. Readers can run
+    # concurrently with sample, doctor and commands for other installations.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("installation busy, drain active commands before uninstall") from None
+        require(os.path.samestat(os.fstat(fd), root.lstat()), "installation replaced")
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def foreground():
+    os.umask(0o077)
+    sys.path.insert(0, str(BASE))
+    if os.path.lexists(BASE / MARK):
+        with instance_lock(BASE, fcntl.LOCK_SH):
+            check_inventory(BASE, metadata(BASE))
+            yield
+    else:
+        require((BASE / "tools/package_release.py").is_file() or (BASE / "SHA256SUMS").is_file(),
+                "missing installation metadata")
+        yield
+
+
 def uninstall(root, d, dry):
     with contextlib.ExitStack() as stack:
+        stack.enter_context(instance_lock(root, fcntl.LOCK_EX))
+        require(identity(root) == d["identity"], "installation replaced")
         if d["config"]["disk_mib"]:
             fd = stack.enter_context((root / "cache/arena").open("rb"))
             try:
@@ -705,8 +737,15 @@ def uninstall(root, d, dry):
     return dict(installed=False, changed=True)
 
 
+class CliParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Never echo untrusted option values into the agent's logs.
+        print(json.dumps(dict(ok=False, error="invalid_arguments")))
+        self.exit(2)
+
+
 def parser():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = CliParser(description=__doc__)
     p.add_argument("--bootstrap-runtime", type=Path, help=argparse.SUPPRESS)
     cmds = p.add_subparsers(dest="action", required=True)
     control = cmds.add_parser("control", help="process trusted JSONL from stdin")
@@ -794,31 +833,33 @@ def main(args):
         return root, status(root, d)
 
 
+def run_foreground(args):
+    if args.action == "control":
+        from kvshadow.control import stream
+        stream(args, sys.stdin.buffer)
+    elif args.action == "hint-config":
+        from kvshadow.hardware import detect, require_tier
+        from kvshadow.native import add_hints, private_dir
+        require_tier(detect(args.hardware))
+        raw = sys.stdin.buffer.read(262145)
+        require(len(raw) <= 262144, "oversize configuration")
+        result = add_hints(json.loads(raw), private_dir(args.agent_dir), args.generation)
+        print(json.dumps(result, allow_nan=False))
+    else:
+        from kvshadow.benefit import report
+        raw = sys.stdin.buffer.read((4 << 20) + 1)
+        require(len(raw) <= 4 << 20, "oversize evidence")
+        print(json.dumps(report(json.loads(raw)), allow_nan=False))
+    sys.stdout.flush()
+
+
 if __name__ == "__main__":
     args = parser().parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         if args.action in ("control", "benefit", "hint-config"):
-            os.umask(0o077)
-            sys.path.insert(0, str(BASE))
-            if (BASE / MARK).is_file():
-                check_inventory(BASE, metadata(BASE))
-            if args.action == "control":
-                from kvshadow.control import stream
-                stream(args, sys.stdin.buffer)
-            elif args.action == "hint-config":
-                from kvshadow.hardware import detect, require_tier
-                from kvshadow.native import add_hints, private_dir
-                require_tier(detect(args.hardware))
-                raw = sys.stdin.buffer.read(262145)
-                require(len(raw) <= 262144, "oversize configuration")
-                result = add_hints(json.loads(raw), private_dir(args.agent_dir), args.generation)
-                print(json.dumps(result, allow_nan=False))
-            else:
-                from kvshadow.benefit import report
-                raw = sys.stdin.buffer.read((4 << 20) + 1)
-                require(len(raw) <= 4 << 20, "oversize evidence")
-                print(json.dumps(report(json.loads(raw)), allow_nan=False))
+            with foreground():
+                run_foreground(args)
             sys.exit(0)
         root, result = main(args)
         print(json.dumps(dict(ok=True, action=args.action, prefix=str(root), **result)))

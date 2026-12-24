@@ -3,15 +3,15 @@ import hashlib
 import json
 import os
 import re
+import selectors
 import socketserver
 import subprocess
 import sys
-import tempfile
 import time
 from collections import Counter, OrderedDict
-from pathlib import Path
 
 from .blocks import chain
+from .local import LocalServer, Writer
 from .tier import private
 
 
@@ -19,11 +19,19 @@ class Receipts:
     def __init__(self):
         self.stats = Counter()
         self.pending = OrderedDict()
+        self.recent = OrderedDict()
+
+    def validate_ticket(self, ticket):
+        if (not isinstance(ticket, str) or not re.fullmatch("[a-zA-Z0-9_-]{32}", ticket)
+                or ticket in self.pending or ticket in self.recent):
+            raise ValueError("invalid ticket")
 
     def issue(self, ticket, n, predicted, now):
-        if not re.fullmatch("[a-zA-Z0-9_-]{32}", ticket) or ticket in self.pending:
-            raise ValueError("invalid ticket")
+        self.validate_ticket(ticket)
         self.stats["issued"] += 1
+        self.recent[ticket] = None
+        if len(self.recent) > 512:
+            self.recent.popitem(last=False)
         self.pending[ticket]=(now,n,predicted)
         if len(self.pending)>512:
             self.pending.popitem(last=False)
@@ -31,13 +39,18 @@ class Receipts:
 
     def feedback(self,event):
         ticket=event["ticket"]
-        item=self.pending.pop(ticket,None)
+        item=self.pending.get(ticket)
         q=event["cached"]
-        if (not item or time.monotonic()-item[0]>600 or (item[1] is not None and event["count"]!=item[1])
+        if item and time.monotonic() - item[0] > 600:
+            del self.pending[ticket]
+            self.stats["expired"] += 1
+            return
+        if (not item or (item[1] is not None and event["count"]!=item[1])
                 or type(event["count"]) is not int or event["count"] <= 0
                 or (q is not None and (type(q) is not int or not 0 <= q <= event["count"]))):
             self.stats["unmatched"]+=1
             return
+        del self.pending[ticket]
         if q is None:
             self.stats["unknown_cache"] += 1
             return
@@ -70,6 +83,8 @@ class Forecast(Receipts):
         self.scopes = OrderedDict()
 
     def accept(self, event, ids):
+        if "ticket" in event:
+            self.validate_ticket(event["ticket"])
         scope, n = event["scope"], event["count"]
         if (not re.fullmatch("[a-f0-9]{64}", scope) or event["model"] != self.model
                 or event["request"]["model"] != self.model or type(n) is not int
@@ -97,6 +112,34 @@ class Forecast(Receipts):
         return matched
 
 
+def tokenize(child, body, timeout=5):
+    """One bounded exchange. Discard the pipe on timeout to avoid crossing requests."""
+    deadline = time.monotonic() + timeout
+    with selectors.DefaultSelector() as selector:
+        source, target = child.stdout.fileno(), child.stdin.fileno()
+        os.set_blocking(target, False)
+        os.set_blocking(source, False)
+        selector.register(target, selectors.EVENT_WRITE)
+        pending = memoryview(body + b"\n")
+        reply = bytearray()
+        while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
+            if pending:
+                pending = pending[os.write(target, pending):]
+                if not pending:
+                    selector.unregister(target)
+                    selector.register(source, selectors.EVENT_READ)
+            else:
+                block = os.read(source, 65536)
+                if not block or len(reply) + len(block) > 2 << 20:
+                    raise EOFError("invalid tokenizer frame")
+                reply.extend(block)
+                if b"\n" in block:
+                    if not reply.endswith(b"\n") or reply.count(b"\n") != 1:
+                        raise EOFError("invalid tokenizer frame")
+                    return json.loads(reply)
+    raise TimeoutError("tokenizer timeout")
+
+
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         srv = self.server
@@ -110,23 +153,51 @@ class Handler(socketserver.StreamRequestHandler):
                 srv.forecast.feedback(event)
             else:
                 body = json.dumps(event["request"], ensure_ascii=False, separators=(",", ":")).encode()
-                srv.child.stdin.write(body+b"\n")
-                srv.child.stdin.flush()
-                line = srv.child.stdout.readline(2 << 20)
-                if not line.endswith(b"\n"):
-                    raise EOFError("tokenizer stopped")
-                srv.forecast.accept(event, json.loads(line))
-        except (ValueError, TypeError, KeyError, OSError, AttributeError):
+                try:
+                    ids = tokenize(srv.child, body)
+                except (OSError, EOFError, ValueError, RecursionError):
+                    srv.stopping = True
+                    srv.failed = True
+                    raise
+                srv.forecast.accept(event, ids)
+        except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, EOFError):
             srv.forecast.stats["skipped"] += 1
-        with tempfile.NamedTemporaryFile(dir=srv.root,delete=False) as f:
-            f.write(json.dumps(srv.forecast.report()).encode())
-        os.replace(f.name,srv.root/"summary.json")
+        try:
+            srv.save_summary()
+        except (OSError, ValueError):
+            srv.stopping = True
+            srv.failed = True
+
+
+class Sink(LocalServer):
+    """Refuse to take over previous or externally replaced aggregate reports."""
+
+    def __init__(self, writer, child, digest, model):
+        self.writer = writer
+        self.child = child
+        self.failed = False
+        self.forecast = Forecast(digest, model)
+        self.summary = writer.root / "summary.json"
+        self.identity = None
+        if os.path.lexists(self.summary):
+            raise ValueError("existing summary, archive it or use a new sink directory")
+        super().__init__(str(writer.root / "publish.sock"), Handler)
+
+    def save_summary(self):
+        self.writer.check()
+        if os.path.lexists(self.summary):
+            st = self.summary.lstat()
+            if (self.identity is None or not os.path.samestat(self.identity, st)
+                    or self.identity.st_ctime_ns != st.st_ctime_ns or st.st_nlink != 1):
+                raise ValueError("foreign summary")
+        self.identity = self.writer.replace(
+            "summary.json", json.dumps(self.forecast.report()).encode())
 
 
 def serve(root, binary, tokenizer, digest, model):
     os.umask(0o077)
     root = private(root)
-    with open(tokenizer,"rb") as f:
+    with Writer(root) as writer, open(tokenizer,"rb") as f:
         if hashlib.file_digest(f,"sha256").hexdigest()!=digest:
             raise ValueError("tokenizer mismatch")
         f.seek(0)
@@ -134,12 +205,16 @@ def serve(root, binary, tokenizer, digest, model):
                               stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as child:
             try:
-                with socketserver.UnixStreamServer(str(root/"publish.sock"),Handler) as server:
-                    server.child, server.root = child, root
-                    server.forecast = Forecast(digest,model)
-                    server.serve_forever()
+                with Sink(writer, child, digest, model) as server:
+                    server.run()
+                    if server.failed:
+                        raise RuntimeError("shadow sink stopped after tokenizer or summary failure")
             finally:
                 child.terminate()
+                try:
+                    child.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    child.kill()
 
 
 if __name__ == "__main__":
