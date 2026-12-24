@@ -16,13 +16,21 @@ import tempfile
 
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
-VERSION = "1.0.0"
+RECEIPTS = ".kv-shadow-outputs.json"
+VERSION = "1.0.1"
 SCHEMA = "kv-shadow.install.v1"
-RUN_FILES = {"shadow.db", "shadow.db-shm", "shadow.db-wal", "shadow.db-journal",
-             "nexus.json", "summary.json", "summary.md", "feed.json"}
+RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
                "index.sqlite-journal", "io.jsonl"}
 ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
+# Explicit release inventory. A missing plugin must not shrink the expected payload.
+MODULES = """
+__init__ advice agent agent_sink blocks capacity capture catalog cold cold_ab comparison
+connector cost decision fast fleet_feed front live long_ab metrics nexus node p0 plan_watch
+pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
+nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
+""".split()
+EXTRAS = ("docs/install.md", "examples/kv-tier.json.in", "examples/nexus-asset.example.json.in")
 
 
 def require(condition, message):
@@ -37,12 +45,30 @@ def sha(path):
 
 def payload(base):
     files = [base / f for f in ENTRY]
-    for pattern in ("*.py", "prefix.cc", "nvme/*.py", "nvme/reader.c"):
-        files.extend((base / "kvshadow").glob(pattern))
+    files.extend(base / "kvshadow" / (m + ".py") for m in MODULES)
+    files.extend(base / "kvshadow" / f for f in ("prefix.cc", "nvme/reader.c"))
     files.extend(base / "examples" / f for f in ("synthetic.txt", "workspace.txt"))
     for p in sorted(files):
-        require(p.is_file() and not p.is_symlink(), f"invalid package file {p.name}")
+        require(p.is_file() and p.resolve() == p, f"invalid package file {p.name}")
         yield p.relative_to(base)
+
+
+def verify_release(base):
+    src = {str(rel): sha(base / rel) for rel in payload(base)}
+    manifest = base / "SHA256SUMS"
+    require(manifest.is_file() or (base / "tools/package_release.py").is_file()
+            or (base / MARK).is_file(), "missing release manifest")
+    if os.path.lexists(manifest):
+        require(manifest.is_file() and not manifest.is_symlink(), "invalid release manifest")
+        expected = src.copy()
+        for name in EXTRAS:
+            file = base / name
+            require(file.is_file() and file.resolve() == file, f"invalid package file {name}")
+            expected[name] = sha(file)
+        lines = manifest.read_text().splitlines()
+        require(sorted(lines) == sorted(f"{v}  {k}" for k, v in expected.items()),
+                "release checksum mismatch")
+    return src
 
 
 def metadata(root):
@@ -51,9 +77,11 @@ def metadata(root):
     st = root.stat()
     require(st.st_uid == os.getuid() and not st.st_mode & 0o077, "unsafe owner or mode")
     mark = root / MARK
-    require(mark.is_file() and not mark.is_symlink(), "unmanaged directory, refusing")
+    require(mark.is_file() and not mark.is_symlink() and not mark.is_mount()
+            and mark.stat().st_uid == os.getuid() and mark.stat().st_nlink == 1,
+            "unmanaged directory, refusing")
     d = json.loads(mark.read_text())
-    require(d.get("schema") == SCHEMA and d["prefix"] == str(root)
+    require(isinstance(d, dict) and d.get("schema") == SCHEMA and d["prefix"] == str(root)
             and [st.st_dev, st.st_ino] == d["identity"] and d["uid"] == os.getuid(),
             "installation identity mismatch")
     return d
@@ -68,7 +96,7 @@ def inventory(root):
         for name in dirs + files:
             p = Path(here) / name
             rel = p.relative_to(root)
-            if rel.as_posix() == MARK:
+            if rel.as_posix() in (MARK, RECEIPTS):
                 continue
             if rel.parts[0] == "kvshadow" and "__pycache__" in rel.parts:
                 if p.is_dir() and not p.is_symlink() and not p.is_mount() and p.name == "__pycache__":
@@ -111,7 +139,64 @@ def check_inventory(root, d):
         raise ValueError("unexpected, missing or changed files: " + ", ".join(mismatches[:5]))
 
 
+def output_stamp(p):
+    # Do not stream a potentially large SQLite database through SHA on every poll.
+    st = p.stat()
+    stamp = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+    if p.name != "shadow.db":
+        stamp.append(sha(p))
+    return stamp
+
+
+def output_names(config):
+    allowed = set(RUN_FILES) if config["log"] else set()
+    if not config["asset"]:
+        allowed.discard("feed.json")
+    if config["port"]:
+        allowed.add(f'live-{config["port"]}.json')
+    return allowed
+
+
+def read_receipts(root, d):
+    if not d.get("tracks_outputs"):
+        require(not os.path.lexists(root / RECEIPTS), "unmanaged receipt file")
+        return {}
+    path = root / RECEIPTS
+    require(path.is_file() and not path.is_symlink() and not path.is_mount()
+            and path.stat().st_nlink == 1 and path.stat().st_uid == os.getuid()
+            and path.stat().st_size < 8192, "missing or invalid output receipts")
+    records = json.loads(path.read_text())
+    require(isinstance(records, dict) and records.get("instance") == d["identity"]
+            and isinstance(records.get("files"), dict)
+            and records["files"].keys() <= output_names(d["config"]),
+            "inconsistent output receipts")
+    return records["files"]
+
+
+def save_receipts(root, d):
+    # Record only configured outputs. Skip rewriting the large runtime inventory on each poll.
+    run = root / "run"
+    files = {}
+    for name in output_names(d["config"]):
+        p = run / name
+        if os.path.lexists(p):
+            require(p.is_file() and not p.is_symlink() and not p.is_mount()
+                    and p.stat().st_nlink == 1 and p.stat().st_uid == os.getuid(),
+                    f"unexpected output {name}")
+            files[name] = output_stamp(p)
+    if files != read_receipts(root, d):
+        with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as f:
+            try:
+                json.dump(dict(instance=d["identity"], files=files), f, sort_keys=True)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(f.name, root / RECEIPTS)
+            finally:
+                Path(f.name).unlink(missing_ok=True)
+
+
 def check_state(root, d):
+    outputs = read_receipts(root, d)
     for name, allowed in (("run", RUN_FILES), ("cache", CACHE_FILES)):
         folder = root / name
         if name == "cache" and not d["config"]["disk_mib"]:
@@ -121,17 +206,17 @@ def check_state(root, d):
                 and [folder.stat().st_dev, folder.stat().st_ino] == d["state"][name],
                 f"replaced {name} directory")
         if name == "run":
-            allowed = set(allowed) if d["config"]["log"] else set()
-            if not d["config"]["asset"]:
-                allowed.discard("feed.json")
-            if d["config"]["port"]:
-                allowed.add(f'live-{d["config"]["port"]}.json')
+            allowed = output_names(d["config"])
         for p in folder.iterdir():
-            valid = p.name in allowed or (name == "run" and p.name.endswith(".tmp")
-                                          and p.name[:-4] in allowed)
-            require(valid and p.is_file() and not p.is_symlink() and not p.is_mount()
+            require(p.name in allowed and p.is_file() and not p.is_symlink() and not p.is_mount()
                     and p.stat().st_nlink == 1 and p.stat().st_uid == os.getuid(),
                     f"unmanaged {name} entry {p.name}")
+            if name == "run":
+                require(outputs.get(p.name) == output_stamp(p),
+                        f"untracked or modified report {p.name}, move it outside the prefix")
+            elif p.name in ("index.sqlite", "io.jsonl"):
+                require(d.get("cache_files", {}).get(p.name) == identity(p),
+                        f"replaced cache file {p.name}")
     if d["config"]["disk_mib"]:
         arena = root / "cache/arena"
         require(arena.stat().st_size == d["config"]["disk_mib"] << 20
@@ -250,6 +335,8 @@ def tier(stage, root, c):
     from kvshadow.nvme.shadow_resources import workers
     cache = stage / "cache"
     cache.mkdir()
+    for name in ("index.sqlite", "io.jsonl"):
+        (cache / name).touch(mode=0o600, exist_ok=False)
     with (cache / "arena").open("xb") as f:
         os.posix_fallocate(f.fileno(), 0, c["disk_mib"] << 20)
     # Use a disposable file on the target filesystem, never live KV.
@@ -393,6 +480,15 @@ def interpreter(root, d):
 
 
 def sample(root, d):
+    require(d.get("tracks_outputs"), "use the matching installed version to sample")
+    try:
+        return collect_sample(root, d)
+    finally:
+        # A failed endpoint still publishes an unavailable snapshot for the next poll.
+        save_receipts(root, d)
+
+
+def collect_sample(root, d):
     c = d["config"]
     py = interpreter(root, d)
     require(c["log"] or c["port"], "no input configured, use --log or --port at install")
@@ -413,13 +509,9 @@ def sample(root, d):
 
 
 def install(root, args):
+    src = verify_release(BASE)
     c = config(args)
     private = bool(args.bootstrap_runtime)
-    src = {str(rel): sha(BASE / rel) for rel in payload(BASE)}
-    if (BASE / "SHA256SUMS").is_file():
-        pinned = {line[66:]: line[:64] for line in
-                  (BASE / "SHA256SUMS").read_text().splitlines()}
-        require(all(pinned.get(k) == v for k, v in src.items()), "release checksum mismatch")
     if os.path.lexists(root):
         d = metadata(root)
         validate(root, d)
@@ -458,10 +550,13 @@ def install(root, args):
         d = dict(schema=SCHEMA, prefix=str(root), version=VERSION, uid=os.getuid(),
                  source=src, config=c, identity=identity(stage), private_runtime=private,
                  native=native, created_dirs=list(map(str, created)),
-                 state={"run": identity(stage / "run")})
+                 tracks_outputs=True, state={"run": identity(stage / "run")})
+        (stage / RECEIPTS).write_text(json.dumps(dict(instance=d["identity"], files={})))
         if c["disk_mib"]:
             d["state"]["cache"] = identity(stage / "cache")
             d["arena"] = identity(stage / "cache/arena")
+            d["cache_files"] = {n: identity(stage / "cache" / n)
+                                for n in ("index.sqlite", "io.jsonl")}
         self_test(stage, interpreter(stage, d))
         d["files"] = inventory(stage)
         (stage / MARK).write_text(json.dumps(d, sort_keys=True) + "\n")
@@ -493,6 +588,11 @@ def uninstall(root, d, dry):
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise ValueError("KV arena in use, detach the tier before uninstall") from None
+            for suffix in ("-shm", "-wal", "-journal"):
+                require(not os.path.lexists(root / "cache" / ("index.sqlite" + suffix)),
+                        "unresolved SQLite sidecars, check shutdown before uninstall")
+        if d["config"]["systemd"]:
+            check_timer(root, True)
         if dry:
             return dict(plan="uninstall", changed=False, **status(root, d))
         if d["config"]["systemd"]:

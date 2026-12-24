@@ -2,7 +2,7 @@
 
 用 DeepSeek 推理引擎的 Rank 0 日志定位前缀复用失败，估算四个长上下文槽位下的 Session Pool 容量，并用独立实验比较 Prefill 工作区方案。
 
-**安装、卸载和 Nexus 非交互接口** 见 [安装手册](docs/install.md)。默认安装为当前用户的独立工具，自动检查 Python 和 SQLite。需要监控时选择端口或日志，可选启用用户级定时器。Linux 上可额外生成 vLLM 的 CPU 与 NVMe 分层缓存配置。安装器不会修改推理进程。
+**1.0.1 安装、卸载和 Nexus 非交互接口** 见 [安装手册](docs/install.md)。默认安装为当前用户的独立工具，自动检查 Python 和 SQLite。需要监控时选择端口或日志，可选启用用户级定时器。Linux 上可额外生成 vLLM 的 CPU 与 NVMe 分层缓存配置。安装器不会修改推理进程。1.0.1 修复了 1.0.0 对同名报告的误判，采集和卸载前会检查文件归属。
 
 ```sh
 ./install.sh

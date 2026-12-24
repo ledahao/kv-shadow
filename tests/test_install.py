@@ -103,6 +103,84 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("checksum", self.call("install", fail=True)["error"])
         self.assertEqual(list(self.home.iterdir()), [archive])
 
+    def test_reports_are_owned_only_after_collection(self):
+        self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
+        out = self.root / "run"
+        for name in ("summary.md", "feed.json", "shadow.db", "summary.md.tmp", "shadow.db-wal"):
+            with self.subTest(name=name):
+                foreign = out / name
+                foreign.write_text("foreign data")
+                self.call("uninstall", "--dry-run", fail=True)
+                self.call("sample", fail=True)
+                self.assertEqual(foreign.read_text(), "foreign data")
+                foreign.unlink()
+        self.call("sample")
+        self.call("sample")
+        report = out / "summary.md"
+        report.write_text("user edit")
+        self.call("uninstall", fail=True)
+        self.call("sample", fail=True)
+        self.assertEqual(report.read_text(), "user edit")
+        report.rename(self.home / "notes")
+        self.call("sample")
+        replaced = out / "feed.json"
+        tmp = self.home / "replacement"
+        shutil.copyfile(replaced, tmp)
+        tmp.replace(replaced)
+        self.call("uninstall", fail=True)
+        replaced.unlink()
+        self.call("uninstall")
+        self.assertEqual((self.home / "notes").read_text(), "user edit")
+
+    def test_archive_inventory_and_manifest(self):
+        import tarfile
+        from manage import VERSION, verify_release
+        from tools.package_release import package
+
+        package(self.home)
+        folder = self.home / f"kv-shadow-{VERSION}"
+        with tarfile.open(self.home / f"kv-shadow-{VERSION}.tar.gz") as archive:
+            for entry in archive:
+                self.assertTrue(entry.isfile())
+                self.assertNotIn("..", Path(entry.name).parts)
+                self.assertFalse(Path(entry.name).is_absolute())
+                dst = self.home / entry.name
+                dst.parent.mkdir(exist_ok=True, parents=True)
+                dst.write_bytes(archive.extractfile(entry).read())
+        verify_release(folder)
+        for rel in ("kvshadow/nvme/plugin.py", "docs/install.md", "examples/kv-tier.json.in"):
+            with self.subTest(rel=rel):
+                f = folder / rel
+                data = f.read_bytes()
+                f.unlink()
+                with self.assertRaises(ValueError):
+                    verify_release(folder)
+                f.write_bytes(data + b"edit")
+                with self.assertRaises(ValueError):
+                    verify_release(folder)
+                f.write_bytes(data)
+        checks = folder / "SHA256SUMS"
+        checks.write_text(checks.read_text() * 2)
+        with self.assertRaises(ValueError):
+            verify_release(folder)
+        checks.unlink()
+        with self.assertRaises(ValueError):
+            verify_release(folder)
+
+    def test_missing_and_replaced_receipts(self):
+        from manage import RECEIPTS
+        self.call("install", "--native", "off", "--log", LOG)
+        self.call("sample")
+        receipt = self.root / RECEIPTS
+        initial = receipt.read_bytes()
+        receipt.unlink()
+        self.call("sample", fail=True)
+        receipt.write_text('{"instance":[0,0],"files":{}}')
+        self.call("uninstall", fail=True)
+        receipt.write_bytes(initial)
+        self.call("uninstall")
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def test_foreign_files_links_and_copy_protection(self):
         self.call("install", "--native", "off")
         self.call("install", "--prefix", self.root / "run/nested", fail=True)
@@ -163,6 +241,7 @@ class Lifecycle(unittest.TestCase):
         self.env["FAIL_AT"] = ""
         link.unlink()
         link.write_text("someone else")
+        self.call("uninstall", "--dry-run", fail=True)
         self.call("uninstall", fail=True)
         self.assertEqual(link.read_text(), "someone else")
         link.unlink()
@@ -200,6 +279,18 @@ a.close()
             fcntl.flock(f, fcntl.LOCK_EX)
             self.assertIn("in use", self.call("uninstall", fail=True)["error"])
             self.assertTrue(arena.exists())
+        extra = arena.parent / "index.sqlite-wal"
+        extra.write_bytes(b"not a managed WAL")
+        self.call("uninstall", fail=True)
+        extra.unlink()
+        log = arena.parent / "io.jsonl"
+        saved = self.home / "saved"
+        log.rename(saved)
+        log.write_text("another log")
+        self.call("uninstall", fail=True)
+        self.assertEqual(log.read_text(), "another log")
+        log.unlink()
+        saved.rename(log)
         self.call("uninstall", installed=True)
         self.assertEqual(list(self.home.iterdir()), [])
 

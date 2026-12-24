@@ -8,13 +8,12 @@ import sys
 import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from manage import BASE, VERSION, payload  # noqa: E402
+from manage import BASE, EXTRAS, VERSION, payload  # noqa: E402
 
 
 def package(folder):
     name = f"kv-shadow-{VERSION}"
-    paths = [*payload(BASE), Path("docs/install.md"), Path("examples/kv-tier.json.in"),
-             Path("examples/nexus-asset.example.json.in")]
+    paths = [*payload(BASE), *map(Path, EXTRAS)]
     blob = {}
     for path in paths:
         p = BASE / path
