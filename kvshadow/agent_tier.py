@@ -1,9 +1,11 @@
-"""Optional vLLM 0.35 scheduler hook. The built-in fs tier alone owns storage."""
-from importlib.metadata import version
+"""Optional tier for engines with a native lookup or claim interface."""
+import json
 import logging
+import os
 
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.tiering.base import (
+    JobResult,
     ParentManager,
     SecondaryTierManager,
     SecondaryTierRequestContext,
@@ -11,35 +13,48 @@ from vllm.v1.kv_offload.tiering.base import (
 
 from .hardware import require_tier
 from .hints import Inbox
+from .layout import Layout, api, runtime_layout
 
 
 class AgentHints(SecondaryTierManager):
     @staticmethod
     def check_api():
-        if (version("vllm").split("+")[0] != "0.35.0"
-                or not hasattr(ParentManager, "create_store_job")
-                or hasattr(ParentManager, "claim_hits")
-                or not hasattr(SecondaryTierManager, "serve_external_requests")):
-            raise ValueError("Agent hints require the vLLM 0.35.0 promotion API")
+        return api(ParentManager, SecondaryTierManager, ReqContext, JobResult)
 
-    def __init__(self, directory, generation, block_tokens, **kwargs):
+    def __init__(self, directory, generation, block_tokens=None, protocol=1, **kwargs):
         require_tier()
-        self.check_api()
+        mode = self.check_api()
+        self.job_result = JobResult if mode == "claim" else None
         if kwargs.get("access_mode") != "read":
             raise ValueError("hint endpoint must be read-only")
         super().__init__(**kwargs)
-        spec = self._offloading_spec
-        groups = spec.config.groups
-        if (len(groups) != 1 or groups[0].group_id != 0
-                or groups[0].sliding_window_size_in_chunks is not None
-                or spec.blocks_per_chunk != 1 or spec.tokens_per_hash != groups[0].tokens_per_block
-                or spec.tokens_per_hash != block_tokens):
-            raise ValueError("hints require full attention and one hash per chunk")
+        self.inbox = None
+        self.profile_inode = None
         try:
+            spec = self._offloading_spec
+            layout = Layout.from_spec(spec)
+            if protocol == 1:
+                if (layout.unit != block_tokens or len(layout.groups) != 1 or
+                        layout.groups[0].id != 0 or layout.groups[0].window or
+                        layout.alignment != layout.unit):
+                    raise ValueError("legacy hint layout")
+            elif protocol != 2:
+                raise ValueError("hint protocol")
             self.inbox = Inbox(directory, generation, self._primary_kv_view.nbytes,
-                               self.block_size_bytes)
-        except (OSError, ValueError):
-            logging.getLogger(__name__).warning("Agent hints disabled: private socket unavailable")
+                               self.block_size_bytes, layout if protocol == 2 else None)
+            self.profile = runtime_layout(spec, self.block_size_bytes, generation,
+                                          self._primary_kv_view.nbytes)
+            self.profile.update(api=mode, protocol=protocol)
+            if protocol == 2:
+                self.profile_path = self.inbox.path.parent / "layout.json"
+                fd = os.open(self.profile_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as output:
+                    self.profile_inode = os.fstat(fd).st_ino
+                    json.dump(self.profile, output)
+            logging.getLogger(__name__).info("KV Shadow layout %s", json.dumps(self.profile))
+        except (OSError, ValueError, AttributeError, TypeError):
+            logging.getLogger(__name__).warning("Agent hints disabled: check layout and private socket")
+            self.shutdown()
             self.inbox = None
         self.disabled = self.inbox is None
 
@@ -56,7 +71,7 @@ class AgentHints(SecondaryTierManager):
         raise RuntimeError("hint endpoint cannot serve KV")
 
     def get_finished_jobs(self):
-        return ()
+        return self.inbox.finished() if self.inbox is not None else ()
 
     def has_pending_work(self):
         try:
@@ -68,7 +83,7 @@ class AgentHints(SecondaryTierManager):
     def serve_external_requests(self, parent):
         if not self.disabled:
             try:
-                self.inbox.poll(parent, ReqContext, make_offload_key)
+                self.inbox.poll(parent, ReqContext, make_offload_key, self.job_result)
             except Exception:
                 self.inbox.stats["errors"] += 1
                 self.disabled = True
@@ -78,5 +93,12 @@ class AgentHints(SecondaryTierManager):
             self.inbox.reset()
 
     def shutdown(self):
+        if self.profile_inode is not None:
+            try:
+                if self.profile_path.lstat().st_ino == self.profile_inode:
+                    self.profile_path.unlink()
+            except OSError:
+                pass
+            self.profile_inode = None
         if self.inbox is not None:
             self.inbox.close()

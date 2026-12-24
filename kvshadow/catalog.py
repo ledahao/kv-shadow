@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -18,7 +19,10 @@ class Index:
             raise ValueError()
         self.limit = limit
         self.ttl = ttl
-        self.db = sqlite3.connect(path)
+        self.db = sqlite3.connect(path) if path is not None else None
+        if self.db is None:
+            self.reload()
+            return
         self.db.execute(
             "create table if not exists logical(ns blob,h text,parent text,mask blob,stamps blob, primary key(ns,h))"
         )
@@ -27,12 +31,18 @@ class Index:
     def reload(self):
         self.rows = OrderedDict()
         self.recent = OrderedDict()
+        self.runs = {}
+        self.canonical = {}
+        self.counts = {}
         self.payload = 0
+        if self.db is None:
+            return
         self.version = self.db.execute("pragma data_version").fetchone()[0]
         for ns, h, p, b, t in self.db.execute("select * from logical order by rowid"):
             self.payload += len(t)
             mask = int.from_bytes(b, "little")
             self.rows[ns, h] = (p, mask, t, min(v for (v,) in struct.iter_unpack("<I", t)))
+            self.counts[ns] = self.counts.get(ns, 0) + 1
 
     def apply(self, x, *, validated_lookup=False):
         keys = [
@@ -62,7 +72,7 @@ class Index:
             raise ValueError()
         ns = hashlib.sha256(json.dumps(ids).encode()).digest()
         db = self.db
-        if self.version != db.execute("pragma data_version").fetchone()[0]:
+        if db is not None and self.version != db.execute("pragma data_version").fetchone()[0]:
             self.reload()
         rows = self.rows
         now = int(time.time())
@@ -84,6 +94,26 @@ class Index:
                 raise ValueError()
         full = (1 << ranks) - 1
         if op == "lookup":
+            if ns not in self.counts:
+                return 0
+            if window := x.get("window"):
+                if not validated_lookup or type(window) is not int or window < 1:
+                    raise ValueError()
+                # A window needs consecutive live chunks at the candidate
+                # endpoint, never an unbroken history back to the first token.
+                stop = len(hashes)
+                while stop:
+                    first = max(0, stop - window)
+                    for idx in range(stop - 1, first - 1, -1):
+                        row = rows.get((ns, hashes[idx]))
+                        if (not row or row[1] != full or not 0 <= now - row[3] < self.ttl
+                                or (not idx and row[0])
+                                or (idx > first and row[0] != hashes[idx-1])):
+                            stop = idx
+                            break
+                    else:
+                        return stop * n
+                return 0
             hit = 0
             # A handful of verified runs accelerate repeated tool turns.
             # Invalidate affected runs on writes and cross-namespace eviction.
@@ -98,6 +128,24 @@ class Index:
                         return hit
             if not hit:
                 oldest, newest = now, 0
+            # A run spans consecutive *complete* rows, built on the last
+            # rank's writes. Match all hashes even for an unseen request.
+            run_info = self.runs.get(ns) if validated_lookup and not parent else None
+            if run_info:
+                run, low, high = run_info
+                if high <= now < low+self.ttl:
+                    limit = min(len(hashes), len(run))
+                    if hashes == run or (len(hashes) < len(run) and hashes == run[:limit]):
+                        return len(hashes)*n
+                    pos = 0
+                    for stop in range(256, limit+1, 256):
+                        if hashes[pos:stop] != run[pos:stop]:
+                            break
+                        pos = stop
+                    if pos:
+                        hit = pos*n
+                        oldest, newest = low, high
+                        parent = run[pos-1]
             for h in (hashes[hit // n:] if hit else hashes):
                 row = rows.get((ns, h))
                 if not row or row[0] != parent or row[1] != full or not 0 <= now - row[3] < self.ttl:
@@ -120,10 +168,14 @@ class Index:
         bit = 1 << k
         dirty = {}
         try:
-            with db:
+            with db if db is not None else nullcontext():
                 for h in hashes:
                     key = (ns, h)
                     prev, mask, stamps, _ = rows.get(key, ("", 0, b"", 0))
+                    # An incomplete row cannot belong to the accelerated
+                    # run. Preserve earlier batches while collecting ranks.
+                    if db is None and mask == full and ns in self.runs:
+                        self.runs.pop(ns)
                     if op == "store":
                         if prev != parent:
                             mask, stamps = 0, b""
@@ -141,6 +193,7 @@ class Index:
                     old = rows.pop(key, None)
                     if old:
                         self.payload -= len(old[2])
+                        self.counts[ns] -= 1
                     if mask:
                         oldest = (
                             min(t for (t,) in struct.iter_unpack("<I", times))
@@ -149,12 +202,36 @@ class Index:
                         )
                         self.payload += len(times)
                         rows[key] = (prev, mask, bytes(times), oldest)
-                    dirty[key] = None
+                        self.counts[ns] = self.counts.get(ns, 0) + 1
+                        if db is None and mask == full:
+                            # Identical hashes may share an immutable string.
+                            # Residency remains keyed by the namespace.
+                            if len(self.canonical) >= 32768:
+                                self.canonical.clear()
+                            h = self.canonical.setdefault(h, h)
+                            info = self.runs.get(ns)
+                            if not prev:
+                                self.runs[ns] = [h], oldest, now
+                            elif info and info[0][-1] == prev:
+                                run, low, high = info
+                                run.append(h)
+                                self.runs[ns] = run, min(low, oldest), max(high, now)
+                    elif not self.counts[ns]:
+                        del self.counts[ns]
+                    if db is not None:
+                        dirty[key] = None
                     while len(rows) > self.limit or self.payload > 16 * 1024**2:
                         expired, item = rows.popitem(last=False)
                         self.recent.pop(expired[0], None)
+                        self.runs.pop(expired[0], None)
+                        self.counts[expired[0]] -= 1
+                        if not self.counts[expired[0]]:
+                            del self.counts[expired[0]]
                         self.payload -= len(item[2])
-                        dirty[expired] = None
+                        if db is not None:
+                            dirty[expired] = None
+                if db is None:
+                    return 0
                 db.executemany(
                     "delete from logical where ns=? and h=?",
                     (key for key in dirty if key not in rows),

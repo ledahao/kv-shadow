@@ -10,6 +10,7 @@ from .catalog import Index
 from .decision import choose
 from .hardware import is_gb10, restricted
 from .hints import LIMIT, Channel, digest
+from .layout import Layout
 from .metrics import ratio
 from .native import private_dir
 from .nexus import read
@@ -27,12 +28,71 @@ def number(n, upper=600000):
 
 
 def blocks(keys):
-    check(isinstance(keys, list) and len(keys) <= 8192)
+    check(isinstance(keys, list) and len(keys) <= 16384)
     if keys:
         check(set(map(len, keys)) == {64})
         raw = "".join(keys)
         check(binascii.unhexlify(raw).hex() == raw)
     return keys
+
+
+def validated_prefix(keys, prior, now):
+    """Reuse only exact, already-validated elements. Check new tool output too."""
+    if prior and 0 <= now - prior[0] < 90000:
+        _, run, seen, _ = prior
+        if keys == run:
+            return run
+        pos = 0
+        for stop in range(512, min(len(keys), len(run))+1, 512):
+            if keys[pos:stop] != run[pos:stop]:
+                break
+            pos = stop
+        if pos:
+            tail = blocks(keys[pos:])
+            if seen.isdisjoint(tail):
+                check(len(set(tail)) == len(tail))
+                return run[:pos] + tail
+            # Reusing the unchanged part of a split page is common.
+            combined = run[:pos] + tail
+            check(len(set(combined)) == len(combined))
+            return combined
+    blocks(keys)
+    check(len(set(keys)) == len(keys))
+    return keys
+
+
+def prediction_keys(event, size, count, prior, now):
+    if "hashes_hex" in event:
+        raw = event["hashes_hex"]
+        check("hashes" not in event and isinstance(raw, str)
+              and len(raw) % 64 == 0 and len(raw)//64*size < count)
+        if prior and 0 <= now - prior[0] < 90000:
+            packed = prior[3]
+            encoded = raw.encode("ascii")
+            if encoded == packed:
+                return prior[1]
+            # Find a verified leading run even if tool output extends it.
+            limit = min(len(raw), len(packed))
+            pos = 0
+            view = memoryview(packed)
+            for stop in range(32768, limit+1, 32768):
+                if not encoded.startswith(view[pos:stop], pos):
+                    break
+                pos = stop
+            if pos:
+                tail = [raw[i:i+64] for i in range(pos, len(raw), 64)]
+                blocks(tail)
+                combined = prior[1][:pos//64] + tail
+                if prior[2].isdisjoint(tail):
+                    check(len(set(tail)) == len(tail))
+                else:
+                    check(len(set(combined)) == len(combined))
+                return combined
+        keys = [raw[i:i+64] for i in range(0, len(raw), 64)]
+    else:
+        keys = event["hashes"]
+        check(isinstance(keys, list) and len(keys) * size < count)
+    return validated_prefix(keys, prior, now)
 
 
 class Control:
@@ -42,20 +102,32 @@ class Control:
         self.size = config["block_tokens"]
         self.sources = config["sources"]
         check(digest(self.generation) and isinstance(self.model, str) and self.model
-              and type(self.size) is int and 16 <= self.size <= 4096
+              and type(self.size) is int and 8 <= self.size <= 4096
               and isinstance(self.sources, dict) and 1 <= len(self.sources) <= 32)
+        self.layouts = {}
         for name, src in self.sources.items():
             check(re.fullmatch(r"[\w.-]{1,96}", name)
                   and digest(src.get("generation", self.generation))
-                  and src["backend"] in ("observe", "fs", "gds", "cpu", "native_nvme_only")
+                  and src["backend"] in ("observe", "fs", "arena", "gds", "cpu", "native_nvme_only")
                   and isinstance(src["hardware"], str) and src["hardware"]
                   and type(src["ranks"]) is int and src["ranks"] in (1, 4, 8)
                   and isinstance(src["epoch"], str) and 0 < len(src["epoch"]) <= 96
                   and number(src["ms_per_token"]) > 0)
             if is_gb10(src["hardware"]) or src["hardware"] == "unknown_arm64":
                 check(src["backend"] == "native_nvme_only")
+            if "groups" in src:
+                layout = Layout(self.size, src["groups"])
+                check(src["layout_id"] == layout.signature and src.get("protocol") == 2
+                      and src.get("block_tokens", self.size) == self.size)
+                self.layouts[name] = layout
+            if src.get("evidence") == "engine_group":
+                check(name in self.layouts and src["backend"] in ("fs", "arena")
+                      and src["ranks"] > 1)
+            else:
+                check(src.get("evidence", "rank") == "rank")
             if src.get("agent_dir"):
-                check(src["backend"] == "fs" and src.get("layout") == "full-single-group"
+                check(src["backend"] in ("fs", "arena")
+                      and (name in self.layouts or src.get("layout") == "full-single-group")
                       and isinstance(src["agent_dir"], str)
                       and type(src["block_bytes"]) is int and 0 < src["block_bytes"] <= 32 << 20)
                 check(type(src.get("cpu_mib")) is int and src["cpu_mib"] > 0)
@@ -66,7 +138,8 @@ class Control:
                 number(src.get(field, 0), 10**12)
         self.cost_gate = config.get("min_gain_ms", 5)
         number(self.cost_gate)
-        self.index = Index(":memory:", limit=32768, ttl=90)
+        self.index = Index(None, limit=65536, ttl=90)
+        self.syntax = OrderedDict()
         self.dispatch = dispatch and not restricted()
         self.output = private_dir(nexus_dir) if nexus_dir else None
         agents = [s["agent_dir"] for s in self.sources.values() if s.get("agent_dir")]
@@ -81,9 +154,10 @@ class Control:
     def close(self):
         for channel in self.channels.values():
             channel.close()
-        self.index.db.close()
+        self.index.reload()
+        self.syntax.clear()
 
-    def entry(self, name, medium, scope, op, hashes, rank=0, parent=""):
+    def entry(self, name, medium, scope, op, hashes, rank=0, parent="", group=None):
         src = self.sources[name]
         check(digest(scope) and (not parent or digest(parent))
               and medium in ("GPU", "CPU", "STORAGE"))
@@ -92,7 +166,9 @@ class Control:
             engine=medium, tenant=scope, model_digest=src.get("generation", self.generation),
             tokenizer=self.generation,
             layout=src["backend"], dtype="bound", adapter="bound", replica=name,
-            epoch=src["epoch"], group="0", block_size=self.size, ranks=src["ranks"],
+            epoch=src["epoch"], group=str(group.id if group else 0),
+            block_size=group.tokens if group else self.size, window=group.window if group else None,
+            ranks=1 if src.get("evidence") == "engine_group" else src["ranks"],
             rank=rank, op=op, hashes=hashes, parent=parent), validated_lookup=op == "lookup")
 
     def ingest(self, event, now):
@@ -107,9 +183,8 @@ class Control:
             self.health.clear()
             self.watermarks = {(n, r): now for n, s in self.sources.items() for r in range(s["ranks"])}
             self.tickets.clear()
-            with self.index.db:
-                self.index.db.execute("delete from logical")
             self.index.reload()
+            self.syntax.clear()
         elif op == "health":
             check(0 <= age < 2000 and event["stamp_ms"] >= self.health.get(name, {}).get("stamp_ms", 0))
             for field in ("queue_ms", "host_free_mib", "disk_free_mib", "kv_fill"):
@@ -118,10 +193,43 @@ class Control:
             self.health[name] = {k: event[k] for k in (
                 "stamp_ms", "healthy", "queue_ms", "host_free_mib", "disk_free_mib", "kv_fill")}
         else:
-            stream = name, event["rank"]
+            if src.get("evidence") == "engine_group":
+                check("rank" not in event and event.get("complete_group") is True
+                      and type(event.get("workers")) is int and event["workers"] == src["ranks"])
+                rank = 0
+            else:
+                check("complete_group" not in event)
+                rank = event["rank"]
+            stream = name, rank
             check(0 <= age < 2000 and event["stamp_ms"] >= self.watermarks.get(stream, 0))
-            self.entry(name, event["medium"], event["scope"], op, blocks(event.get("hashes", [])),
-                       event["rank"], event.get("parent", ""))
+            layout = self.layouts.get(name)
+            group = None
+            if layout:
+                check(event["layout_id"] == layout.signature and type(event["group"]) is int)
+                group = layout.ids[event["group"]]
+            else:
+                check(event.get("group", 0) == 0 and "layout_id" not in event)
+            hashes = blocks(event.get("hashes", []))
+            unique = set(hashes)
+            check(len(unique) == len(hashes))
+            self.entry(name, event["medium"], event["scope"], op, hashes,
+                       rank, event.get("parent", ""), group)
+            # Retain only the syntax of a verified dense input, never evidence
+            # of residency. Every prediction still checks all native groups.
+            if op == "store" and hashes and (not group or group.tokens == self.size):
+                key = event["scope"]
+                values = [self.index.canonical.get(h, h) for h in hashes]
+                prior = self.syntax.get(key)
+                if not event.get("parent"):
+                    self.syntax[key] = now, values, unique, bytearray("".join(hashes), "ascii")
+                    self.syntax.move_to_end(key)
+                    if len(self.syntax) > 4:
+                        self.syntax.popitem(last=False)
+                elif (prior and prior[1][-1] == event["parent"]
+                      and len(prior[1])+len(hashes) <= 16384 and prior[2].isdisjoint(unique)):
+                    prior[1].extend(values)
+                    prior[2].update(unique)
+                    prior[3].extend("".join(hashes).encode("ascii"))
             self.watermarks[stream] = event["stamp_ms"]
         return dict(ok=True, op=op)
 
@@ -134,6 +242,40 @@ class Control:
                     ticket.update(ready=at, pending=pending)
                     self.stats["ready"] += 1
                     self.stats["pending_to_ready"] += int(pending)
+
+    def match(self, name, medium, scope, keys):
+        layout = self.layouts.get(name)
+        if not layout:
+            return self.entry(name, medium, scope, "lookup", keys)
+        end = len(keys)*self.size
+        end -= end % layout.alignment
+        segments = {}
+
+        def lookup(group, boundary):
+            step = group.tokens // self.size
+            index = (step, boundary)
+            if index not in segments:
+                segments[index] = keys[step-1:boundary//self.size:step]
+            return self.entry(name, medium, scope, "lookup", segments[index], group=group)
+
+        # Solve for the same endpoint in all groups. Moving the endpoint
+        # back requires checking each sliding window again.
+        for group in layout.groups:
+            if not group.window and end:
+                end = lookup(group, end)
+                end -= end % layout.alignment
+        for _ in range(32):
+            if not end:
+                return 0
+            before = end
+            for group in layout.groups:
+                if group.window:
+                    end = lookup(group, end)
+                    end -= end % layout.alignment
+            if before == end:
+                return end
+            segments.clear()
+        return 0
 
     def candidate(self, name, src, event, keys, now):
         health = self.health.get(name)
@@ -160,7 +302,7 @@ class Control:
                 continue
             if medium == "STORAGE" and (low_disk or low_ram or src["backend"] in ("observe", "cpu")):
                 continue
-            hit = self.entry(name, medium, event["scope"], "lookup", keys)
+            hit = self.match(name, medium, event["scope"], keys)
             if not hit:
                 continue
             if medium == "GPU":
@@ -183,10 +325,20 @@ class Control:
             # Warm only the next contiguous cold slice. Even a long tool wait
             # cannot hide the unsubmitted part of the read.
             ceiling = min(32 << 20, (src["cpu_mib"] << 20) // 16)
-            warm = min(hit - resident, self.size * min(LIMIT, ceiling // src["block_bytes"]))
+            limit = min(LIMIT, ceiling // src["block_bytes"])
+            layout = self.layouts.get(name)
+            if layout:
+                warm, chunks = layout.slice(keys, resident, hit, limit)
+                hint = dict(layout=layout.signature, chunks=chunks)
+            else:
+                warm = min(hit - resident, self.size * limit)
+                hint = keys[resident//self.size:(resident+warm)//self.size]
             if not warm:
                 continue
-            overlap = min(wait, read_ms * warm / (hit - resident))
+            offset = resident
+            if layout and all(g.window for g in layout.groups):
+                offset = hit - warm
+            overlap = min(wait, read_ms * warm / (hit - offset))
             plan = choose(total, hit, queue, rate, wait_ms=overlap, read_ms=read_ms,
                           install_ms=install_ms, probability=probability,
                           overhead_ms=src["overhead_ms"], miss_penalty_ms=src["miss_penalty_ms"])
@@ -195,7 +347,7 @@ class Control:
             if plan["action"] == "prefetch" and best["estimated_ttft_ms"] - expected > self.cost_gate:
                 best.update(action="prefetch", medium=medium, estimated_ttft_ms=expected,
                             predicted_gain_ms=cold - expected, matched_tokens=hit,
-                            warm_tokens=warm, warm_offset=resident)
+                            warm_tokens=warm, warm_offset=offset, _hint=hint)
         check(0 < best["estimated_ttft_ms"] <= 600000)
         return best
 
@@ -206,8 +358,7 @@ class Control:
         check(digest(key) and digest(event["scope"]) and digest(ticket) and ticket not in self.tickets
               and type(count) is int and 0 < count <= 131073 and type(event["stamp_ms"]) is int
               and 0 <= now - number(event["stamp_ms"], 10**14) < 2000)
-        keys = blocks(event["hashes"])
-        check(len(keys) * self.size < count and len(set(keys)) == len(keys))
+        keys = prediction_keys(event, self.size, count, self.syntax.get(event["scope"]), now)
         wait = number(event.get("tool_remaining_ms", 0), 3000)
         base = event["base"]
         check(base in self.sources)
@@ -226,6 +377,7 @@ class Control:
                     and c["estimated_ttft_ms"] <= min(score - max(self.cost_gate, 5), score * .95)]
         best = min(eligible, key=lambda c: c["estimated_ttft_ms"], default=first)
         name, src = best["backend"], self.sources[best["backend"]]
+        hint = best.pop("_hint", None)
         stamp = min(event["stamp_ms"], *(c["stamp_ms"] for c in choices.values()))
         check(0 <= time.time() * 1000 - stamp < 2000)
         published = False
@@ -243,11 +395,9 @@ class Control:
             try:
                 if name not in self.channels:
                     self.channels[name] = Channel(src["agent_dir"])
-                offset = best["warm_offset"] // self.size
-                stop = offset + best["warm_tokens"] // self.size
                 submitted = self.channels[name].submit(
                     src.get("generation", self.generation), ticket,
-                    keys[offset:stop], deadline)
+                    hint, deadline)
             except (OSError, ValueError):
                 self.stats["unavailable"] += 1
         self.stats["submitted"] += int(submitted)
@@ -262,7 +412,7 @@ class Control:
             self.stats["expired"] += 1
         params = {}
         if (not wait and best["action"] != "native" and src.get("load_cap_supported") is True
-                and src["backend"] in ("cpu", "fs", "gds") and not restricted()):
+                and src["backend"] in ("cpu", "fs", "arena", "gds") and not restricted()):
             params["max_load_tokens"] = (best["matched_tokens"] - best["gpu_tokens"]
                                          if best["medium"] in ("CPU", "STORAGE") else 0)
         return dict(**best, submitted=submitted, published=published,
@@ -298,6 +448,7 @@ class Control:
                   and type(event.get("consumed_tokens")) is int
                   and ticket["warm"] == event["consumed_tokens"]
                   and ticket["offset"] + ticket["warm"] <= cached
+                  and (ticket["backend"] not in self.layouts or ticket["hit"] <= cached)
                   and ticket["ready"] < event["request_mono"]
                   <= time.monotonic())
             consumed = True
@@ -345,7 +496,7 @@ class Control:
 def stream(args, source):
     ctl = Control(read(args.config), args.dispatch, args.nexus_dir)
     try:
-        while raw := source.readline(1 << 20):
+        while raw := source.readline(2 << 20):
             try:
                 check(raw.endswith(b"\n"))
                 result = ctl.handle(json.loads(raw))

@@ -59,6 +59,44 @@ def resources(c):
     return result
 
 
+def add_hints(config, directory, generation=None):
+    """Return a copy with exactly one reader. Never replace an existing writer."""
+    import copy
+    import re
+
+    require_tier()
+    result = copy.deepcopy(config)
+    extra = result["kv_connector_extra_config"]
+    tiers = extra["secondary_tiers"]
+    if (result.get("kv_connector") != "OffloadingConnector"
+            or result.get("kv_role") not in ("kv_both", "kv_consumer")
+            or extra.get("spec_name") != "TieringOffloadingSpec"
+            or extra.get("access_mode", "readwrite") not in ("read", "readwrite")
+            or not isinstance(tiers, list) or len(tiers) != 1
+            or tiers[0].get("type") not in ("KVShadow", "fs")
+            or tiers[0].get("access_mode", "readwrite") not in ("read", "readwrite")
+            or tiers[0].get("locality", "LOCAL") != "LOCAL"
+            or type(extra.get("cpu_bytes_to_use")) is not int or extra["cpu_bytes_to_use"] <= 0):
+        raise ValueError("expected a single existing local file tier")
+    saved = tiers[0].get("generation")
+    root = tiers[0].get("root_dir")
+    if root:
+        hint_path, storage = Path(directory).resolve(), Path(root).resolve()
+        if hint_path.is_relative_to(storage) or storage.is_relative_to(hint_path):
+            raise ValueError("hint and storage directories must be separate")
+    if saved is not None and generation is not None and generation != saved:
+        raise ValueError("storage generation mismatch")
+    generation = saved or generation
+    if not re.fullmatch("[a-f0-9]{64}", generation or ""):
+        raise ValueError("missing storage generation")
+    # On 107 an existing top-level kvshadow.py owns the fixed arena.
+    # Its directory must precede the installation prefix on PYTHONPATH.
+    tiers.append(dict(type="AgentHints", module_path="kvshadow_hint.agent_tier",
+                      directory=str(directory), generation=generation, protocol=2,
+                      access_mode="read"))
+    return result
+
+
 def connector(c):
     require_tier()
     mode = c["backend"]
@@ -73,11 +111,6 @@ def connector(c):
             fs = dict(type="fs", root_dir=root, n_read_threads=2, n_write_threads=1,
                       enable_kv_events=True, locality="LOCAL")
             tiers = [fs]
-            if c["agent_dir"]:
-                tiers.append(dict(type="AgentHints", module_path="kvshadow.agent_tier",
-                                  directory=c["agent_dir"], generation=c["generation"],
-                                  block_tokens=c["block_tokens"],
-                                  access_mode="read"))
             extra = dict(spec_name="TieringOffloadingSpec", secondary_tiers=tiers,
                          cpu_bytes_to_use=c["cpu_mib"] << 20)
     else:
@@ -85,14 +118,21 @@ def connector(c):
     extra["self_describing_kv_events"] = True
     if c.get("decode"):
         extra["offload_prompt_only"] = False
-    return dict(kv_connector="OffloadingConnector", kv_role="kv_both",
-                kv_connector_extra_config=extra)
+    result = dict(kv_connector="OffloadingConnector", kv_role="kv_both",
+                  kv_connector_extra_config=extra)
+    if c.get("agent_dir"):
+        if mode != "fs":
+            raise ValueError("Agent hints require a file tier")
+        return add_hints(result, c["agent_dir"], c["generation"])
+    return result
 
 
 def probe(folder, c):
     """Import check only, in the target interpreter. Does not call an engine."""
     code = """
 import inspect,json,sys
+if sys.argv[2]:
+    sys.path.insert(0,sys.argv[2])
 sys.path.insert(0,sys.argv[1])
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 cfg = json.load(open(sys.argv[1]+"/kv-transfer.json"))["kv_connector_extra_config"]
@@ -111,7 +151,8 @@ for t in cfg.get("secondary_tiers", []):
         cls.check_api()
 """
     try:
-        subprocess.run([c["vllm_python"], "-I", "-B", "-c", code, str(folder)],
+        subprocess.run([c["vllm_python"], "-I", "-B", "-c", code, str(folder),
+                        c.get("vllm_root") or ""],
                        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, timeout=60,
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError) as exc:

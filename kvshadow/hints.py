@@ -77,11 +77,13 @@ class Channel:
 class Inbox(Channel):
     """One pending request per engine. No file access or thread creation per poll."""
 
-    def __init__(self, directory, generation, capacity, block_bytes):
+    def __init__(self, directory, generation, capacity, block_bytes, layout=None):
         require_tier()
         if not digest(generation) or block_bytes <= 0:
             raise ValueError("invalid hint configuration")
         self.generation = generation
+        self.layout = layout
+        self.completed = []
         self.limit = min(LIMIT, min(32 << 20, capacity // 16) // block_bytes)
         super().__init__(directory, "prefetch.sock")
         self.active = None
@@ -91,7 +93,7 @@ class Inbox(Channel):
         self.reset_at = 0
 
     def pending(self):
-        if self.active is not None:
+        if self.active is not None or self.completed:
             return True
         if not self.limit or time.monotonic() < self.next_at:
             return False
@@ -112,13 +114,26 @@ class Inbox(Channel):
                     or not re.fullmatch(r"ack-[a-f0-9]{16}", Path(address).name)):
                 raise ValueError()
             generation, ticket, keys, deadline = json.loads(raw)
+            if self.layout is not None:
+                if not isinstance(keys, dict) or keys["layout"] != self.layout.signature:
+                    raise ValueError()
+                keys = keys["chunks"]
+                if not isinstance(keys, list) or not 0 < len(keys) <= self.limit:
+                    raise ValueError()
+                if any(type(g) is not int or g not in self.layout.ids or not digest(h)
+                       for g, h in keys):
+                    raise ValueError()
+                keys = [tuple(row) for row in keys]
+            elif isinstance(keys, list) and all(map(digest, keys)):
+                keys = [(0, h) for h in keys]
+            else:
+                raise ValueError()
             if (generation != self.generation or not digest(ticket) or ticket in self.seen
                     or type(deadline) not in (float, int) or not 0 < deadline - now <= 3
-                    or deadline <= self.reset_at or not isinstance(keys, list)
-                    or not 0 < len(keys) <= self.limit or not all(map(digest, keys))
+                    or deadline <= self.reset_at or not 0 < len(keys) <= self.limit
                     or len(set(keys)) != len(keys)):
                 raise ValueError()
-        except (ValueError, TypeError, OverflowError, RecursionError):
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             self.stats["rejected"] += 1
             return None
         self.next_at = now + .25
@@ -129,7 +144,11 @@ class Inbox(Channel):
             self.seen.popitem(last=False)
         return ticket, keys, deadline
 
-    def poll(self, parent, context, offload_key):
+    def finished(self):
+        result, self.completed = self.completed, []
+        return result
+
+    def poll(self, parent, context, offload_key, job_result=None):
         now = time.monotonic()
         if self.active is None:
             message = self.receive(now)
@@ -137,29 +156,51 @@ class Inbox(Channel):
                 return
             ticket, hashes, deadline = message
             req = context(req_id="kvshadow-" + ticket)
-            keys = [offload_key(bytes.fromhex(h), 0) for h in hashes]
+            keys = [offload_key(bytes.fromhex(h), group) for group, h in hashes]
             parent.on_new_request(req)
+            self.claimed = set()
+            self.polls = 0
             self.active = (req, keys, deadline)
             self.stats["accepted"] += 1
         req, keys, deadline = self.active
         try:
-            if now >= deadline:
+            self.polls += 1
+            if now >= deadline or self.polls > 128:
                 self.stats["expired"] += 1
             else:
-                # vLLM 0.35 lookup queues secondary->CPU promotion. No pins or
-                # store jobs: these are speculative, freely evictable reads.
+                # On split-phase engines lookup discovers a secondary hit.
+                # Only claim secondary hits not already landing in primary.
                 pending = False
+                need = []
                 for key in keys:
                     state = parent.lookup(key, req).name
                     if state == "MISS":
                         self.stats["miss"] += 1
                         break
                     if state in ("HIT_PENDING", "RETRY"):
-                        self.waited |= state == "HIT_PENDING"
+                        if state == "HIT_PENDING":
+                            if job_result is None:
+                                self.waited = True
+                            elif not parent.is_landing(key, req):
+                                if key in self.claimed:
+                                    raise ValueError("failed or evicted promotion")
+                                need.append(key)
                         pending = True
                     elif state != "HIT":
                         raise ValueError("unknown native lookup state")
                 else:
+                    if need:
+                        result = parent.claim_hits(need, req, promote=True)
+                        # A concurrent hit can cause a job pin, including on
+                        # partial rejection. Always give it back via JobResult.
+                        if result.job is not None:
+                            self.completed.append(job_result(job_id=result.job.job_id, success=True))
+                        if result.missing_keys or result.rejected_keys:
+                            raise ValueError("unavailable native chunks")
+                        for key in result.pending_keys:
+                            if parent.is_landing(key, req):
+                                self.claimed.add(key)
+                                self.waited = True
                     if pending:
                         # No pins. Recheck the full prefix in the same callback.
                         return
