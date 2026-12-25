@@ -36,6 +36,9 @@ def receipt(row, evidence, success, cached, earliest, end):
         earliest = max(earliest, request)
     identity = evidence.get("input_digest")
     validate(identity is None or identity == row["input_digest"])
+    pending = evidence.get("pending_to_ready")
+    validate(pending is None or type(pending) is bool)
+    validate(pending is not True or ready is not None)
     tokens = evidence.get("tokens")
     validate(tokens is None or (type(tokens) is int and 0 <= tokens <= row["input_tokens"]))
     trusted = (success and evidence.get("source") == "engine" and identity is not None
@@ -86,8 +89,10 @@ def measure(arm, data, currency, slo, tickets):
             validate(first + decode <= wall + .001 and wall > decode)
             ttft.append(first)
             prefill.append(wall - decode)
-            validate(out == 1 or decode > 0)
-            if out > 1 and decode > 0:
+            # A single token has no interval from first to last. Charging
+            # decode here would manufacture synchronous Prefill savings.
+            validate(decode == 0 if out == 1 else decode > 0)
+            if out > 1:
                 tpot.append(decode / (out - 1))
                 if slo and first <= slo["ttft_ms"] and tpot[-1] <= slo["tpot_ms"]:
                     compliant += 1
@@ -143,6 +148,7 @@ def report(data):
     validate(currency is None or re.fullmatch("[A-Z]{3}", currency))
     slo = data.get("slo")
     if slo is not None:
+        validate(isinstance(slo, dict) and slo.keys() == {"ttft_ms", "tpot_ms"})
         amount(slo["ttft_ms"], True)
         amount(slo["tpot_ms"], True)
     triple = "recompute" in data

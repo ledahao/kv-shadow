@@ -159,6 +159,20 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(stats["backend_feedback"]["west"]["rated"], 8)
         self.assertIsNone(stats["consumption_pct"])
 
+    def test_old_replica_receipt_does_not_train_or_close_ticket(self):
+        ctl = self.open()
+        ctl.handle(dict(self.query, tool_remaining_ms=250))
+        reply = dict(self.feedback, storage_generation=self.src["generation"], epoch=self.src["epoch"])
+        for change in (dict(epoch="old"), dict(storage_generation=self.cfg["generation"]),
+                       dict(layout_id="c"*64), dict(epoch=None)):
+            with self.assertRaises(ValueError):
+                ctl.handle(dict(reply, **change))
+        stats = ctl.handle(self.stats)
+        self.assertEqual(stats["pending"], 1)
+        self.assertFalse(stats["backend_feedback"]["west"])
+        self.assertIsNone(ctl.handle(reply)["consumed"])
+        self.assertEqual(ctl.handle(self.stats)["backend_feedback"]["west"]["hit"], 1)
+
     def test_gb10(self):
         self.src["hardware"] = "NVIDIA GB10"
         with self.assertRaises(ValueError):

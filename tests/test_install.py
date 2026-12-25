@@ -412,7 +412,8 @@ else:
         verify_release(folder)
         for rel in ("kvshadow/nvme/plugin.py", "kvshadow/hardware.py",
                     "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
-                    "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md"):
+                    "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md",
+                    "kvshadow/engine.py", "kvshadow/readback.py"):
             with self.subTest(rel=rel):
                 f = folder / rel
                 data = f.read_bytes()
@@ -444,6 +445,19 @@ else:
         receipt.write_bytes(initial)
         self.call("uninstall")
         self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_conflicting_inventory_cannot_authorize_removal(self):
+        from manage import MARK, RECEIPTS
+        self.call("install", "--log", LOG)
+        self.call("sample")
+        for name, field in ((MARK, "identity"), (RECEIPTS, "instance")):
+            path = self.root/name
+            original = path.read_text()
+            path.write_text('{"' + field + '":[0,0],' + original[1:])
+            self.assertIn("duplicate", self.call("uninstall", fail=True)["error"])
+            self.assertTrue((self.root/"run/summary.md").is_file())
+            path.write_text(original)
+        self.call("uninstall")
 
     def test_foreign_files_links_and_copy_protection(self):
         self.call("install", "--native", "off")

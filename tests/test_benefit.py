@@ -123,7 +123,7 @@ class Benefit(unittest.TestCase):
 
     def test_bad_comparisons_suppressed(self):
         for change in ({"output_digest": "0"*64}, {"pair": "0"*64}, {"input_digest": "0"*64},
-                       {"finish": "cancelled"}, {"output_tokens": 1}):
+                       {"finish": "cancelled"}, {"output_tokens": 1, "decode_ms": 0}):
             case = evidence()
             case["baseline"]["requests"][0].update(change)
             result = report(case)
@@ -133,6 +133,35 @@ class Benefit(unittest.TestCase):
         case = evidence()
         case["candidate"]["group"] = "d"*64
         self.assertFalse(report(case)["paired"])
+
+    def test_single_token_has_no_decode_interval(self):
+        case = evidence()
+        for name in ("baseline", "candidate"):
+            case[name]["requests"][0].update(output_tokens=1, wall_ms=125, ttft_ms=5,
+                                             decode_ms=0)
+        case["slo"] = dict(ttft_ms=10, tpot_ms=10)
+        result = report(case)
+        self.assertEqual(result["effective_prefill_saving_pct"], 0)
+        self.assertIsNone(result["arms"]["candidate"]["slo_rps"])
+        case["candidate"]["requests"][0]["decode_ms"] = 120
+        with self.assertRaises(ValueError):
+            report(case)
+
+    def test_unknown_slo_fields_and_contradictory_wait(self):
+        case = evidence()
+        case["slo"] = dict(ttft_ms=10, tpot_ms=10, private="unrelated")
+        with self.assertRaises(ValueError):
+            report(case)
+        del case["slo"]
+        receipt = case["candidate"]["requests"][0]["prefetch"]
+        del receipt["consumed_ticket"], receipt["ready_ms"]
+        receipt["tokens"] = 0
+        for bad in (True, 1, "false"):
+            receipt["pending_to_ready"] = bad
+            with self.assertRaises(ValueError):
+                report(case)
+        receipt["pending_to_ready"] = False
+        self.assertEqual(report(case)["arms"]["candidate"]["resolved"], 1)
 
     def test_bad_proof_rejected(self):
         for change in ({"ready_ms": 100}, {"pending_to_ready": False}, {"tokens": 481},

@@ -92,13 +92,22 @@ class Forecast(Receipts):
         self.revision, self.model = revision, model
         self.scopes = OrderedDict()
 
-    def accept(self, event, ids):
+    def validate_event(self, event):
+        if (not isinstance(event, dict)
+                or event.keys() - {"model", "count", "ticket", "scope", "request"}
+                or not isinstance(event.get("scope"), str)
+                or not re.fullmatch("[a-f0-9]{64}", event["scope"])
+                or event.get("model") != self.model or not isinstance(event.get("request"), dict)
+                or event["request"].get("model") != self.model
+                or type(event.get("count")) is not int or not 0 < event["count"] <= 131073):
+            raise ValueError("invalid forecast")
         if "ticket" in event:
             self.validate_ticket(event["ticket"])
+
+    def accept(self, event, ids):
+        self.validate_event(event)
         scope, n = event["scope"], event["count"]
-        if (not re.fullmatch("[a-f0-9]{64}", scope) or event["model"] != self.model
-                or event["request"]["model"] != self.model or type(n) is not int
-                or not isinstance(ids, list) or not 0 < n == len(ids) <= 131073
+        if (not isinstance(ids, list) or n != len(ids)
                 or any(type(i) is not int or not 0 <= i < 2**31 for i in ids)):
             raise ValueError("invalid identity or token count")
         now = time.monotonic()
@@ -167,8 +176,9 @@ class Handler(socketserver.StreamRequestHandler):
             elif srv.drain_at is not None:
                 srv.forecast.stats["rejected_during_drain"] += 1
             else:
-                if event.keys() - {"model", "count", "ticket", "scope", "request"}:
-                    raise ValueError("unknown forecast field")
+                # Reject replays and model mismatches before sending a body
+                # to the external tokenizer. Keep outstanding feedback live.
+                srv.forecast.validate_event(event)
                 body = json.dumps(event["request"], ensure_ascii=False, separators=(",", ":")).encode()
                 try:
                     ids = tokenize(srv.child, body)

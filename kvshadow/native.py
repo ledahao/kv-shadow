@@ -1,7 +1,6 @@
 """Native connector configuration. The inference engine owns all block files."""
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -128,32 +127,8 @@ def connector(c):
 
 
 def probe(folder, c):
-    """Import check only, in the target interpreter. Does not call an engine."""
-    code = """
-import inspect,json,sys
-if sys.argv[2]:
-    sys.path.insert(0,sys.argv[2])
-sys.path.insert(0,sys.argv[1])
-from vllm.v1.kv_offload.factory import OffloadingSpecFactory
-cfg = json.load(open(sys.argv[1]+"/kv-transfer.json"))["kv_connector_extra_config"]
-spec = OffloadingSpecFactory.get_spec_cls(cfg)
-if spec.__name__ != cfg["spec_name"]:
-    raise ValueError("incompatible spec")
-if cfg.get("fs_backend") == "gds":
-    from vllm.v1.kv_offload.fs.factory import FSWorkerFactory
-    FSWorkerFactory.get_worker_cls(cfg)
-for t in cfg.get("secondary_tiers", []):
-    from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
-    cls = SecondaryTierFactory.get_tier_class(t)
-    if inspect.isabstract(cls):
-        raise ValueError("incompatible tier")
-    if t["type"] == "AgentHints":
-        cls.check_api()
-"""
-    try:
-        subprocess.run([c["vllm_python"], "-I", "-B", "-c", code, str(folder),
-                        c.get("vllm_root") or ""],
-                       env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, timeout=60,
-                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise ValueError("native vLLM API check failed, check version and tier support") from exc
+    """Import check only. The target interpreter must return typed evidence."""
+    from .engine import run_check
+
+    return run_check(folder, c["vllm_python"], c.get("vllm_root"),
+                     c.get("vllm_sha256"), c["backend"], bool(c.get("agent_dir")))

@@ -513,6 +513,13 @@ class Control:
         check(ticket and ticket["scope"] == event["scope"] and ticket["backend"] == event["backend"]
               and type(count) is int and 0 < count <= 131073)
         check("key" not in event or event["key"] == ticket["key"])
+        # Old senders bind the replica through the control stream. Never
+        # ignore a contradictory engine identity on an explicit receipt.
+        src = self.sources[ticket["backend"]]
+        for field, expected in (("storage_generation", src.get("generation", self.generation)),
+                                ("epoch", src["epoch"]), ("layout_id", src.get("layout_id"))):
+            if field in event:
+                check(expected is not None and event[field] == expected)
         if "request_mono" in event:
             at = event["request_mono"]
             check(type(at) in (int, float) and ticket["start"] <= at <= time.monotonic())

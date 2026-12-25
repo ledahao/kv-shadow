@@ -29,7 +29,7 @@ GB10    原引擎活跃 KV 与原生 NVMe ──只读日志或指标──> sam
 
 ## 先做离线回放
 
-从源码根目录或解压后的 1.3.4 包运行。示例只生成合成事件，未启用网络或预取。可把最后一段命令替换成已安装目录下的 kv-shadow。
+从源码根目录或解压后的 1.3.5 包运行。示例只生成合成事件，未启用网络或预取。可把最后一段命令替换成已安装目录下的 kv-shadow。
 
 ```sh
 python3 -B examples/demo.py | ./kv-shadow control examples/control.json.in
@@ -74,6 +74,17 @@ python3 -B examples/demo.py three-arm | ./kv-shadow benefit
 
 源码仓库提供独立验收入口 `python3 -B -m bench.native_readback --expect-sha256 <目标卸载目录摘要>`，在已有目标依赖、无 GPU 的一次性独显测试环境运行。使用明确的 vLLM 源码路径并核对摘要，同版本号的已安装包可能加载不同实现。此命令针对显式 claim 接口，使用原生文件写入、全新 CPU 主层和真实 AgentHints 适配器，输出 `kv-shadow.readback.v1`。1.3.4 还会检查插件源码路径、是否禁写、运行时配置与实际布局，避免误测其他版本或旧的 layout.json。通过时 plugin_in_target_process=true 仅指隔离验证进程，nvme_measured 与 gpu_inference 均为 false。不复用既有文件或套接字，不作为生产启动步骤。GB10 在导入引擎或建立测试缓存前拒绝运行。源码仓库 docs/validation/native-109.json 记录的是上表的分段验证，不能用作该命令已在 109 通过的证明。
 
+**1.3.5 的独立回读命令** 同一套 Python 实现可从解压包、安装目录或 Nexus 节点代理调用。以下摘要来自之前记录的 109 镜像，仅适用于该版本的卸载模块。操作前需独立确认目标构建。源码目录参数仅在目标从源码树加载时传入。
+
+```sh
+./kv-shadow readback --vllm-python "$ENGINE_PYTHON" --vllm-root "$ENGINE_SOURCE" \
+  --vllm-sha256 59f63ebd7c600a6c290afb14f70b7797608c63451ee2155577fe82697241442f
+```
+
+- 此命令针对带 claim 接口的独显引擎，在已有依赖的独立验证环境中运行。传入受信任的绝对路径，使用与目标相同的镜像和源码。子进程隐藏 GPU，只用临时目录、合成内容和 4 MiB 主层配置，默认 90 秒超时。启动 vLLM Python 环境仍有额外开销。禁止把此测试当作常驻服务或在 GB10 执行。
+- Nexus 检查退出码为 0、单行 JSON 中 ok=true、action=readback、schema=kv-shadow.readback.v1 及预期源码摘要。完全通过须同时满足初始主层为空、五组共 20480 字节逐块一致、待加载转就绪、缺块未误报、没有在途任务、插件已在同一隔离进程加载。安装导入回执、旧的分段验证文件均不能替代本结果。
+- 新增的 tests/test_engine.py 使用模拟 vLLM 接口、实际 AgentHints、临时文件和 Unix 套接字，运行发行入口并注入错误摘要、损坏块及进程中断。它验证程序能拒绝坏结果。开发机未提供 109 的完整镜像或同摘要源码树，本次未在目标引擎运行新命令。107 的现有写入层也不适用此五组断言。未新增八卡测量数据。
+
 ### 已有写入层的配置副本
 
 只对受信、脱敏或私下保管的配置副本操作。输出完整继承原配置，可能含敏感字段。下面仅生成候选文件，不调用引擎。
@@ -117,7 +128,7 @@ umask 077
 - 默认不下发。只有提供引擎私有提示目录、通过接口检查并显式开启调度才允许回读。
 - 为本机对应 source 配置协议 2 的运行期信息。启动 `kv-shadow control CONFIG --dispatch`，并在工具阶段传入 0 到 3000 ms 以内的有效剩余时间。票据须全局唯一。工具返回时用最终请求的原生哈希核对预测命中边界的末块，作为 prefix_anchor。预测命中 480 Token、每块 16 时取下标 29，允许最终输入增长。边界变化时明确报告 prefix_changed 并停止归因。
 - 只有预计比最佳按需方案再快超过 min_gain_ms（默认 5 ms）才通过本机私有非阻塞 Unix 数据报交给引擎。每次一个活动提示，间隔至少 250 ms。最多 128 块、32 MiB 和 CPU KV 池的 1/16，三者取小。实际主层再次独立检查。只调用引擎查找与回读，不写入第二份 KV。若原生接口临时固定块，将完成任务交还管理器释放。引擎调度步才会处理消息，完全空闲时可能未及时唤醒。队列满、套接字故障、过期或不支持的请求可被跳过。下发不保证加载成功，已在进行的引擎 I/O 不由本工具取消。
-- 提交成功 submitted、引擎就绪 ready、曾处于待加载 pending_to_ready、请求实际消费 consumed 分开报告。仅当引擎侧独立跟踪能证明 consumed_ticket 与原票据一致，consumed_tokens 等于预取片段，实际缓存覆盖该片段，并且同机 request_mono 晚于 ready_mono 时才承认。时间均为同一单调时钟的秒值。提交至就绪时间可从反馈结果导出。1.3.4 要求引擎明确报告 consumed_tokens=0、已知 cached_tokens 以及提交至反馈之间的 request_mono 才作为已核验未消费。缺请求时刻时该次消费结果为未知。若同时提供 key 和 ticket，两者须对应同一次预测。工具返回后请求变化可只用原预测 ticket 和核准的前缀边界。就绪回执的待加载标记须为布尔值，未来时刻或格式错误的回执不计入统计。无跟踪时不要构造回执。coverage_pct 为已核验数除以提交数，consumption_pct 为已消费数除以已核验数。
+- 提交成功 submitted、引擎就绪 ready、曾处于待加载 pending_to_ready、请求实际消费 consumed 分开报告。仅当引擎侧独立跟踪能证明 consumed_ticket 与原票据一致，consumed_tokens 等于预取片段，实际缓存覆盖该片段，并且同机 request_mono 晚于 ready_mono 时才承认。时间均为同一单调时钟的秒值。提交至就绪时间可从反馈结果导出。1.3.4 要求引擎明确报告 consumed_tokens=0、已知 cached_tokens 以及提交至反馈之间的 request_mono 才作为已核验未消费。缺请求时刻时该次消费结果为未知。若同时提供 key 和 ticket，两者须对应同一次预测。工具返回后请求变化可只用原预测 ticket 和核准的前缀边界。就绪回执的待加载标记须为布尔值，未来时刻或格式错误的回执不计入统计。1.3.5 对反馈中显式提供的 epoch、storage_generation、layout_id 逐一核对。任何冲突都不结算、不更新命中概率，原票据可继续等待正确反馈。未带这些字段的旧发送端仍依赖受信的单代际控制流。无跟踪时不要构造回执。coverage_pct 为已核验数除以提交数，consumption_pct 为已消费数除以已核验数。
 - 最终请求只有存在完整前缀且预期至少节省 5 ms 和 5% 才建议切换。无证据时保持 native。明确验证目标支持实验参数后可设 load_cap_supported=true。输出的 kv_transfer_params.max_load_tokens 只限制超出 GPU 前缀的加载量，0 跳过外部加载。只作为内部建议，不写入用户请求。发往其他副本时不能复用该限制。
 - 启用 `--nexus-dir /absolute/private-routes` 才会发布最终候选。已有 Nexus 端须提供当前模型与授权范围绑定的唯一请求 key，并按原协议查询本机 route.sock。安装后可用 `kv-shadow route /absolute/private-routes`。专用目录限单写者，最多 512 份短期建议。若不可用、键不匹配、过期或网关超时，网关必须沿用原路径。旧版协议只接收两个以上的 TP1 / TP8 候选。四 Rank Spark 可以做本地评估，不生成四台独立候选。没有自动改动 Nexus 配置或采集生产请求。
 - 自描述事件的启用范围须受控，原始流可能带明文 Token。适配器只转发白名单内的匿名字段。控制进程、Nexus 目录、套接字和事件身份必须在同一可信边界。缓存元数据也要按租户隔离，不能把回执字段当作客户端签名。
@@ -132,6 +143,8 @@ KV="$HOME/.kv-shadow/kv-shadow"
   --sha256 "$TOKENIZER_SHA256" --model "$MODEL" --drain-seconds 10
 "$KV" route "$ROUTE_DIR"
 ```
+
+1.3.5 在调用分词程序前核对外层与请求内模型、作用域、输入长度范围及票据唯一性。重复或错误预测只计 skipped，不影响原有待结票据。分词返回后仍需逐项验证 Token ID 和实际长度。
 
 网关使用每连接一条以换行结束的 JSON。V6 单帧上限 3 MiB，读取总时限 500 ms。反馈只包含 ticket、count、cached。与请求混合、重复字段或计数冲突的反馈不会消耗有效票据。路由查询只包含 key、model，限 2048 字节和 30 ms。网关自身可以设置更短的等待上限。路由建议应包含 2 至 32 个不同后端，同一输入长度，每个候选至少保留最后一个 Token 计算。无法核验的文件不作为有效建议返回或覆盖。仍须使用专用目录，符合完整协议的文件会被当作短期建议处理。
 
@@ -164,6 +177,8 @@ KV="$HOME/.kv-shadow/kv-shadow"
 - wall_ms 为完整响应墙钟时间，decode_ms 为首 Token 至末 Token 的引擎时间，ttft_ms 为用户端首 Token。两臂相同费率下，使用 Σ(wall_ms − decode_ms) 计算 effective_prefill_saving_pct，反映同步非解码时间，含排队和恢复。TTFT 配对差为基线减候选。单组 TTFT 与 TPOT 在 20 条起报 P95，100 条起报 P99。可选顶层 slo 传 ttft_ms、tpot_ms 两个上限。缺少可计算 TPOT 时不推断达标 RPS。
 - elapsed_s 为完整计费窗口，包含空闲、工具等待、失败与异步写回。每百万有效 Token 总成本为（group_hour × elapsed_s / 3600 + extra_cost）× 1000000 / 成功输入输出 Token 合计。命中输入只计一次。extra_cost 为同币种窗口额外电力、盘耗或网络等，已计入组价时显式填 0，未知留空。缺价不推断货币节省。同步耗时下降也可能伴随总费用上升。
 - attribution 需独立引擎跟踪。prefetch 部分须在同一窗口换算为单调相对毫秒，满足 submit_ms ≤ ready_ms < request_ms，且实际消费票据、输入摘要、复用数量均能核对。按请求顺序校验串行时间线，已知请求区间不可重叠，其间也要容纳未标时的请求。只有全部配对成功、每对 cached_tokens 已知且相同、所有候选均有消费证据的非合成 demand 对 prefetch 才返回 prefetch_attributable=true。复用量不等或基线未知时仍可比较整体策略，但不能把差异单独归给提前读取。该标记只代表具备归因所需证据，不能代替随机分组、统计显著性或业务验收。原生 vLLM 指标单独无法产生该凭据。
+
+1.3.5 要求单 Token 成功响应的 decode_ms 为 0，因为首个和最后一个输出 Token 相同。仅含一枚 Token 时不计算 TPOT 和达标 RPS。回归样例中两臂同为 125 ms，候选误填 120 ms 解码曾得出 96% 的虚假同步时间节省。现在拒绝矛盾输入，双方正确填 0 时节省率为 0。slo 只允许 ttft_ms、tpot_ms 两项。pending_to_ready 只能为布尔值或未知，报告 true 时须有 ready_ms。
 
 ### 三组对照
 
@@ -206,6 +221,10 @@ python3 -B -m bench.control --profile mixed10 --fork --batch 128 --compact --ref
 ```
 
 输出采用 `kv-shadow.acceptance.v1` 和 `kv-shadow.control-bench.v1`。固定验收每项启动三个独立进程，每轮先预热 5 次，再统计 100 次首次决策。P95 取排序后第 95 个样本。每轮必须完整命中预期边界，且含解析 P95 严格小于 5 ms。任何一轮未达标都会返回非零退出码。每项还另测 100 次保留 recent 的请求，验收只看首次决策。初版结果保存在源码仓库 docs/validation/control-1.3.0.json。
+
+### 1.3.5 回归
+
+同一台 macOS x86_64 开发机，Python 3.12.13。六项各三轮共 1800 次首次决策，18 轮均低于 5 ms，最高 P95 1.6201 ms，出现在末尾变化的无空格数组。该结果只验证已有索引上的合成决策开销。本版未改变决策热路径。
 
 ### 1.3.4 本地复验
 

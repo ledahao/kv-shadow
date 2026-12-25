@@ -18,7 +18,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.4"
+VERSION = "1.3.5"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -27,7 +27,7 @@ ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
 # Explicit release inventory. A missing plugin must not shrink the expected payload.
 MODULES = """
 __init__ advice agent agent_sink agent_tier benefit blocks capacity capture catalog cold cold_ab comparison
-control hints native layout local wire
+control engine hints native layout local readback wire
 connector cost decision fast fleet_feed front hardware live long_ab metrics nexus node p0 plan_watch
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
@@ -76,6 +76,8 @@ def verify_release(base):
 
 
 def metadata(root):
+    from kvshadow.wire import parse
+
     require(not root.is_symlink() and root.is_dir() and not root.is_mount(),
             "not a private installation directory")
     st = root.stat()
@@ -84,7 +86,7 @@ def metadata(root):
     require(mark.is_file() and not mark.is_symlink() and not mark.is_mount()
             and mark.stat().st_uid == os.getuid() and mark.stat().st_nlink == 1,
             "unmanaged directory, refusing")
-    d = json.loads(mark.read_text())
+    d = parse(mark.read_bytes())
     require(isinstance(d, dict) and d.get("schema") == SCHEMA and d["prefix"] == str(root)
             and [st.st_dev, st.st_ino] == d["identity"] and d["uid"] == os.getuid(),
             "installation identity mismatch")
@@ -164,6 +166,8 @@ def output_names(config):
 
 
 def read_receipts(root, d):
+    from kvshadow.wire import parse
+
     if not d.get("tracks_outputs"):
         require(not os.path.lexists(root / RECEIPTS), "unmanaged receipt file")
         return {}
@@ -171,7 +175,7 @@ def read_receipts(root, d):
     require(path.is_file() and not path.is_symlink() and not path.is_mount()
             and path.stat().st_nlink == 1 and path.stat().st_uid == os.getuid()
             and path.stat().st_size < 8192, "missing or invalid output receipts")
-    records = json.loads(path.read_text())
+    records = parse(path.read_bytes())
     require(isinstance(records, dict) and records.get("instance") == d["identity"]
             and isinstance(records.get("files"), dict)
             and records["files"].keys() <= output_names(d["config"]),
@@ -305,6 +309,9 @@ def config(args):
             path = Path(cache_root) / ns
             require(not os.path.lexists(path) or private_dir(path), "invalid cache namespace")
     require(not args.vllm_python or ns, "--vllm-python requires a tier")
+    if args.vllm_sha256 is not None:
+        require(args.vllm_python and re.fullmatch("[0-9a-f]{64}", args.vllm_sha256),
+                "--vllm-sha256 requires an interpreter and offload source digest")
     if args.vllm_root:
         root = args.vllm_root
         require(args.vllm_python and backend in ("cpu", "fs", "gds")
@@ -316,6 +323,7 @@ def config(args):
                 hardware=hardware, kv_policy=policy, spill_file=spill,
                 asset=asset, native="off" if args.native == "auto" and backend != "arena" else args.native,
                 backend=backend, cache_root=cache_root, agent_dir=agent_dir,
+                vllm_sha256=args.vllm_sha256,
                 vllm_root=str(args.vllm_root) if args.vllm_root else None,
                 group_hour=args.group_hour, currency=args.currency, decode=args.cache_decode,
                 generation=ns, cpu_mib=args.cpu_mib,
@@ -361,19 +369,6 @@ def build(stage, mode):
             if mode == "required":
                 raise ValueError(f"cannot build {name}, need Linux, {compiler} and libcrypto.so.3") from exc
     return enabled
-
-
-def probe(stage, interpreter):
-    code = """
-import sys
-sys.path.insert(0, sys.argv[1])
-from kvshadow.nvme.plugin import KVShadow, FileSystemTierManager
-assert issubclass(KVShadow, FileSystemTierManager)
-assert hasattr(FileSystemTierManager, '_materialize_under_lock')
-"""
-    subprocess.run([interpreter, "-I", "-B", "-c", code, str(stage)],
-                   env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, check=True,
-                   timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def run_module(root, py, module, args, cwd):
@@ -425,8 +420,6 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp:
     connector = dict(kv_connector="OffloadingConnector", kv_role="kv_both",
                      kv_connector_extra_config=extra)
     (stage / "kv-transfer.json").write_text(json.dumps(connector, indent=2) + "\n")
-    if c["vllm_python"]:
-        probe(stage, c["vllm_python"])
 
 
 def timer_paths(root):
@@ -535,7 +528,8 @@ def status(root, d):
                 private_runtime=d["private_runtime"], cpu_mib=c["cpu_mib"],
                 disk_mib=c["disk_mib"], timer=timer_paths(root)[1][0].name if c["systemd"] else None,
                 connector=str(root / "kv-transfer.json") if c["generation"] else None,
-                vllm_import_checked=bool(c["vllm_python"]), feed=str(root / "run/feed.json")
+                vllm_import_checked=bool(d.get("engine_check")), engine_check=d.get("engine_check"),
+                feed=str(root / "run/feed.json")
                 if c["asset"] else None, inference_modified=False)
 
 
@@ -665,6 +659,15 @@ def collect_sample(root, d, out):
     return results
 
 
+def verify_engine(root, d):
+    from kvshadow.native import probe
+
+    if d["config"].get("vllm_python"):
+        require(d.get("engine_check"), "missing import receipt, use matching release")
+        require(probe(root, d["config"]) == d["engine_check"],
+                "vLLM sources or interface changed since installation")
+
+
 def install(root, args):
     src = verify_release(BASE)
     c = config(args)
@@ -678,6 +681,8 @@ def install(root, args):
         validate(root, d)
         require(d["source"] == src and d["config"] == c,
                 "different release or configuration, use a separate prefix")
+        if not args.dry_run:
+            verify_engine(root, d)
         if c["systemd"]:
             check_timer(root, True)
             ctl("is-active", timer_paths(root)[1][0].name)
@@ -712,14 +717,17 @@ def install(root, args):
         elif c["generation"]:
             from kvshadow import native as backend
             (stage / "kv-transfer.json").write_text(json.dumps(backend.connector(c), indent=2) + "\n")
-            if c["vllm_python"]:
-                backend.probe(stage, c)
+        engine_check = None
+        if c["vllm_python"]:
+            from kvshadow.native import probe
+
+            engine_check = probe(stage, c)
         if c["systemd"]:
             timer_files(stage, root, c)
         d = dict(schema=SCHEMA, prefix=str(root), version=VERSION, uid=os.getuid(),
                  source=src, config=c, identity=identity(stage), private_runtime=private,
                  native=native, created_dirs=list(map(str, created)),
-                 tracks_outputs=True, state={"run": identity(stage / "run")})
+                 engine_check=engine_check, tracks_outputs=True, state={"run": identity(stage / "run")})
         (stage / RECEIPTS).write_text(json.dumps(dict(instance=d["identity"], files={})))
         if c["disk_mib"]:
             d["state"]["cache"] = identity(stage / "cache")
@@ -842,6 +850,10 @@ def parser():
     sink.add_argument("--sha256", required=True, action=UniqueOption)
     sink.add_argument("--model", required=True, action=UniqueOption)
     sink.add_argument("--drain-seconds", type=int, default=10, action=UniqueOption)
+    readback = cmds.add_parser("readback", help="verify a disposable vLLM file tier in isolation")
+    readback.add_argument("--vllm-python", type=Path, required=True, action=UniqueOption)
+    readback.add_argument("--vllm-root", type=Path, action=UniqueOption)
+    readback.add_argument("--vllm-sha256", required=True, action=UniqueOption)
     cmds.add_parser("benefit", help="analyse paired JSON from stdin")
     hints = cmds.add_parser("hint-config", help="derive read-only hint overlay from stdin")
     hints.add_argument("--agent-dir", type=Path, required=True)
@@ -876,8 +888,9 @@ def parser():
             sub.add_argument("--currency")
             sub.add_argument("--cpu-mib", type=int, default=0)
             sub.add_argument("--disk-mib", type=int, default=0)
-            sub.add_argument("--vllm-python", type=Path, help="check existing host engine imports")
-            sub.add_argument("--vllm-root", type=Path, help="trusted source tree containing vllm/")
+            sub.add_argument("--vllm-python", type=Path, action=UniqueOption, help="check existing host engine imports")
+            sub.add_argument("--vllm-sha256", action=UniqueOption, help="expected vLLM offload source digest")
+            sub.add_argument("--vllm-root", type=Path, action=UniqueOption, help="trusted source tree containing vllm/")
     return p
 
 
@@ -915,12 +928,7 @@ def main(args):
                 from kvshadow.hardware import require_tier
                 require_tier()
             self_test(root, interpreter(root, d))
-            if d["config"]["vllm_python"]:
-                if d["config"]["disk_mib"]:
-                    probe(root, d["config"]["vllm_python"])
-                else:
-                    from kvshadow.native import probe as native_probe
-                    native_probe(root, d["config"])
+            verify_engine(root, d)
             if d["config"]["systemd"]:
                 check_timer(root, True)
                 ctl("is-active", timer_paths(root)[1][0].name)
@@ -969,6 +977,11 @@ def run_foreground(args):
         stream(args, sys.stdin.buffer)
     elif args.action in ("route", "agent-sink"):
         listener(args)
+    elif args.action == "readback":
+        from kvshadow.engine import run_check
+
+        result = run_check(BASE, args.vllm_python, args.vllm_root, args.vllm_sha256, "readback")
+        print(json.dumps(dict(ok=True, action="readback", **result), allow_nan=False))
     elif args.action == "hint-config":
         from kvshadow.hardware import detect, require_tier
         from kvshadow.native import add_hints, private_dir
@@ -991,7 +1004,7 @@ if __name__ == "__main__":
     args = parser().parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
-        if args.action in ("control", "benefit", "hint-config", "route", "agent-sink"):
+        if args.action in ("control", "benefit", "hint-config", "route", "agent-sink", "readback"):
             with foreground():
                 run_foreground(args)
             sys.exit(0)

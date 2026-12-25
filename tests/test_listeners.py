@@ -123,6 +123,26 @@ class Listeners(unittest.TestCase):
         self.call(self.tool, "uninstall")
         self.assertTrue(self.aggregate.is_file())
 
+    def test_invalid_or_duplicate_forecasts_never_reach_tokenizer(self):
+        # Fail hard if another request reaches the shared tokenizer.
+        self.binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "sys.stdin.readline()\nprint([1,2,3],flush=True)\n"
+                               "if sys.stdin.readline(): sys.exit(3)\n")
+        proc = self.start(*self.sink)
+        self.send(self.request)
+        other = dict(self.request, ticket="z"*32)
+        for event in (self.request, dict(other, scope="wrong"), dict(other, count=True),
+                      dict(other, request=dict(model="other")), dict(other, count=131074)):
+            self.send(event)
+        self.send(dict(ticket=self.request["ticket"], count=3, cached=2))
+        proc.terminate()
+        self.read(proc, "draining")
+        self.read(proc, "drained")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        data = json.loads(self.aggregate.read_text())
+        self.assertEqual((data["verified"], data["skipped"], data["scored"]), (1, 5, 1))
+        self.call(self.tool, "uninstall")
+
     def test_tokenizer_integrity_and_early_exit(self):
         self.lexicon.write_bytes(b"unexpected")
         self.assertIn("mismatch", self.call(*self.sink, fail=True)["error"])

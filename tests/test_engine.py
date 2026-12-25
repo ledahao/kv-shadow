@@ -1,0 +1,284 @@
+"""Synthetic vLLM interfaces. These tests make no inference compatibility claim."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import manage
+from kvshadow.engine import fingerprint, run_check, validate
+from kvshadow.native import probe
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(home.cleanup)
+        self.root = Path(home.name).resolve()
+        self.engine = self.root / "engine"
+        self.offload = self.engine / "vllm/v1/kv_offload"
+        self.offload.mkdir(parents=True)
+        self.prefix = self.root / "instance"
+        self.env = dict(os.environ, HOME=str(self.root), KV_SHADOW_OFFLINE="1",
+                        KV_SHADOW_PYTHON=sys.executable)
+        self.env.pop("KV_SHADOW_RUNTIME_ARCHIVE", None)
+        self.cfg = dict(backend="cpu", vllm_python=sys.executable, vllm_root=str(self.engine))
+        (self.engine/"vllm/__init__.py").write_text(
+            'import os,sys\nassert os.environ["CUDA_VISIBLE_DEVICES"] == ""\n'
+            'assert not sys.stdin.read()\nprint("do not forward engine logs")\n'
+            '__version__ = "0.0.fixture"\n')
+        (self.offload/"base.py").touch()
+        (self.offload/"factory.py").write_text("""
+class CPUOffloadingSpec:
+    pass
+class OffloadingSpecFactory:
+    @staticmethod
+    def get_spec_cls(cfg):
+        return CPUOffloadingSpec
+""")
+
+    def cli(self, *args, fail=False):
+        result = subprocess.run([self.prefix/"kv-shadow", *args], env=self.env, cwd=self.root,
+                                input=b"", capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, int(fail), result.stdout)
+        self.assertFalse(result.stderr)
+        reply = json.loads(result.stdout)
+        self.assertEqual(reply["ok"], not fail)
+        return reply
+
+    def test_no_op_interpreter_and_invalid_receipt(self):
+        stub = self.root / "noop"
+        stub.write_text("#!/bin/sh\necho private-log\nexit 0\n")
+        stub.chmod(0o700)
+        for mode in ("cpu", "arena", "readback"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "vLLM check failed"):
+                run_check(SOURCE, stub, None, "a"*64, mode)
+        result = dict(schema="kv-shadow.import.v1", backend="fs", api="claim",
+                      source_sha256="a"*64, source_files=76)
+        self.assertEqual(validate(result, "a"*64, "fs", True), result)
+        for change in (dict(api=None), dict(source_files=True), dict(extra="private"),
+                       dict(backend="arena"), dict(source_sha256="b"*64)):
+            with self.assertRaises(ValueError):
+                validate(dict(result, **change), "a"*64, "fs", True)
+        with self.assertRaises(ValueError):
+            validate(result, "a"*64, "readback", False)
+
+    def test_install_recheck_drift_and_teardown(self):
+        # Exercise the real isolated child, lifecycle, factory and manifest,
+        # simulating Linux resource discovery only. No model or KV allocated.
+        opts = ["install", "--prefix", str(self.prefix), "--manifest",
+                str(SOURCE/"examples/kv-tier.json.in"), "--cpu-mib", "8", "--vllm-python",
+                sys.executable, "--vllm-root", str(self.engine)]
+        expected = fingerprint(self.offload)
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        def install(*extra):
+            return manage.main(manage.parser().parse_args(opts+list(extra)))[1]
+
+        with patch.object(manage.sys, "platform", "linux"), \
+                patch.object(manage.sys, "path", list(sys.path)), \
+                patch("kvshadow.native.memory_available", return_value=1 << 30), \
+                patch.dict(os.environ, self.env):
+            with self.assertRaisesRegex(ValueError, "vLLM check failed"):
+                install("--vllm-sha256", "b"*64)
+            self.assertFalse(self.prefix.exists())
+            self.assertFalse(list(self.root.glob(".kv-stage-*")))
+            installed = install()
+            self.assertTrue(installed["vllm_import_checked"])
+            self.assertTrue(installed["changed"])
+            self.assertEqual(installed["engine_check"], dict(expected,
+                schema="kv-shadow.import.v1", backend="cpu", api=None))
+            self.assertFalse(install()["changed"])
+            self.assertEqual(self.cli("doctor")["engine_check"], installed["engine_check"])
+            (self.offload/"base.py").write_text("changed = True\n")
+            self.assertTrue(self.cli("status")["installed"])
+            self.assertIn("changed", self.cli("doctor", fail=True)["error"])
+            self.assertFalse(install("--dry-run")["changed"])
+            with self.assertRaisesRegex(ValueError, "changed"):
+                install()
+            self.assertTrue(self.cli("uninstall")["changed"])
+        self.assertTrue((self.offload/"base.py").is_file())
+
+    def test_import_uses_exact_tree_and_rejects_changed_spec(self):
+        (self.root/"kv-transfer.json").write_text(json.dumps(
+            dict(kv_connector_extra_config=dict(spec_name="CPUOffloadingSpec"))))
+        (self.root/"kvshadow").mkdir()
+        for path in ("__init__.py", "engine.py", "wire.py", "hardware.py"):
+            shutil.copyfile(SOURCE/"kvshadow"/path, self.root/"kvshadow"/path)
+        expected = fingerprint(self.offload)["source_sha256"]
+        self.assertEqual(probe(self.root, dict(self.cfg, vllm_sha256=expected))["source_sha256"],
+                         expected)
+        (self.offload/"factory.py").write_text(
+            (self.offload/"factory.py").read_text().replace("CPUOffloadingSpec", "DifferentSpec"))
+        with self.assertRaises(ValueError):
+            probe(self.root, self.cfg)
+        (self.offload/"foreign.py").symlink_to(self.offload/"base.py")
+        with self.assertRaises(ValueError):
+            fingerprint(self.offload)
+
+    def test_gb10_does_not_launch_child(self):
+        with patch.dict(os.environ, KV_SHADOW_HARDWARE="gb10"), \
+                patch("kvshadow.engine.subprocess.run") as child:
+            with self.assertRaisesRegex(ValueError, "native NVMe only"):
+                run_check(SOURCE, sys.executable, self.engine, "a"*64, "readback")
+            child.assert_not_called()
+        subprocess.run([SOURCE/"kv-shadow", "install", "--prefix", self.prefix,
+                        "--hardware", "gb10"], env=self.env, check=True, stdout=subprocess.DEVNULL)
+        result = self.cli("readback", "--vllm-python", sys.executable, "--vllm-root", self.engine,
+                          "--vllm-sha256", "a"*64, fail=True)
+        self.assertIn("native NVMe only", result["error"])
+        self.assertIsNone(self.cli("status")["engine_check"])
+        self.cli("uninstall")
+
+    def test_isolated_readback_and_corruption(self):
+        # Build an interface fixture under a temporary import root. numpy is
+        # not installed on the test host. The fixture is never packaged.
+        for module, body in MODULES.items():
+            target = self.offload / module
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body)
+        (self.engine/"numpy.py").write_text("int64 = int\ndef arange(n, dtype): return range(n)\n")
+        subprocess.run([SOURCE/"kv-shadow", "install", "--prefix", self.prefix],
+                       env=self.env, check=True, stdout=subprocess.DEVNULL)
+        args = ["readback", "--vllm-python", sys.executable, "--vllm-root", self.engine,
+                "--vllm-sha256"]
+        before = list(self.prefix.iterdir())
+        expected = fingerprint(self.offload)["source_sha256"]
+        ok = self.cli(*args, expected)
+        self.assertEqual(ok["version"], "0.0.fixture")
+        self.assertTrue(ok["byte_exact"] and ok["pending_to_ready"] and ok["miss_rejected"])
+        self.assertEqual(ok["restored_bytes"], 20480)
+        self.assertFalse(ok["nvme_measured"] or ok["gpu_inference"] or ok["pending_work"])
+        self.assertEqual(ok["source_sha256"], expected)
+        self.cli(*args, "f"*64, fail=True)
+        self.env["KV_TEST_CORRUPT"] = "1"
+        self.cli(*args, expected, fail=True)
+        self.assertCountEqual(list(self.prefix.iterdir()), before)
+        self.cli("uninstall")
+
+    def test_interrupted_child_releases_scratch_and_descriptors(self):
+        paths, descriptors = [], []
+
+        def interrupted(command, **kwargs):
+            path = Path(kwargs["env"]["TMPDIR"]).resolve()
+            self.assertEqual(path.parent, Path("/tmp").resolve())
+            self.assertTrue(path.name.startswith("kvr-"))
+            (path/"partial").write_bytes(b"fixture")
+            paths.append(path)
+            descriptors.extend(kwargs["pass_fds"])
+            raise subprocess.TimeoutExpired(command, 90)
+
+        with patch("kvshadow.engine.require_tier"), \
+                patch("kvshadow.engine.subprocess.run", side_effect=interrupted):
+            with self.assertRaises(ValueError):
+                run_check(SOURCE, sys.executable, self.engine, "a"*64, "readback")
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(paths[0].exists())
+        self.assertEqual(len(descriptors), 1)
+        with self.assertRaises(OSError):
+            os.fstat(descriptors[0])
+
+
+MODULES = {
+    "base.py": """
+from collections import namedtuple
+from types import SimpleNamespace as NS
+LookupResult = NS(**{s:NS(name=s) for s in ("HIT","HIT_PENDING","MISS","RETRY")})
+ScheduleEndContext = namedtuple("ScheduleEndContext", "pending finished")
+def ReqContext(req_id): return NS(req_id=req_id)
+def make_offload_key(raw, group): return raw + bytes([group])
+""",
+    "config.py": """
+from types import SimpleNamespace as NS
+OffloadingConfig = OffloadingModelConfig = OffloadingParallelConfig = NS
+OffloadingCacheConfig = OffloadingGroupConfig = NS
+""",
+    "tiering/base.py": """
+from types import SimpleNamespace as NS
+ParentContext = SecondaryTierRequestContext = NS
+def JobResult(job_id, success): return NS(job_id=job_id, success=success)
+class SecondaryTierManager:
+    def __init__(self, access_mode, spec):
+        self._offloading_spec = spec
+        self._primary_kv_view = NS(nbytes=4 << 20)
+        self.block_size_bytes = 4096
+    def serve_external_requests(self, parent): pass
+class ParentManager:
+    def on_new_request(self, req): pass
+    def on_request_finished(self, req): pass
+    def lookup(self, key, req): pass
+    def is_landing(self, key, req): return key in self.landing
+    def claim_hits(self, keys, req, *, promote):
+        assert promote
+        self.landing.update(keys)
+        return NS(job=None, pending_keys=keys, missing_keys=[], rejected_keys=[])
+""",
+    "tiering/factory.py": """
+from types import SimpleNamespace as NS
+class SecondaryTierFactory:
+    @staticmethod
+    def create_secondary_tier(tier, ctx, spec):
+        class Writer:
+            def on_new_request(self, req): pass
+            def on_request_finished(self, req): pass
+            def submit_store(self, job):
+                spec.file.write_bytes(ctx.kv_view.cast("B")[:len(job.keys)*4096])
+                spec.keys = job.keys
+            def get_finished_jobs(self): return [NS(job_id=1, success=True)]
+            def shutdown(self): pass
+        return Writer()
+""",
+    "tiering/manager.py": "from types import SimpleNamespace as TieringTransferJob\n",
+    "tiering/spec.py": """
+import os
+from pathlib import Path
+from types import SimpleNamespace as NS
+from .base import ParentManager
+from ..base import LookupResult as L
+from kvshadow_hint.agent_tier import AgentHints
+
+class TieringOffloadingSpec:
+    num_chunks = 1024
+    tokens_per_hash = 256
+    blocks_per_chunk = 1
+    kv_bytes_per_chunk = 4096
+    def __init__(self, cfg):
+        self.config = cfg
+        self.tier = cfg.extra_config["secondary_tiers"][-1]
+        self.file = Path(self.tier["directory"]).parent / "fixture.blocks"
+    def get_manager(self, offloading_parent):
+        return Manager(self)
+
+class Manager(ParentManager):
+    def __init__(self, spec):
+        self.spec = spec
+        args = dict(spec.tier)
+        del args["type"],args["module_path"]
+        self.hook = AgentHints(spec=spec, **args)
+        self.secondary_tiers = [self.hook]
+        self.primary_tier = self
+        self.landing = set()
+        self.view = None
+    def lookup(self, key, req):
+        if key not in self.spec.keys: return L.MISS
+        if self.view is not None: return L.HIT
+        return L.MISS if req.req_id == "before" else L.HIT_PENDING
+    def prepare_load(self, keys, req): return NS(chunk_ids=range(len(keys)))
+    def complete_load(self, keys, req): pass
+    def get_kv_memoryview(self): return self.view
+    def on_schedule_end(self, step):
+        if self.landing:
+            data = self.spec.file.read_bytes()
+            if os.getenv("KV_TEST_CORRUPT"): data = data[::-1]
+            self.view = memoryview(data)
+        self.hook.serve_external_requests(self)
+    def has_pending_work(self): return self.hook.has_pending_work()
+    def shutdown(self): self.hook.shutdown()
+""",
+}
