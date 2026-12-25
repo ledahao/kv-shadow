@@ -19,7 +19,8 @@ def evidence(root, key, submit, warm):
         if k == key
     ]
     expected = ["store", "early", "hit"] if warm else ["store", "demand"]
-    if [e for _, e in trace] != expected or trace[-1][0] < submit or trace[-2][0] >= submit:
+    if ([e for _, e in trace] != expected or not 0 <= trace[0][0] <= trace[-2][0] < submit
+            or trace[-1][0] < submit):
         raise RuntimeError("invalid restore order")
 
 

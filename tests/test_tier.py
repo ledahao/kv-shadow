@@ -58,3 +58,6 @@ class TestTier(unittest.TestCase):
             evidence(self.root, "key", 2, True)
         with self.assertRaises(RuntimeError):
             evidence(self.root, "key", 3, False)
+        p.write_text("2 store key\n1 early key\n4 hit key\n")
+        with self.assertRaises(RuntimeError):
+            evidence(self.root, "key", 3, True)

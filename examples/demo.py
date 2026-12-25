@@ -39,9 +39,18 @@ def evidence():
                 candidate=dict(arm, mode="prefetch", elapsed_s=.225, requests=[b]))
 
 
+def three_arm_evidence():
+    data = evidence()
+    cold = dict(data["baseline"]["requests"][0], cached_tokens=0, wall_ms=100, ttft_ms=45)
+    data["recompute"] = dict(data["baseline"], mode="recompute", elapsed_s=.2, requests=[cold])
+    return data
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["benefit"]:
         print(json.dumps(evidence()))
+    elif sys.argv[1:] == ["three-arm"]:
+        print(json.dumps(three_arm_evidence()))
     else:
         for item in events():
             print(json.dumps(item))

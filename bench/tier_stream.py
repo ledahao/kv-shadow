@@ -8,11 +8,12 @@ import os
 import random
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from statistics import median
 
-from bench.tier_gpu import evidence
 from bench import long_policy
+from bench.tier_gpu import evidence
 from kvshadow.blocks import chain, layout
 from kvshadow.tier import hint, path
 
@@ -38,7 +39,7 @@ def report(rows):
         stats = {}
         for key in ("ttft_ms", "prefill_ms", "two_turn_prefill_ms", "two_turn_active_ms"):
             x, y = ([r[arm][key] for r in rows] for arm in (a, b))
-            if not all(math.isfinite(n) and n > 0 for n in x + y):
+            if not all(type(n) in (int, float) and math.isfinite(n) and n > 0 for n in x + y):
                 raise ValueError("invalid metric")
             delta = [m - n for m, n in zip(x, y)]
             stats[key] = dict(
@@ -50,6 +51,29 @@ def report(rows):
             )
         result[a + "_to_" + b] = stats
     return result
+
+
+def validate_stream(data):
+    if data["protocol"] != "block-stream-v4" or type(data["tp"]) is not int or data["tp"] not in (1, 8):
+        raise ValueError("requires guarded stream result")
+    rows = data["rows"]
+    summary = report(rows)
+    expected = {(wait, target): 2 for wait in (500, 1500) for target in (288, 496, 512)}
+    if Counter((r["wait"], r["target"]) for r in rows) != expected:
+        raise ValueError("unexpected prefix and wait mix")
+    for row in rows:
+        if type(row["target"]) is not int or type(row["wait"]) is not int:
+            raise ValueError("invalid workload")
+        for arm in ("cold", "demand", "warm"):
+            m = row[arm]
+            if (type(m["input_tokens"]) is not int or type(m["cached"]) is not int
+                    or m["input_tokens"] != row["target"] + 4
+                    or m["cached"] != (0 if arm == "cold" else row["target"])):
+                raise ValueError("unpaired cache consumption")
+            if (m["two_turn_active_ms"] < m["ttft_ms"]
+                    or m["two_turn_prefill_ms"] < m["prefill_ms"]):
+                raise ValueError("inconsistent two-turn timing")
+    return summary
 
 
 def validate_outputs(pairs):

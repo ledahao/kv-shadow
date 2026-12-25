@@ -1,27 +1,18 @@
 """Offline check of a guarded block-stream-v4 result. No CUDA dependencies."""
 import json
 import sys
-from collections import Counter
 from pathlib import Path
 from statistics import median
 
-from bench.tier_stream import report
+from bench.tier_stream import validate_stream
+from kvshadow.wire import parse
 
 
 def evaluate(data):
-    if data["protocol"] != "block-stream-v4" or data["tp"] != 8:
+    if data["tp"] != 8:
         raise ValueError("requires TP8 guarded result")
+    summary = validate_stream(data)
     rows = data["rows"]
-    summary = report(rows)
-    if Counter(r["target"] for r in rows) != {288: 4, 496: 4, 512: 4}:
-        raise ValueError("unexpected prefix mix")
-    for row in rows:
-        for arm in ("cold", "demand", "warm"):
-            m = row[arm]
-            if m["input_tokens"] != row["target"] + 4 or m["cached"] != (
-                0 if arm == "cold" else row["target"]
-            ):
-                raise ValueError("unpaired cache consumption")
     by_wait = {}
     for wait in (500, 1500):
         group = [r for r in rows if r["wait"] == wait]
@@ -35,4 +26,4 @@ def evaluate(data):
 
 
 if __name__ == "__main__":
-    print(json.dumps(evaluate(json.loads(Path(sys.argv[1]).read_text())), allow_nan=False))
+    print(json.dumps(evaluate(parse(Path(sys.argv[1]).read_bytes())), allow_nan=False))

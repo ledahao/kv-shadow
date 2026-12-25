@@ -23,6 +23,115 @@ def distribution(values):
                 if len(values) >= 100 else None)
 
 
+def receipt(row, evidence, success, cached, earliest, end):
+    """Return (request time, consumed, resolved). Missing evidence is unknown."""
+    submit, ready, request = (evidence.get(k) for k in ("submit_ms", "ready_ms", "request_ms"))
+    for t in (submit, ready, request):
+        if t is not None:
+            validate(amount(t) <= end + .001)
+    if submit is not None:
+        validate((ready is None or submit <= ready) and (request is None or submit <= request))
+    if request is not None:
+        validate(request + .001 >= earliest and request + row["wall_ms"] <= end + .001)
+        earliest = max(earliest, request)
+    identity = evidence.get("input_digest")
+    validate(identity is None or identity == row["input_digest"])
+    tokens = evidence.get("tokens")
+    validate(tokens is None or (type(tokens) is int and 0 <= tokens <= row["input_tokens"]))
+    trusted = (success and evidence.get("source") == "engine" and identity is not None
+               and cached is not None and submit is not None and request is not None)
+    if evidence.get("consumed_ticket") is not None:
+        validate(trusted and evidence["consumed_ticket"] == evidence["ticket"]
+                 and evidence.get("pending_to_ready") is True and ready is not None
+                 and ready < request and tokens is not None and 0 < tokens <= cached)
+        return earliest, 1, 1
+    return earliest, 0, int(trusted and tokens == 0)
+
+
+def measure(arm, data, currency, slo, tickets):
+    """Index one serial window. Tickets cannot be reused in any arm."""
+    validate(arm["mode"] in ("recompute", "demand", "prefetch", "adaptive")
+             and arm["workload"] == data["workload"] and arm["generation"] == data["generation"]
+             and digest(arm["group"]))
+    rate = arm.get("group_hour")
+    if rate is not None:
+        amount(rate, True)
+        validate(currency)
+    seconds = amount(arm["elapsed_s"], True)
+    window_cost = arm.get("extra_cost")
+    if window_cost is not None:
+        amount(window_cost)
+        validate(currency)
+    series = arm["requests"]
+    validate(isinstance(series, list) and 0 < len(series) <= 4096)
+    indexed = {}
+    ttft, prefill, tpot = [], [], []
+    compliant = 0
+    prompts = outputs = consumed = dispatched = resolved = 0
+    earliest_start = 0
+    known = reused = covered = 0
+    for row in series:
+        key = row["pair"]
+        validate(digest(key) and key not in indexed and digest(row["input_digest"]))
+        indexed[key] = row
+        n, out = row["input_tokens"], row["output_tokens"]
+        validate(type(n) is int and 0 < n <= 10**7 and type(out) is int and 0 <= out <= 10**7)
+        wall = amount(row["wall_ms"], True)
+        cached = None
+        success = row["finish"] in ("stop", "length") and out > 0
+        if success:
+            validate(digest(row["output_digest"]))
+            first = amount(row["ttft_ms"], True)
+            decode = amount(row["decode_ms"])
+            validate(first + decode <= wall + .001 and wall > decode)
+            ttft.append(first)
+            prefill.append(wall - decode)
+            validate(out == 1 or decode > 0)
+            if out > 1 and decode > 0:
+                tpot.append(decode / (out - 1))
+                if slo and first <= slo["ttft_ms"] and tpot[-1] <= slo["tpot_ms"]:
+                    compliant += 1
+            prompts += n
+            outputs += out
+            cached = row.get("cached_tokens")
+            if cached is not None:
+                validate(type(cached) is int and 0 <= cached <= n)
+                validate(arm["mode"] != "recompute" or cached == 0)
+                known += 1
+                covered += n
+                reused += cached
+        evidence = row.get("prefetch")
+        if evidence is not None:
+            validate(arm["mode"] in ("prefetch", "adaptive") and digest(evidence["ticket"])
+                     and evidence["ticket"] not in tickets and evidence["submitted"] is True)
+            tickets.add(evidence["ticket"])
+            dispatched += 1
+            earliest_start, used, known_result = receipt(
+                row, evidence, success, cached, earliest_start, seconds * 1000)
+            consumed += used
+            resolved += known_result
+        # A serial arm must accommodate uninstrumented requests before,
+        # between and after every timestamped request in the given order.
+        earliest_start += wall
+    validate(earliest_start <= seconds * 1000 + .001 * len(series))
+    cost = economics(seconds, prompts, outputs, rate, currency)
+    if rate is not None and window_cost is not None and prompts + outputs:
+        cost["all_in_per_million"] = ratio(seconds * rate / 3600 + window_cost,
+                                           prompts + outputs, 1e6)
+    else:
+        cost["all_in_per_million"] = None
+    metrics = dict(mode=arm["mode"], requests=len(series), successful=len(ttft),
+                   success_pct=ratio(len(ttft), len(series)),
+                   slo_rps=ratio(compliant, seconds, 1) if slo and len(tpot) == len(ttft) else None,
+                   ttft_ms=distribution(ttft), tpot_ms=distribution(tpot),
+                   synchronous_prefill_ms=sum(prefill),
+                   cache_coverage_pct=ratio(known, len(ttft)), token_hit_pct=ratio(reused, covered),
+                   submitted=dispatched, consumed=consumed, resolved=resolved,
+                   unresolved=dispatched - resolved, resolution_pct=ratio(resolved, dispatched),
+                   consumption_pct=ratio(consumed, resolved), cost=cost)
+    return metrics, indexed
+
+
 def report(data):
     # Each window is a whole replica group, including idle and failed work.
     # Timed per-request pairs are a separate measure of foreground service.
@@ -36,138 +145,86 @@ def report(data):
     if slo is not None:
         amount(slo["ttft_ms"], True)
         amount(slo["tpot_ms"], True)
+    triple = "recompute" in data
+    if triple:
+        validate(data["recompute"]["mode"] == "recompute" and data["baseline"]["mode"] == "demand"
+                 and data["candidate"]["mode"] in ("prefetch", "adaptive"))
     arms, rows, tickets = {}, {}, set()
-    for name in ("baseline", "candidate"):
+    names = ("recompute", "baseline", "candidate") if triple else ("baseline", "candidate")
+    for name in names:
         arm = data[name]
-        validate(arm["mode"] in ("recompute", "demand", "prefetch", "adaptive")
-                 and arm["workload"] == data["workload"] and arm["generation"] == data["generation"]
-                 and digest(arm["group"]))
-        rate = arm.get("group_hour")
-        if rate is not None:
-            amount(rate, True)
-            validate(currency)
-        seconds = amount(arm["elapsed_s"], True)
-        window_cost = arm.get("extra_cost")
-        if window_cost is not None:
-            amount(window_cost)
-            validate(currency)
-        series = arm["requests"]
-        validate(isinstance(series, list) and 0 < len(series) <= 4096)
-        indexed = {}
-        ttft, prefill, tpot = [], [], []
-        compliant = 0
-        prompts = outputs = consumed = dispatched = resolved = 0
-        earliest_start = 0
-        known = reused = covered = 0
-        for row in series:
-            key = row["pair"]
-            validate(digest(key) and key not in indexed and digest(row["input_digest"]))
-            indexed[key] = row
-            n, out = row["input_tokens"], row["output_tokens"]
-            validate(type(n) is int and 0 < n <= 10**7 and type(out) is int and 0 <= out <= 10**7)
-            wall = amount(row["wall_ms"], True)
-            cached = None
-            success = row["finish"] in ("stop", "length") and out > 0
-            if success:
-                validate(digest(row["output_digest"]))
-                first = amount(row["ttft_ms"], True)
-                decode = amount(row["decode_ms"])
-                validate(first + decode <= wall + .001 and wall > decode)
-                ttft.append(first)
-                prefill.append(wall - decode)
-                validate(out == 1 or decode > 0)
-                if out > 1 and decode > 0:
-                    tpot.append(decode / (out - 1))
-                    if slo and first <= slo["ttft_ms"] and tpot[-1] <= slo["tpot_ms"]:
-                        compliant += 1
-                prompts += n
-                outputs += out
-                cached = row.get("cached_tokens")
-                if cached is not None:
-                    validate(type(cached) is int and 0 <= cached <= n)
-                    known += 1
-                    covered += n
-                    reused += cached
-            evidence = row.get("prefetch")
-            if evidence is not None:
-                validate(arm["mode"] in ("prefetch", "adaptive") and digest(evidence["ticket"])
-                         and evidence["ticket"] not in tickets and evidence["submitted"] is True)
-                tickets.add(evidence["ticket"])
-                dispatched += 1
-                if evidence.get("consumed_ticket") is not None:
-                    validate(success and evidence["consumed_ticket"] == evidence["ticket"]
-                             and evidence["source"] == "engine"
-                             and evidence["pending_to_ready"] is True
-                             and amount(evidence["submit_ms"]) <= amount(evidence["ready_ms"])
-                             < amount(evidence["request_ms"])
-                             and evidence["request_ms"] + wall <= seconds * 1000 + .001
-                             and evidence["request_ms"] + .001 >= earliest_start
-                             and type(evidence["tokens"]) is int
-                             and cached is not None and 0 < evidence["tokens"] <= cached
-                             and evidence["input_digest"] == row["input_digest"])
-                    earliest_start = max(earliest_start, evidence["request_ms"])
-                    consumed += 1
-                    resolved += 1
-                elif (evidence.get("source") == "engine" and type(evidence.get("tokens")) is int
-                      and evidence["tokens"] == 0):
-                    resolved += 1
-            # A serial arm must accommodate uninstrumented requests before,
-            # between and after every timestamped request in the given order.
-            earliest_start += wall
-        validate(earliest_start <= seconds * 1000 + .001 * len(series))
-        cost = economics(seconds, prompts, outputs, rate, currency)
-        if rate is not None and window_cost is not None and prompts + outputs:
-            cost["all_in_per_million"] = ratio(seconds * rate / 3600 + window_cost,
-                                               prompts + outputs, 1e6)
-        else:
-            cost["all_in_per_million"] = None
-        arms[name] = dict(mode=arm["mode"], requests=len(series), successful=len(ttft),
-                          success_pct=ratio(len(ttft), len(series)),
-                          slo_rps=ratio(compliant, seconds, 1) if slo and len(tpot) == len(ttft) else None,
-                          ttft_ms=distribution(ttft), tpot_ms=distribution(tpot),
-                          synchronous_prefill_ms=sum(prefill),
-                          cache_coverage_pct=ratio(known, len(ttft)), token_hit_pct=ratio(reused, covered),
-                          submitted=dispatched, consumed=consumed, resolved=resolved,
-                          consumption_pct=ratio(consumed, resolved), cost=cost)
-        rows[name] = indexed
-    a, b = arms.values()
-    left, right = rows.values()
+        arms[name], rows[name] = measure(arm, data, currency, slo, tickets)
+    # Validate all arms together. A third arm with different outputs or missing
+    # cache evidence must never leave a favorable comparison in the report.
+    left = rows["baseline"]
+    others = [v for k, v in rows.items() if k != "baseline"]
     reason = None
-    if data["baseline"]["group"] != data["candidate"]["group"]:
+    if any(data[k]["group"] != data["baseline"]["group"] for k in arms):
         reason = "different_replica_group"
-    elif list(left) != list(right) or any(
-        left[k]["input_digest"] != right[k]["input_digest"]
-        or left[k]["input_tokens"] != right[k]["input_tokens"] for k in left
-    ):
+    elif any(list(left) != list(right) or any(
+            left[k]["input_digest"] != right[k]["input_digest"]
+            or left[k]["input_tokens"] != right[k]["input_tokens"] for k in left)
+            for right in others):
         reason = "unpaired_workload"
     elif any(v["successful"] != v["requests"] for v in arms.values()):
         reason = "failed_requests"
     elif any(any(left[k][f] != right[k][f] for f in ("output_digest", "output_tokens", "finish"))
-             for k in left):
+             for right in others for k in left):
         reason = "output_mismatch"
-    elif a["mode"] == b["mode"]:
+    elif arms["baseline"]["mode"] == arms["candidate"]["mode"]:
         reason = "same_mode"
+    elif any(v["cache_coverage_pct"] != 100 for v in arms.values()
+             if triple or v["mode"] == "recompute"):
+        reason = "missing_cache_evidence"
     paired = reason is None
+    result = dict(schema="kv-shadow.benefit.v2" if triple else "kv-shadow.benefit.v1",
+                  source=source, arms=arms, generation=data["generation"], workload=data["workload"],
+                  slo=slo, paired=paired, excluded_reason=reason)
+
+    def compare(x, y):
+        return comparison(data[x], data[y], arms[x], arms[y], rows[x], rows[y], paired, source)
+
+    incremental = compare("baseline", "candidate")
+    if not triple:
+        return dict(result, **incremental)
+    overall = compare("recompute", "candidate")
+    result["comparisons"] = dict(recompute_to_demand=compare("recompute", "baseline"),
+                                 demand_to_candidate=incremental, recompute_to_candidate=overall)
+
+    def beats_both(key):
+        values = [c[key] for c in (incremental, overall)]
+        return None if None in values else min(values) > 0
+
+    result["candidate_beats_both"] = dict(
+        median_ttft=all(c["paired_ttft_delta_ms"]["median"] > 0
+                        for c in (incremental, overall)) if paired else None,
+        effective_prefill=beats_both("effective_prefill_saving_pct"),
+        cost=beats_both("cost_saving_pct") if incremental["same_rate"] and overall["same_rate"] else None)
+    return result
+
+
+def comparison(control, variant, a, b, left, right, paired, source):
     # Paired arms have equal successful token counts. Compare unrounded
     # window costs to preserve very small differences.
     def total(arm):
         if arm.get("group_hour") is not None and arm.get("extra_cost") is not None:
             return arm["elapsed_s"] * arm["group_hour"] / 3600 + arm["extra_cost"]
 
-    base, alt = total(data["baseline"]), total(data["candidate"])
-    same_rate = data["baseline"].get("group_hour") == data["candidate"].get("group_hour")
+    base, alt = total(control), total(variant)
+    rates = control.get("group_hour"), variant.get("group_hour")
+    same_rate = None if None in rates else rates[0] == rates[1]
+    priced = paired and base is not None and alt is not None
     saved = None
-    if paired and same_rate:
+    if paired and (same_rate or rates == (None, None)):
         saved = ratio(a["synchronous_prefill_ms"] - b["synchronous_prefill_ms"],
                       a["synchronous_prefill_ms"])
-    return dict(schema="kv-shadow.benefit.v1", source=source, arms=arms,
-                generation=data["generation"], workload=data["workload"], slo=slo,
-                paired=paired, excluded_reason=reason,
+    return dict(same_rate=same_rate,
                 paired_ttft_delta_ms=summarize(
                     [left[k]["ttft_ms"] - right[k]["ttft_ms"] for k in left]) if paired else None,
                 effective_prefill_saving_pct=saved,
-                cost_saving_pct=ratio(base - alt, base)
-                if paired and base is not None and alt is not None else None,
+                cost_saving_pct=ratio(base - alt, base) if priced else None,
+                cost_saved_per_million=ratio(base - alt, a["cost"]["effective_tokens"], 1e6)
+                if priced else None,
                 prefetch_attributable=paired and a["mode"] == "demand" and b["mode"] == "prefetch"
                 and b["consumed"] == b["requests"] and source != "synthetic"
                 and all(left[k].get("cached_tokens") == right[k]["cached_tokens"] for k in left))

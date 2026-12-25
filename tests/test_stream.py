@@ -59,6 +59,16 @@ class Stream(unittest.TestCase):
         result = evaluate(data)
         self.assertEqual(result["prefetch_paired_ms"][500]["ttft_ms"], 10)
         self.assertIsNone(result["net_cost_saved"])
+        rows[0]["wait"], rows[1]["wait"] = 1500, 500
+        with self.assertRaisesRegex(ValueError, "prefix and wait"):
+            evaluate(data)
+        rows[0]["wait"], rows[1]["wait"] = 500, 1500
+        for field, value in (("cached", False), ("ttft_ms", True), ("two_turn_prefill_ms", 1)):
+            original = rows[0]["cold"][field]
+            rows[0]["cold"][field] = value
+            with self.assertRaises(ValueError):
+                evaluate(data)
+            rows[0]["cold"][field] = original
         rows[0]["warm"]["cached"] = 0
         with self.assertRaises(ValueError):
             evaluate(data)

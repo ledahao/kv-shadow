@@ -1,10 +1,100 @@
+import json
+import subprocess
+import sys
 import unittest
+from pathlib import Path
 
-from examples.demo import evidence
+from examples.demo import evidence, three_arm_evidence
 from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_three_arm_net_can_lose_despite_incremental_win(self):
+        case = three_arm_evidence()
+        result = report(case)
+        self.assertEqual(result["schema"], "kv-shadow.benefit.v2")
+        self.assertEqual(result["candidate_beats_both"],
+                         dict(median_ttft=False, effective_prefill=False, cost=False))
+        comp = result["comparisons"]
+        self.assertEqual(comp["recompute_to_candidate"]["cost_saving_pct"], -12.5)
+        self.assertEqual(comp["recompute_to_demand"]["cost_saving_pct"], -25)
+        inc = comp["demand_to_candidate"]
+        self.assertEqual(inc["cost_saving_pct"], 10)
+        self.assertAlmostEqual(inc["cost_saved_per_million"], 250 / 520, places=6)
+        self.assertFalse(inc["prefetch_attributable"])
+        case["source"] = "isolated"
+        case["recompute"].update(elapsed_s=.3)
+        case["recompute"]["requests"][0].update(wall_ms=180, ttft_ms=110)
+        result = report(case)
+        self.assertTrue(all(result["candidate_beats_both"].values()))
+        self.assertTrue(result["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+        self.assertFalse(result["comparisons"]["recompute_to_candidate"]["prefetch_attributable"])
+        case["candidate"]["mode"] = "adaptive"
+        self.assertFalse(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+
+    def test_three_arm_cost_and_pair_gates(self):
+        for field, value in (("group_hour", 37), ("extra_cost", None)):
+            case = three_arm_evidence()
+            case["recompute"][field] = value
+            self.assertIsNone(report(case)["candidate_beats_both"]["cost"])
+        for field, value in (("output_digest", "2"*64), ("cached_tokens", None), ("pair", "a"*64)):
+            case = three_arm_evidence()
+            case["source"] = "business"
+            case["recompute"]["requests"][0][field] = value
+            result = report(case)
+            self.assertFalse(result["paired"])
+            self.assertTrue(all(x is None for x in result["candidate_beats_both"].values()))
+            for comp in result["comparisons"].values():
+                self.assertFalse(comp["prefetch_attributable"])
+                self.assertIsNone(comp["cost_saved_per_million"])
+                self.assertIsNone(comp["paired_ttft_delta_ms"])
+        case = evidence()
+        case["baseline"]["mode"] = "recompute"
+        with self.assertRaises(ValueError):
+            report(case)
+        case = three_arm_evidence()
+        case["recompute"]["mode"] = "demand"
+        with self.assertRaises(ValueError):
+            report(case)
+
+    def test_negative_feedback_requires_identity_window_and_engine(self):
+        case = evidence()
+        row = case["candidate"]["requests"][0]
+        p = row["prefetch"]
+        del p["consumed_ticket"]
+        p.update(tokens=0)
+
+        def arm():
+            return report(case)["arms"]["candidate"]
+
+        self.assertEqual(arm()["resolution_pct"], 100)
+        self.assertEqual(arm()["consumption_pct"], 0)
+        for obj, field in ((p, "source"), (p, "input_digest"), (p, "request_ms"),
+                           (p, "submit_ms"), (row, "cached_tokens")):
+            val = obj.pop(field)
+            self.assertEqual(arm()["unresolved"], 1)
+            self.assertIsNone(arm()["consumption_pct"])
+            obj[field] = val
+        for field, value in (("input_digest", "a"*64), ("request_ms", 5000),
+                             ("submit_ms", 101), ("ready_ms", 1), ("tokens", False)):
+            val = p[field]
+            p[field] = value
+            with self.assertRaises(ValueError):
+                report(case)
+            p[field] = val
+        row["finish"] = "cancelled"
+        self.assertEqual(arm()["resolved"], 0)
+
+    def test_cli_rejects_ambiguous_evidence(self):
+        raw = json.dumps(evidence())
+        for changed in (raw.replace('"tokens": 480', '"tokens": 0, "tokens": 480'),
+                        raw[:-1] + ', "unused": 1e500}'):
+            proc = subprocess.run([sys.executable, "-B", "manage.py", "benefit"],
+                                  input=changed, text=True, capture_output=True,
+                                  cwd=Path(__file__).resolve().parents[1])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(json.loads(proc.stdout)["ok"])
+
     def test_prefill_and_window_differ(self):
         case = evidence()
         result = report(case)

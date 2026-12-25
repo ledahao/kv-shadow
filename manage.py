@@ -18,7 +18,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -915,9 +915,10 @@ def run_foreground(args):
         print(json.dumps(result, allow_nan=False))
     else:
         from kvshadow.benefit import report
+        from kvshadow.wire import parse
         raw = sys.stdin.buffer.read((4 << 20) + 1)
         require(len(raw) <= 4 << 20, "oversize evidence")
-        print(json.dumps(report(json.loads(raw)), allow_nan=False))
+        print(json.dumps(report(parse(raw)), allow_nan=False))
     sys.stdout.flush()
 
 

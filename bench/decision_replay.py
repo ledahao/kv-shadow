@@ -4,25 +4,19 @@ import sys
 from pathlib import Path
 from statistics import median
 
-from bench.tier_stream import report
+from bench.tier_stream import validate_stream
 from kvshadow.decision import choose
+from kvshadow.wire import parse
 
 
 def replay(data):
-    if data["protocol"] != "block-stream-v4" or data["tp"] not in (1,8):
-        raise ValueError("incompatible trial")
+    validate_stream(data)
     rows = data["rows"]
-    report(rows)
     history = {}
     test = []
     for i,row in enumerate(rows):
         n = row["target"]
         cold, demand, warm = (row[a] for a in ("cold","demand","warm"))
-        if n not in (288,496,512) or any(
-            arm["input_tokens"] != n+4 or arm["cached"] != cached
-            for arm,cached in ((cold,0),(demand,n),(warm,n))
-        ):
-            raise ValueError("unpaired")
         if i < 6:
             history.setdefault(n,[]).append([arm["ttft_ms"] for arm in (cold,demand,warm)])
             continue
@@ -42,4 +36,4 @@ def replay(data):
 
 
 if __name__=="__main__":
-    print(json.dumps(replay(json.loads(Path(sys.argv[1]).read_text())),allow_nan=False))
+    print(json.dumps(replay(parse(Path(sys.argv[1]).read_bytes())),allow_nan=False))
