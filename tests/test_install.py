@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
 ASSET = REPO / "examples/nexus-asset.example.json.in"
@@ -222,13 +223,16 @@ else:
 
         with HTTPServer(("127.0.0.1", 0), Handler) as http:
             self.call("install", "--port", http.server_port, "--native", "off")
+            snapshot = self.root / f"run/live-{http.server_port}.json"
             self.assertFalse(seen)
             thread = threading.Thread(target=http.handle_request, daemon=True)
             thread.start()
             self.call("sample")
             thread.join(timeout=3)
             self.assertEqual(seen, ["/metrics"])
+            self.assertEqual(json.loads(snapshot.read_text())["status"], "observed")
         self.call("sample", fail=True)
+        self.assertEqual(json.loads(snapshot.read_text())["status"], "unavailable")
         self.call("unstall")
         self.assertEqual(list(self.home.iterdir()), [])
 
@@ -247,6 +251,42 @@ else:
         self.call("uninstall", fail=True)
         self.root.unlink()
         self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_interpreter_probe_rejects_noop_and_falls_back_offline(self):
+        stub = self.home / "python-stub"
+        stub.write_text("#!/bin/sh\necho unavailable\nexit 0\n")
+        stub.chmod(0o700)
+        self.env.update(KV_SHADOW_PYTHON=str(stub))
+        (self.home / "python3").symlink_to(sys.executable)
+        self.env["PATH"] = str(self.home) + ":" + self.env["PATH"]
+        result = self.call("install", "--native", "off", "--log", LOG)
+        self.assertFalse(result["private_runtime"])
+        self.assertTrue(self.call("sample", installed=True)["sampled"])
+        self.call("unstall")
+        self.assertTrue(stub.exists())
+
+    def test_local_interpreter_removed_after_install(self):
+        original = self.home / "python-ephemeral"
+        original.symlink_to(sys.executable)
+        self.env["KV_SHADOW_PYTHON"] = str(original)
+        self.call("install", "--native", "off", "--log", LOG)
+        stored = self.root / "interpreter"
+        self.assertEqual(stored.read_text().strip(), str(original))
+        original.unlink()
+        self.env["KV_SHADOW_PYTHON"] = sys.executable
+        self.assertTrue(self.call("doctor", installed=True)["installed"])
+        self.assertTrue(self.call("sample", installed=True)["sampled"])
+        self.assertEqual(stored.read_text().strip(), str(original))
+        self.call("uninstall")
+
+    def test_empty_interpreter_record_still_reports_inventory_error(self):
+        self.call("install", "--native", "off")
+        path = self.root / "interpreter"
+        old = path.read_bytes()
+        path.write_bytes(b"")
+        self.assertIn("interpreter", self.call("uninstall", installed=True, fail=True)["error"])
+        path.write_bytes(old)
+        self.call("uninstall", installed=True)
 
     def test_runtime_archive_rejected_before_unpack(self):
         archive = self.home / "not-python.tgz"
@@ -283,6 +323,76 @@ else:
         replaced.unlink()
         self.call("uninstall")
         self.assertEqual((self.home / "notes").read_text(), "user edit")
+
+    def test_failed_sample_does_not_adopt_a_foreign_report(self):
+        import manage
+
+        self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
+        d = manage.metadata(self.root)
+        output = self.root / "run/feed.json"
+
+        def fail(*_):
+            output.write_text("operator notes")
+            raise OSError("interrupted poll")
+
+        with patch.object(manage, "run_module", side_effect=fail):
+            with self.assertRaisesRegex(OSError, "interrupted poll"):
+                manage.sample(self.root, d)
+        self.assertNotIn(output.name, manage.read_receipts(self.root, d))
+        self.call("uninstall", "--dry-run", fail=True)
+        self.assertEqual(output.read_text(), "operator notes")
+        output.unlink()
+        self.call("sample")
+        self.call("uninstall")
+
+    def test_inflight_edits_survive_collection_and_uninstall(self):
+        import manage
+
+        self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
+        d = manage.metadata(self.root)
+        run = self.root / "run"
+        real = manage.run_module
+        for name in ("feed.json", "summary.md"):
+            output = run / name
+
+            def collect(*args):
+                real(*args)
+                output.write_text("external edit")
+
+            with self.subTest(name=name), patch.object(manage, "run_module", side_effect=collect):
+                with self.assertRaisesRegex(ValueError, "changed during sample"):
+                    manage.sample(self.root, d)
+                self.assertEqual(output.read_text(), "external edit")
+                self.call("uninstall", fail=True)
+                output.unlink()
+                self.call("sample")
+        self.assertFalse(list(run.glob(".kv-poll-*")))
+        self.call("unstall")
+
+    def test_database_swap_does_not_publish_or_reassign_ownership(self):
+        import manage
+
+        self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
+        self.call("sample")
+        d = manage.metadata(self.root)
+        run = self.root / "run"
+        original = manage.read_receipts(self.root, d)
+        real = manage.run_module
+
+        def swap(*args):
+            real(*args)
+            (run / "shadow.db").rename(self.home / "saved.db")
+            (run / "shadow.db").write_bytes(b"operator data")
+
+        with patch.object(manage, "run_module", side_effect=swap):
+            with self.assertRaisesRegex(ValueError, "database changed"):
+                manage.sample(self.root, d)
+        self.assertEqual(manage.read_receipts(self.root, d), original)
+        self.assertEqual(manage.output_stamp(run / "feed.json"), original["feed.json"])
+        self.call("uninstall", fail=True)
+        self.assertEqual((run / "shadow.db").read_bytes(), b"operator data")
+        (run / "shadow.db").rename(self.home / "notes")
+        self.call("uninstall")
 
     def test_archive_inventory_and_manifest(self):
         import tarfile

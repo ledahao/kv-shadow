@@ -1,15 +1,15 @@
-# KV Shadow 1.3.1 安装与卸载
+# KV Shadow 1.3.2 安装与卸载
 
 从发布包或项目根目录执行。安装和卸载均由部署者发起，不需要管理员权限。每个实例占用一个新的私有目录，默认是 `$HOME/.kv-shadow`。不同模型或租户使用不同目录。请使用运行该实例的同一个用户操作。
 
 ## 快速开始
 
-发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.3.1.tar.gz.sha256`。
+发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.3.2.tar.gz.sha256`。
 
 ```sh
-sha256sum -c kv-shadow-1.3.1.tar.gz.sha256
-tar -xzf kv-shadow-1.3.1.tar.gz
-cd kv-shadow-1.3.1
+sha256sum -c kv-shadow-1.3.2.tar.gz.sha256
+tar -xzf kv-shadow-1.3.2.tar.gz
+cd kv-shadow-1.3.2
 ./kv-shadow install --dry-run
 ./install.sh
 "$HOME/.kv-shadow/kv-shadow" doctor
@@ -113,6 +113,7 @@ cat "$HOME/kv-spark/run/summary.md"
 ## 依赖与断网安装
 
 - 入口使用 POSIX sh 和常见系统文件工具。先检查 Python 3.11+、SQLite JSON、SSL、ctypes、文件锁。优先使用兼容的本机环境，也可显式给 `KV_SHADOW_PYTHON` 传入可执行路径。独立分析工具只依赖标准库，运行时隔离 PYTHONPATH 和用户 site-packages。
+- 1.3.2 的解释器探测要求程序成功退出并返回预期标记。探测不读取请求管道，也不把探测消息混入命令的 JSON 输出。安装时选择的外部 Python 移走后，入口会依次尝试其他可用的本机解释器。`doctor` 和 `sample` 的子进程沿用本次检查通过的解释器，不改写安装清单。已安装的私有 Python 仍需通过原有完整性检查。
 - 无可用解释器时，通过 curl 或 wget 获取 Astral Python Build Standalone 3.12.13，先校验内置 SHA-256 再用 tar 解包。摘要按 uv 0.11.7 元数据固定。下载渠道为 releases.astral.sh 和 GitHub 官方发行页。支持 Linux glibc 与 macOS 的 x86_64、arm64。需要 sha256sum 或 shasum。临时目录和目标文件系统应允许执行。不会执行远程安装脚本或调用系统包管理器。
 - 断网可设置 `KV_SHADOW_OFFLINE=1`。有合适 Python 时无需下载。也可给 `KV_SHADOW_RUNTIME_ARCHIVE` 设置对应平台的绝对归档路径，安装时强制使用此私有解释器。文件名为 `cpython-3.12.13+20260414-<target>-install_only_stripped.tar.gz`，target 取 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-apple-darwin` 或 `aarch64-apple-darwin`。归档也可按该名称放到解压包的启动脚本旁。校验失败终止安装。
 - `--native` 只控制可选本地编译。默认 `--native auto` 仅在 Linux 的 arena 模式尝试使用 C++17、C11 编译器和 libcrypto.so.3 构建前缀索引与读取器。缺少可选依赖时自动使用 Python 实现，返回 native 数组列出实际构建项。可选 `--native off` 或 `--native required`，后者要求两项均成功。安装器不会接管系统编译工具链。原生校验以目标机器实际加载和存储自检为准。
@@ -139,9 +140,13 @@ cat "$HOME/kv-spark/run/summary.md"
 
 ### 保护报告和缓存
 
-1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.3.1，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
+1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.3.2，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
 
 1.0.1 每次采集后原子更新 `.kv-shadow-outputs.json`，记录本实例生成的报告身份、时间戳、大小和 SHA-256。SQLite 采样库只记录文件身份、大小和时间戳，避免每次扫描全库。采集和卸载前会拒绝未经登记的同名文件、已编辑或被替换的报告，临时文件也不能冒充输出。请把需要保留的编辑稿移出该目录，再执行 `sample` 重建报告。回读期间不可修改或替换安装目录内容。突然中断导致记录未更新时，先备份并检查冲突文件。
+
+1.3.2 的 `sample` 使用实例自带命令。每轮先在 `run/.kv-poll-*` 中生成本轮报告，再核对目标文件身份、时间戳和内容，逐文件发布，最后更新 Nexus 的 `feed.json`。新文件通过同一文件系统的硬链接排他发布。采样中途出现的同名文件、被替换的数据库和外部编辑会阻止相应发布，失败路径不会按文件名补登记归属。vLLM 端点不可用时仍发布 `unavailable` 快照，命令返回失败，不沿用旧的计费窗口。
+
+SQLite 库就地增量更新，不逐次复制或计算全库摘要。数据库游标可能在报告发布失败前已前进。多文件发布不保证整批原子性，调用方要同时核对退出码和结果时间。仅在支持硬链接的本地私有目录使用。请勿并发编辑运行目录，尤其不要在采样期间写入数据库、替换目录或修改临时文件。异常退出后残留物需先核对身份再处理。
 
 仅旧版 arena 预建专有的索引和 I/O 日志，按设备号和 inode 验证身份。缓存的实际内容由引擎持续更新，不对整个缓存盘做摘要。写锁仍在使用或 SQLite 存在 WAL、SHM、回滚日志时，卸载及预演都会拒绝操作。先确认引擎已正常关闭并处理数据库恢复，不要强制删除这些文件。启用 systemd 的实例在卸载预演时也会核对所有单元链接。
 

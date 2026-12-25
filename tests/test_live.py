@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 
@@ -7,6 +8,85 @@ from kvshadow.live import interval, parse
 
 
 class Live(unittest.TestCase):
+    def test_reset_or_churn_hidden_by_aggregation(self):
+        def sample(n, m, stamp, second="e2", reorder=False):
+            lines = []
+            for engine, count in (("e1", n), (second, m)):
+                labels = [f'engine="{engine}"', 'model_name="m"']
+                if reorder:
+                    labels.reverse()
+                lines.append("vllm:prefix_cache_queries_total{" + ",".join(labels) + "} " + str(count))
+            return dict(parse("\n".join(lines)), at=stamp)
+
+        previous = sample(100, 100, 10)
+        self.assertIsNone(interval(previous, sample(1, 230, 30)))
+        self.assertIsNone(interval(previous, sample(120, 120, 30, second="e3")))
+        self.assertIsNotNone(interval(previous, sample(120, 120, 30, reorder=True)))
+        with self.assertRaises(ValueError):
+            sample(100, 120, 30, second="e1")
+
+    def test_inconsistent_hits_and_label_suffixes(self):
+        def sample(n, hit, stamp):
+            text = (f'vllm:prefix_cache_queries_total{{model_name="m"}} {n}\n'
+                    f'vllm:prefix_cache_hits_total{{model_name="m"}} {hit}\n'
+                    f'vllm:request_success_total{{model_name="m",other_finished_reason="stop"}} {n}\n'
+                    f'vllm:prompt_tokens_cached_by_source_total{{model_name="m",other_source="disk"}} {n}')
+            return dict(parse(text), at=stamp)
+
+        first = sample(100, 5, 10)
+        self.assertNotIn("ok", first["counters"])
+        self.assertNotIn("disk", first["counters"])
+        self.assertIsNone(interval(first, sample(110, 16, 30)))
+
+    def test_partial_hit_counters_do_not_imply_zero(self):
+        def sample(value, at):
+            lines = [f'vllm:prefix_cache_queries_total{{engine="{i}",model_name="m"}} {value}'
+                     for i in (1, 2)]
+            lines.append(f'vllm:prefix_cache_hits_total{{engine="1",model_name="m"}} {value}')
+            return dict(parse("\n".join(lines)), at=at)
+
+        delta = interval(sample(10, 10), sample(20, 30))
+        self.assertNotIn("prefix_hit_pct", delta)
+        self.assertEqual(delta["counts"]["prefix_cache_queries_total"], 20)
+
+    def test_cost_requires_per_engine_reconciliation(self):
+        def sample(stamp, a, b):
+            rows = []
+            for engine, (n, successes) in (("e1", a), ("e2", b)):
+                values = dict(prefix_cache_queries_total=10*n, request_prompt_tokens_sum=10*n,
+                              request_prompt_tokens_count=n, request_generation_tokens_count=n,
+                              request_generation_tokens_sum=3*n, request_success_total=successes)
+                for metric, value in values.items():
+                    labels = f'engine="{engine}",model_name="m"'
+                    if metric == "request_success_total":
+                        labels += ',finished_reason="stop"'
+                    rows.append(f"vllm:{metric}{{{labels}}} {value}")
+            return dict(parse("\n".join(rows)), at=stamp)
+
+        start = sample(10, (10, 10), (10, 10))
+        mismatch = sample(30, (11, 12), (12, 11))
+        self.assertNotIn("cost", interval(start, mismatch, 20, "CNY"))
+        ok = interval(start, sample(30, (11, 11), (12, 12)), 20, "CNY")
+        self.assertEqual(ok["cost"]["effective_tokens"], 39)
+
+    def test_series_bounds_and_private_labels(self):
+        common = 'vllm:prefix_cache_queries_total{model_name="m",engine="sensitive-value"} 9'
+        self.assertNotIn("sensitive-value", json.dumps(parse(common)))
+        with patch("kvshadow.live.MAX_SERIES", 1), self.assertRaises(ValueError):
+            parse(common + "\n" + common.replace("sensitive-value", "other"))
+        for bad in ('model_name="m",model_name="n"', 'model_name="m",bad'):
+            with self.assertRaises(ValueError):
+                parse(f'vllm:prefix_cache_queries_total{{{bad}}} 9')
+
+    def test_old_baseline_rewarms_and_serialized_samples_round_trip(self):
+        raw = r'vllm:prefix_cache_queries_total{model_name="m",engine="a,b=\"x\""} 5 1234'
+        baseline = dict(parse(raw), at=10)
+        current = dict(parse(raw.replace(" 5 ", " 9 ")), at=30)
+        prior = json.loads(json.dumps(baseline))
+        self.assertEqual(interval(prior, current)["counts"]["prefix_cache_queries_total"], 4)
+        del prior["series"]
+        self.assertIsNone(interval(prior, current))
+
     def test_live(self):
         def sample(n):
             counters = dict(prefix_cache_queries_total=10, prefix_cache_hits_total=4,

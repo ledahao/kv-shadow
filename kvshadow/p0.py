@@ -158,6 +158,7 @@ def main():
     p.add_argument("--fleet", type=Path)
     p.add_argument("--index", type=Path)
     p.add_argument("--out", type=Path, default=Path("run/p0"))
+    p.add_argument("--state-dir", type=Path, help="keep incremental SQLite state outside reports")
     a = p.parse_args()
     if a.meter and not a.log:
         p.error("--meter requires --log")
@@ -178,7 +179,8 @@ def main():
     if a.log:
         try:
             data.update(
-                collect(a.log, a.out, a.table, a.target, a.step, a.group_hour, a.currency, a.meter)
+                collect(a.log, a.state_dir or a.out, a.table, a.target, a.step,
+                        a.group_hour, a.currency, a.meter)
             )
         except (OSError, ValueError, sqlite3.Error, StopIteration) as exc:
             data["log_error"] = type(exc).__name__

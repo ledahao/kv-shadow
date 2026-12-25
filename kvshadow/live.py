@@ -1,5 +1,6 @@
 """Read-only, single-model vLLM Prometheus intervals. Never request inference."""
 import argparse
+import hashlib
 import http.client
 import json
 import math
@@ -16,54 +17,111 @@ KEYS = {"prefix_cache_queries_total", "prefix_cache_hits_total",
         "request_prompt_tokens_count", "request_generation_tokens_count",
         "request_prefill_time_seconds_sum", "request_prefill_time_seconds_count",
         "time_to_first_token_seconds_sum", "time_to_first_token_seconds_count"}
+TRACKED = KEYS | {"prompt_tokens_cached_by_source_total", "request_success_total"}
+BILLING = {"ok", "other", "request_prompt_tokens_count", "request_generation_tokens_count",
+           "request_prompt_tokens_sum", "request_generation_tokens_sum"}
+LABEL = re.compile(r'\s*([a-zA-Z_]\w*)\s*=\s*"((?:[^"\\]|\\["\\n])*)"\s*(?:,|$)')
+MAX_SERIES = 2048
+
+
+def parse_labels(text):
+    labels = {}
+    pos = 0
+    while pos < len(text):
+        match = LABEL.match(text, pos)
+        if not match or match[1] in labels:
+            raise ValueError("invalid metric labels")
+        labels[match[1]] = json.loads('"' + match[2] + '"')
+        pos = match.end()
+    return labels
+
+
+def fingerprint(values):
+    encoded = json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def parse(text):
     models = set()
     data = {}
+    series = {}
     for line in text.splitlines():
-        m = re.fullmatch(r'vllm:(\w+)\{(.*)\}\s+(\S+)', line)
+        metric = re.match(r'vllm:(\w+)', line)
+        if not metric or metric[1] not in TRACKED:
+            continue
+        if len(line) > 16384:
+            raise ValueError("oversize metric sample")
+        m = re.fullmatch(r'vllm:(\w+)\{(.*)\}\s+(\S+)(?:\s+-?\d+)?\s*', line)
         if not m:
-            continue
-        key, labels, value = m.groups()
+            raise ValueError("invalid metric sample")
+        key, raw, value = m.groups()
+        labels = parse_labels(raw.strip())
         if key == "prompt_tokens_cached_by_source_total":
-            source = re.search(r'source="(device|host|disk|p2p|external_unspecified)"', labels)
-            if not source:
+            source = labels.get("source")
+            if source not in ("device", "host", "disk", "p2p", "external_unspecified"):
                 continue
-            key = source[1]
+            key = source
         elif key == "request_success_total":
-            key = "ok" if re.search(r'finished_reason="(stop|length)"', labels) else "other"
-        elif key not in KEYS:
-            continue
-        model = re.search(r'(?:^|,)\s*model_name="([^"]+)"', labels)
+            key = "ok" if labels.get("finished_reason") in ("stop", "length") else "other"
+        model = labels.get("model_name")
         if not model:
             raise ValueError("missing model label")
-        models.add(model[1])
+        models.add(model)
         n = float(value)
-        if not math.isfinite(n) or n < 0:
+        if (not math.isfinite(n) or n < 0 or not math.isfinite(data.get(key, 0) + n)
+                or (not key.endswith("_seconds_sum") and not n.is_integer())):
             raise ValueError("counter")
+        # Retain only an opaque fingerprint per series. A growing replica can
+        # otherwise conceal another replica's counter reset or disappearance.
+        identifier = fingerprint([metric[1], labels])
+        if identifier in series or len(series) >= MAX_SERIES:
+            raise ValueError("duplicate or excessive metric series")
+        # Reconcile finish reasons against token histograms on the same replica.
+        # Exclude only the reason dimension from that join, never from reset checks.
+        labels.pop("finished_reason", None)
+        series[identifier] = [n, fingerprint(labels), key]
         data[key] = data.get(key, 0) + n
     if len(models) != 1 or "prefix_cache_queries_total" not in data:
         raise ValueError("expected one model")
-    return dict(model=models.pop(), at=time.time(), counters=data)
+    return dict(model=models.pop(), at=time.time(), counters=data, series=series)
+
+
+def accounted(d):
+    ok = d.get("ok", 0)
+    return (ok > 0 and d.get("other", 0) == 0
+            and d.get("request_prompt_tokens_count") == d.get("request_generation_tokens_count") == ok
+            and d.get("request_generation_tokens_sum", 0) >= ok
+            and "request_prompt_tokens_sum" in d)
 
 
 def interval(a, b, rate=None, currency=None):
     seconds = b["at"] - a["at"]
     x, y = a["counters"], b["counters"]
+    prior, current = a.get("series"), b.get("series")
     if (not 10 <= seconds <= 360 or a["model"] != b["model"] or x.keys() != y.keys()
+            or not prior or not current or prior.keys() != current.keys()
             or any(y[k] < x[k] for k in x)):
         return None
+    groups = {}
+    for identifier, (value, replica, key) in current.items():
+        previous, old_replica, old_key = prior[identifier]
+        if value < previous or replica != old_replica or key != old_key:
+            return None
+        group = groups.setdefault(replica, {})
+        group[key] = group.get(key, 0) + (value - previous)
     d = {k: y[k] - x[k] for k in x}
+    if any(g.get("prefix_cache_hits_total", 0) > g.get("prefix_cache_queries_total", 0)
+           for g in groups.values()):
+        return None
     result = dict(seconds=seconds, counts=d, paired_saving_pct=None, prefetch_verified=None)
     for name in ("time_to_first_token", "request_prefill_time"):
         if name+"_seconds_count" in d and name+"_seconds_sum" in d:
             result[name+"_mean_ms"] = ratio(d[name+"_seconds_sum"], d[name+"_seconds_count"], 1000)
-    if "prefix_cache_hits_total" in d:
+    if "prefix_cache_hits_total" in d and all(
+            "prefix_cache_hits_total" in g or not g.get("prefix_cache_queries_total")
+            for g in groups.values()):
         result["prefix_hit_pct"] = ratio(d["prefix_cache_hits_total"], d["prefix_cache_queries_total"])
-    if (d.get("ok", 0) > 0 and d.get("other", 0) == 0
-            and d.get("request_prompt_tokens_count") == d.get("request_generation_tokens_count") == d["ok"]
-            and d.get("request_generation_tokens_sum", 0) >= d["ok"] and "request_prompt_tokens_sum" in d):
+    if accounted(d) and all(accounted(g) for g in groups.values() if any(g.get(k) for k in BILLING)):
         result["cost"] = economics(seconds, d["request_prompt_tokens_sum"],
                                    d["request_generation_tokens_sum"], rate, currency)
     return result
@@ -88,11 +146,13 @@ def main():
     p.add_argument("port", type=int)
     p.add_argument("--group-hour", type=float)
     p.add_argument("--currency")
+    p.add_argument("--previous", type=Path, help="read last snapshot separately from output")
     a = p.parse_args()
     if a.group_hour is not None and not (a.currency and 0 < a.group_hour < math.inf):
         p.error("positive rate and currency required")
     path = Path(f"live-{a.port}.json")
-    prev = json.loads(path.read_text()) if path.exists() else {}
+    prior = a.previous or path
+    prev = json.loads(prior.read_text()) if prior.exists() else {}
     try:
         current = fetch(a.port)
     except (OSError, ValueError, http.client.HTTPException):

@@ -18,7 +18,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -179,18 +179,10 @@ def read_receipts(root, d):
     return records["files"]
 
 
-def save_receipts(root, d):
-    # Record only configured outputs. Skip rewriting the large runtime inventory on each poll.
-    run = root / "run"
-    files = {}
-    for name in output_names(d["config"]):
-        p = run / name
-        if os.path.lexists(p):
-            require(p.is_file() and not p.is_symlink() and not p.is_mount()
-                    and p.stat().st_nlink == 1 and p.stat().st_uid == os.getuid(),
-                    f"unexpected output {name}")
-            files[name] = output_stamp(p)
-    if files != read_receipts(root, d):
+def save_receipts(root, d, before, files):
+    # Never infer ownership by enumerating public filenames after a poll.
+    require(read_receipts(root, d) == before, "output receipts changed during sample")
+    if files != before:
         with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as f:
             try:
                 json.dump(dict(instance=d["identity"], files=files), f, sort_keys=True)
@@ -549,24 +541,100 @@ def status(root, d):
 def interpreter(root, d):
     if d["private_runtime"]:
         return root / "python/bin/python3"
-    return Path((root / "interpreter").read_text().strip())
+    # The launcher already tried the recorded interpreter, then checked local
+    # alternatives. Reusing its selection keeps child probes on the same runtime.
+    return Path(sys.executable)
+
+
+def report_stamp(path):
+    if not os.path.lexists(path):
+        return None
+    require(path.is_file() and not path.is_symlink() and not path.is_mount()
+            and path.stat().st_nlink == 1 and path.stat().st_uid == os.getuid(),
+            f"unexpected output {path.name}")
+    return output_stamp(path)
 
 
 def sample(root, d):
-    require(d.get("tracks_outputs"), "use the matching installed version to sample")
+    require(d.get("tracks_outputs") and d["version"] == VERSION,
+            "use the matching installed version to sample")
+    run = root / "run"
+    names = output_names(d["config"])
+    before = read_receipts(root, d)
+    files = {}
+    for name in names:
+        stamp = report_stamp(run / name)
+        if stamp is not None:
+            require(before.get(name) == stamp, f"{name} changed during sample")
+            files[name] = stamp
+
+    # Keep the incremental SQLite database in place. Reserve its name with
+    # exclusive creation and track that inode even when a later step fails.
+    db = run / "shadow.db"
+    if db.name in names and db.name not in files:
+        with db.open("xb") as f:
+            created = os.fstat(f.fileno())
+            stamp = report_stamp(db)
+            require(stamp and stamp[:2] == [created.st_dev, created.st_ino],
+                    "database changed during sample")
+            files[db.name] = stamp
+    reports = names - {db.name}
+
+    def record_database():
+        require(not run.is_symlink() and identity(run) == d["state"]["run"],
+                "run directory changed during sample")
+        if db.name in files:
+            stamp = report_stamp(db)
+            require(stamp and files[db.name][:2] == stamp[:2], "database changed during sample")
+            files[db.name] = stamp
+
+    def unchanged(name):
+        require(not run.is_symlink() and identity(run) == d["state"]["run"]
+                and report_stamp(run / name) == files.get(name),
+                f"{name} changed during sample")
+
     try:
-        return collect_sample(root, d)
+        with tempfile.TemporaryDirectory(prefix=".kv-poll-", dir=run) as tmp:
+            stage = Path(tmp)
+            try:
+                result = collect_sample(root, d, stage)
+            finally:
+                record_database()
+            require({p.name for p in stage.iterdir()} == reports, "incomplete sample")
+            for name in reports:
+                unchanged(name)
+            # Publish the Nexus feed last. Record each successful move separately
+            # so a later failure cannot claim untouched reports or a foreign edit.
+            for name in sorted(reports, key=lambda n: n == "feed.json"):
+                src, dest = stage / name, run / name
+                made = report_stamp(src)
+                require(made is not None, "missing staged report")
+                unchanged(name)
+                if name in files:
+                    src.replace(dest)
+                else:
+                    os.link(src, dest)
+                    src.unlink()
+                actual = report_stamp(dest)
+                # Linking or renaming changes ctime, but not identity, size, mtime or SHA.
+                require(actual and made[:4] == actual[:4] and made[5:] == actual[5:],
+                        f"{name} changed during sample")
+                files[name] = actual
+        # A failed metrics endpoint still publishes a verified unavailable snapshot.
+        require(result.pop("available", True), "metrics endpoint unavailable")
+        return result
     finally:
-        # A failed endpoint still publishes an unavailable snapshot for the next poll.
-        save_receipts(root, d)
+        require(not run.is_symlink() and identity(run) == d["state"]["run"],
+                "run directory changed during sample")
+        save_receipts(root, d, before, files)
 
 
-def collect_sample(root, d):
+def collect_sample(root, d, out):
     c = d["config"]
     py = interpreter(root, d)
     require(c["log"] or c["port"], "no input configured, use --log or --port at install")
-    out = root / "run"
-    results = dict(sampled=True, output=str(out))
+    run = root / "run"
+    results = dict(sampled=True, output=str(run))
     price = ["--group-hour", c["group_hour"], "--currency", c["currency"]] if c.get("group_hour") else []
     if c["log"]:
         if "cold.json" in output_names(c):
@@ -576,7 +644,8 @@ def collect_sample(root, d):
                 spill = Path(c["spill_file"])
                 if not spill.is_symlink() and spill.is_file():
                     require(not spill.samefile(log), "spill file cannot be the input log")
-        run_module(root, py, "p0", ["--log", c["log"], "--meter", "--out", out, *price], out)
+        run_module(root, py, "p0", ["--log", c["log"], "--meter", "--state-dir", run,
+                                    "--out", out, *price], out)
         if "cold.json" in output_names(c):
             from kvshadow.cold import observe
             report = observe(Path(c["log"]), c.get("spill_file"), out / "cold.json")
@@ -586,13 +655,12 @@ def collect_sample(root, d):
         if c["asset"]:
             from kvshadow.nexus import collect, read
             data = collect(c["asset"], read(out / "nexus.json"))
-            tmp = out / "feed.json.tmp"
-            tmp.write_text(json.dumps(data, allow_nan=False))
-            tmp.replace(out / "feed.json")
+            (out / "feed.json").write_text(json.dumps(data, allow_nan=False))
     if c["port"]:
-        run_module(root, py, "live", [c["port"], *price], out)
-        result = json.loads((out / f'live-{c["port"]}.json').read_text())
-        require(result.get("status") == "observed", "metrics endpoint unavailable")
+        name = f'live-{c["port"]}.json'
+        run_module(root, py, "live", [c["port"], "--previous", run / name, *price], out)
+        result = json.loads((out / name).read_text())
+        results["available"] = result.get("status") == "observed"
     return results
 
 
