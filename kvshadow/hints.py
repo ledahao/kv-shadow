@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .hardware import require_tier
 from .native import private_dir
+from .wire import parse
 
 LIMIT = 128
 DATAGRAM = 12288
@@ -59,11 +60,18 @@ class Channel:
     def receipts(self):
         for _ in range(32):
             try:
-                data, address = self.sock.recvfrom(256)
+                data, address = self.sock.recvfrom(257)
             except BlockingIOError:
                 return
-            if address == str(self.path.parent / "prefetch.sock"):
-                yield json.loads(data)
+            if len(data) <= 256 and address == str(self.path.parent / "prefetch.sock"):
+                try:
+                    ack = parse(data)
+                except (ValueError, RecursionError):
+                    continue
+                if (isinstance(ack, list) and len(ack) == 3 and digest(ack[0])
+                        and type(ack[1]) in (int, float) and 0 <= ack[1] <= time.monotonic()
+                        and type(ack[2]) is bool):
+                    yield ack
 
     def close(self):
         self.sock.close()
@@ -113,7 +121,7 @@ class Inbox(Channel):
                     or Path(address).parent != self.path.parent
                     or not re.fullmatch(r"ack-[a-f0-9]{16}", Path(address).name)):
                 raise ValueError()
-            generation, ticket, keys, deadline = json.loads(raw)
+            generation, ticket, keys, deadline = parse(raw)
             if self.layout is not None:
                 if not isinstance(keys, dict) or keys["layout"] != self.layout.signature:
                     raise ValueError()

@@ -72,6 +72,34 @@ class Fast(unittest.TestCase):
             self.assertTrue((root / key).is_symlink())
             self.assertEqual(json.loads(original.read_text()), record)
 
+    def test_malformed_or_foreign_prediction_is_not_replaced(self):
+        from kvshadow.publish import write_reply
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            key = "c"*64
+            row = dict(backend="east", input_tokens=17, matched_tokens=0, estimated_ttft_ms=6,
+                       rank_count=1)
+            data = dict(key=key, model="m", stamp_ms=int(time.time()*1000),
+                        choices=[row, dict(row, backend="west")])
+            foreign = dict(data, notes="keep")
+            (root / key).write_text(json.dumps(foreign))
+            with self.assertRaisesRegex(ValueError, "foreign"):
+                write_reply(root, data)
+            self.assertEqual(json.loads((root / key).read_text()), foreign)
+            with Server(root) as server, socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(2)
+                client.connect(server.server_address)
+                client.sendall(json.dumps(dict(key=key, model="m")).encode() + b"\n")
+                server.handle_request()
+                self.assertEqual(client.recv(4096), b"")
+            (root / key).unlink()
+            for change in (dict(backend="east"), dict(rank_count=True), dict(matched_tokens=17),
+                           dict(input_tokens=19), dict(estimated_ttft_ms=float("nan"))):
+                with self.assertRaises(ValueError):
+                    write_reply(root, dict(data, choices=[row, dict(data["choices"][1], **change)]))
+            self.assertFalse((root / key).exists())
+
     def test_nexus(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

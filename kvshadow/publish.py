@@ -9,8 +9,9 @@ from pathlib import Path
 
 from .advice import probe
 from .local import Writer
-from .route import advice
+from .route import advice, valid_reply
 from .tier import private
+from .wire import parse
 
 
 def publish(root, models, event):
@@ -53,7 +54,7 @@ def write_reply(root, reply):
 
 def publish_reply(writer, reply):
     writer.check()
-    if not re.fullmatch("[a-f0-9]{64}", reply["key"]):
+    if not re.fullmatch("[a-f0-9]{64}", reply["key"]) or not valid_reply(reply, reply["key"]):
         raise ValueError("invalid request key")
     raw = json.dumps(reply, allow_nan=False).encode()
     now = time.time()
@@ -61,7 +62,10 @@ def publish_reply(writer, reply):
         raise ValueError("invalid or expired prediction")
     # One writer per dedicated directory. Never remove other service files.
     count = 0
+    previous = None
     key = reply["key"]
+    if os.path.lexists(writer.root / "publish.sock"):
+        raise ValueError("use separate V6 and route directories")
     with os.scandir(writer.fd) as entries:
         for entry in entries:
             name = entry.name
@@ -71,36 +75,41 @@ def publish_reply(writer, reply):
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
                 raise ValueError("unexpected route entry")
             expired = now - st.st_mtime > 2
-            if (expired or name == key) and not owned(writer.fd, name):
+            if (expired or name == key) and not owned(writer.fd, name, st):
                 raise ValueError("foreign route entry")
             if expired:
+                current = os.stat(name, dir_fd=writer.fd, follow_symlinks=False)
+                if not os.path.samestat(st, current) or st.st_ctime_ns != current.st_ctime_ns:
+                    raise ValueError("changed route entry")
                 os.unlink(name, dir_fd=writer.fd)
-            elif name != key:
+            elif name == key:
+                previous = st
+            else:
                 count += 1
             if count >= 512:
                 raise ValueError("publisher full")
-    writer.replace(key, raw)
+    writer.replace(key, raw, expected=previous)
 
 
-def owned(directory, name):
+def owned(directory, name, expected):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as f:
+        if not os.path.samestat(expected, os.fstat(fd)):
+            return False
         raw = f.read(32768)
     if len(raw) == 32768:
         return False
-    obj = json.loads(raw)
-    return (isinstance(obj, dict) and obj.get("key") == name
-            and {"stamp_ms", "choices", "model"} <= obj.keys())
+    return valid_reply(parse(raw), name)
 
 
 def main():
-    models = json.loads(Path(sys.argv[2]).read_text())
+    models = parse(Path(sys.argv[2]).read_bytes())
     with Writer(private(Path(sys.argv[1]))) as writer:
         while line := sys.stdin.buffer.readline(2 << 20):
             if not line.endswith(b"\n"):
                 raise ValueError("oversize event")
             try:
-                _publish(writer, models, json.loads(line))
+                _publish(writer, models, parse(line))
             except (KeyError, ValueError, TypeError, OSError) as exc:
                 print("prediction skipped", type(exc).__name__, file=sys.stderr, flush=True)
 

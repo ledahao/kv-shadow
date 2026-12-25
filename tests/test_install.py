@@ -73,7 +73,7 @@ class Lifecycle(unittest.TestCase):
         self.call("install", "--hardware", "gb10", "--native", "required", fail=True)
         manifest = self.home / "tier"
         manifest.write_text(json.dumps(dict(json.loads(TIER.read_text()), hardware_profile="4xGB10")))
-        result = self.call("install", "--dry-run", *opts, "--manifest", manifest, fail=True)
+        result = self.call("install", "--dry-run", "--manifest", manifest, *opts[2:], fail=True)
         self.assertIn("native NVMe only", result["error"])
         self.assertEqual(list(self.home.iterdir()), [manifest])
 
@@ -471,6 +471,10 @@ else:
 
     def test_invalid_arguments_return_json_without_echoing_values(self):
         for argv in (("install", "--port", "private-value"), ("uninstall", "--private-value"),
+                     ("uninstall", "--pre", str(self.root)), ("uninstall", "--dry"),
+                     ("uninstall", "--prefix", str(self.root), "--prefix", str(self.home)),
+                     ("install", "--hardware", "gb10", "--hardware", "auto"),
+                     ("install", "--manifest", str(TIER), "--manifest", str(TIER)),
                      ("private-value",)):
             proc = subprocess.run([REPO / "kv-shadow", *argv], env=self.env, cwd=self.home,
                                   text=True, capture_output=True, timeout=8)
@@ -478,6 +482,30 @@ else:
             self.assertNotIn("private-value", proc.stdout + proc.stderr)
             self.assertEqual(json.loads(proc.stdout), dict(ok=False, error="invalid_arguments"))
         self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_missing_custom_marker_never_selects_default(self):
+        self.call("install")
+        other = self.home / "custom"
+        self.call("install", "--prefix", other)
+        marker = other / ".kv-shadow.json"
+        saved = marker.rename(self.home / "saved")
+        for cmd in ([other / "uninstall.sh", "--dry-run"], [other / "unstall.sh"],
+                    [sys.executable, "-IBS", other / "manage.py", "uninstall"]):
+            result = subprocess.run(cmd, env=self.env, cwd=self.home, capture_output=True, timeout=12)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("metadata", json.loads(result.stdout)["error"])
+            self.assertTrue(other.exists() and self.root.exists())
+        saved.rename(marker)
+        self.call("uninstall", "--prefix", other)
+        self.call("uninstall")
+
+    def test_duplicate_hardware_identity_cannot_mask_gb10(self):
+        for flag, raw in (("--asset", ASSET.read_text()), ("--manifest", TIER.read_text())):
+            path = self.home / "input"
+            path.write_text(raw.rstrip()[:-1] + ', "hardware_profile":"gb10","hardware_profile":"other"}')
+            result = self.call("install", "--log", LOG, flag, path, fail=True)
+            self.assertIn("duplicate", result["error"])
+            self.assertFalse(self.root.exists())
 
     def test_drain_control_before_removal(self):
         self.call("install", "--native", "off", "--log", LOG)

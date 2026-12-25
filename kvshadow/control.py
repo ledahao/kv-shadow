@@ -38,12 +38,16 @@ def blocks(keys):
     return keys
 
 
-def checked_tail(run, seen, pos, tail):
+def validate_tail(run, seen, pos, tail):
     blocks(tail)
     check(len(set(tail)) == len(tail))
     # A fork may include some hashes from the discarded suffix.
     if not seen.isdisjoint(tail):
         check(set(run[:pos]).isdisjoint(tail))
+
+
+def checked_tail(run, seen, pos, tail):
+    validate_tail(run, seen, pos, tail)
     merged = run[:pos]
     merged.extend(tail)
     return merged
@@ -69,7 +73,7 @@ def validated_prefix(keys, prior, now):
     return keys
 
 
-def prediction_keys(event, size, count, prior, now):
+def prediction_keys(event, size, count, prior, now, *, segmented=False):
     if "hashes_hex" not in event:
         keys = event["hashes"]
         if isinstance(keys, Prefix):
@@ -78,6 +82,9 @@ def prediction_keys(event, size, count, prior, now):
                   and (keys.count + len(keys.tail))*size < count)
             if keys.count == len(prior.hashes) and not keys.tail:
                 return prior.hashes
+            if segmented:
+                validate_tail(prior.hashes, prior.seen, keys.count, keys.tail)
+                return keys
             return checked_tail(prior.hashes, prior.seen, keys.count, keys.tail)
         check(isinstance(keys, list) and len(keys) * size < count)
         return validated_prefix(keys, prior, now)
@@ -314,10 +321,21 @@ class Control:
                             return n*group.tokens
                     elif ns not in self.index.counts:
                         return 0
+            # A missing medium on a replica is common. Check the live
+            # namespace before allocating an O(context) stride projection.
+            record = self.record(name, medium, scope, "lookup", [], group=group)
+            ns = self.index.namespace(record)
+            if ns not in self.index.counts:
+                return 0
+            if group.window:
+                return self.index.window_hit(
+                    ns, keys, step, boundary // group.tokens, group.window,
+                    (1 << record["ranks"]) - 1, now) * group.tokens
             index = (step, boundary)
             if index not in segments:
                 segments[index] = keys[step-1:boundary//self.size:step]
-            return self.entry(name, medium, scope, "lookup", segments[index], group=group)
+            record["hashes"] = segments[index]
+            return self.index.apply(record, validated_lookup=True)
 
         # Solve for the same endpoint in all groups. Moving the endpoint
         # back requires checking each sliding window again.
@@ -421,7 +439,8 @@ class Control:
               and type(count) is int and 0 < count <= 131073 and type(event["stamp_ms"]) is int
               and 0 <= now - number(event["stamp_ms"], 10**14) < 2000)
         prior = self.syntax.get(event["scope"])
-        keys = prediction_keys(event, self.size, count, prior, now)
+        keys = prediction_keys(event, self.size, count, prior, now,
+                               segmented=len(self.layouts) == len(self.sources))
         vector = event.get("hashes")
         verified = vector.count if isinstance(vector, Prefix) else 0
         wait = number(event.get("tool_remaining_ms", 0), 3000)
@@ -468,7 +487,7 @@ class Control:
         self.stats["submitted"] += int(submitted)
         self.stats["predictions"] += 1
         hit = best["matched_tokens"]
-        self.tickets[ticket] = dict(backend=name, scope=event["scope"], count=count, start=start,
+        self.tickets[ticket] = dict(key=key, backend=name, scope=event["scope"], count=count, start=start,
                                     deadline=deadline, submitted=submitted, hit=hit, tool=bool(wait),
                                     warm=best["warm_tokens"], offset=best["warm_offset"],
                                     anchor=keys[hit // self.size - 1] if hit else None)
@@ -493,6 +512,10 @@ class Control:
         count = event["input_tokens"]
         check(ticket and ticket["scope"] == event["scope"] and ticket["backend"] == event["backend"]
               and type(count) is int and 0 < count <= 131073)
+        check("key" not in event or event["key"] == ticket["key"])
+        if "request_mono" in event:
+            at = event["request_mono"]
+            check(type(at) in (int, float) and ticket["start"] <= at <= time.monotonic())
         cached = event["cached_tokens"]
         check(cached is None or type(cached) is int and 0 <= cached <= count)
         check(cached is None or event.get("source") == "engine")
@@ -525,7 +548,7 @@ class Control:
                   and ticket["ready"] < event["request_mono"]
                   <= time.monotonic())
             consumed = True
-        elif (ticket["submitted"] and cached is not None
+        elif (ticket["submitted"] and cached is not None and "request_mono" in event
               and type(event.get("consumed_tokens")) is int and event["consumed_tokens"] == 0):
             consumed = False
         del self.tickets[key]

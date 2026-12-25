@@ -1,0 +1,150 @@
+"""Installed V6 and route CLI tests. Private sockets and synthetic IDs only."""
+import hashlib
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from kvshadow.local import Writer
+
+REPO = Path(__file__).resolve().parents[1]
+
+
+class Listeners(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.env = dict(os.environ, HOME=str(self.root), KV_SHADOW_OFFLINE="1",
+                        KV_SHADOW_PYTHON=sys.executable)
+        self.env.pop("KV_SHADOW_RUNTIME_ARCHIVE", None)
+        self.tool = self.root / ".kv-shadow/kv-shadow"
+        self.call(REPO / "kv-shadow", "install", "--hardware", "gb10")
+        self.folder = self.root / "external"
+        self.folder.mkdir(mode=0o700)
+        self.address = self.folder / "publish.sock"
+        self.aggregate = self.folder / "summary.json"
+        self.lexicon = self.root / "tokens"
+        self.lexicon.write_bytes(b"test")
+        self.binary = self.root / "fixture"
+        self.binary.write_text(f"#!{sys.executable}\n"
+                               "import sys\n"
+                               "with open(sys.argv[1], 'rb') as f: assert f.read()==b'test'\n"
+                               "for line in sys.stdin: print([1,2,3],flush=True)\n")
+        self.binary.chmod(0o700)
+        self.sink = [self.tool, "agent-sink", self.folder, "--binary", self.binary,
+                     "--tokenizer", self.lexicon, "--sha256", hashlib.sha256(b"test").hexdigest(),
+                     "--model", "m"]
+        self.request = dict(ticket="y"*32, model="m", count=3, scope="a"*64,
+                            request=dict(model="m", message="private-text"))
+
+    def call(self, *cmd, fail=False):
+        proc = subprocess.run(cmd, env=self.env, cwd=self.root, capture_output=True, timeout=15)
+        self.assertEqual(proc.returncode, int(fail), (proc.stdout, proc.stderr))
+        return json.loads(proc.stdout)
+
+    def start(self, *cmd):
+        proc = subprocess.Popen(cmd, env=self.env, cwd=self.root, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, bufsize=0)
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=5)
+        self.addCleanup(cleanup)
+        self.read(proc, "ready")
+        return proc
+
+    def read(self, proc, state):
+        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], state)
+        line = proc.stdout.readline()
+        self.assertTrue(line, state)
+        event = json.loads(line)
+        self.assertEqual(event["state"], state, event)
+        self.assertEqual(event["ok"], state != "timed_out")
+        return event
+
+    def send(self, message):
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(3)
+            client.connect(str(self.address))
+            raw = message if isinstance(message, bytes) else json.dumps(message).encode()
+            client.sendall(raw + b"\n")
+            self.assertEqual(client.recv(1), b"")
+
+    def test_feedback_only_drain_then_release_and_uninstall(self):
+        proc = self.start(*self.sink, "--drain-seconds", "6")
+        self.send(self.request)
+        self.assertEqual(json.loads(self.aggregate.read_bytes())["pending"], 1)
+        self.assertIn("drain", self.call(self.tool, "uninstall", "--dry-run", fail=True)["error"])
+        proc.terminate()
+        self.assertEqual(self.read(proc, "draining")["pending"], 1)
+        proc.terminate()
+        with self.assertRaisesRegex(ValueError, "writer"):
+            Writer(self.folder)
+        self.send(dict(self.request, ticket="z"*32))
+        self.send(b'{"ticket":"' + b"y"*32 + b'","count":3,"cached":3,"cached":0}')
+        self.send(dict(ticket="y"*32, count=4, cached=2))
+        self.assertEqual(json.loads(self.aggregate.read_bytes())["pending"], 1)
+        self.send(dict(ticket="y"*32, count=3, cached=0))
+        self.assertEqual(self.read(proc, "drained")["pending"], 0)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        data = json.loads(self.aggregate.read_bytes())
+        self.assertEqual((data["verified"], data["scored"], data["rejected_during_drain"]), (1, 1, 1))
+        self.assertEqual((data["state"], data["pending"], data["skipped"]), ("drained", 0, 1))
+        self.assertNotIn("private-text", self.aggregate.read_text())
+        self.assertNotIn("y"*32, self.aggregate.read_text())
+        self.assertFalse(self.address.exists())
+        with Writer(self.folder):
+            pass
+        self.call(*self.sink, fail=True)
+        self.call(self.tool, "unstall")
+        self.assertEqual(data, json.loads(self.aggregate.read_bytes()))
+        self.assertTrue(self.binary.is_file() and self.lexicon.is_file())
+
+    def test_timeout_is_not_clean_drain(self):
+        proc = self.start(*self.sink, "--drain-seconds", "1")
+        self.send(self.request)
+        start = time.monotonic()
+        proc.terminate()
+        self.read(proc, "draining")
+        self.assertEqual(self.read(proc, "timed_out")["pending"], 1)
+        self.assertEqual(proc.wait(timeout=4), 1)
+        self.assertLess(time.monotonic()-start, 5)
+        data = json.loads(self.aggregate.read_bytes())
+        self.assertEqual(data["state"], "timed_out")
+        self.assertIsNone(data["hit_accuracy_pct"])
+        self.assertFalse(self.address.exists())
+        self.call(self.tool, "uninstall")
+        self.assertTrue(self.aggregate.is_file())
+
+    def test_tokenizer_integrity_and_early_exit(self):
+        self.lexicon.write_bytes(b"unexpected")
+        self.assertIn("mismatch", self.call(*self.sink, fail=True)["error"])
+        self.assertFalse(self.address.exists())
+        self.lexicon.write_bytes(b"test")
+        self.binary.write_text("#!/bin/sh\nexit 1\n")
+        failed = subprocess.run(self.sink, env=self.env, cwd=self.root, capture_output=True, timeout=8)
+        self.assertEqual(failed.returncode, 1)
+        self.assertFalse(json.loads(failed.stdout.splitlines()[-1])["ok"])
+        self.assertFalse(self.address.exists())
+        self.call(self.tool, "uninstall")
+
+    def test_route_lock_and_dedicated_directories(self):
+        self.call(self.tool, "route", self.tool.parent / "run", fail=True)
+        self.call(self.tool, "control", REPO / "examples/control.json.in",
+                  "--nexus-dir", self.tool.parent / "run", fail=True)
+        proc = self.start(self.tool, "route", self.folder)
+        self.call(*self.sink, fail=True)
+        self.assertTrue((self.folder / "route.sock").is_socket())
+        self.assertIn("drain", self.call(self.tool, "uninstall", fail=True)["error"])
+        proc.terminate()
+        self.read(proc, "stopped")
+        self.assertEqual(proc.wait(timeout=5), 0)
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.call(self.tool, "uninstall")

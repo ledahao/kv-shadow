@@ -9,10 +9,20 @@ import unittest
 from pathlib import Path
 
 from kvshadow.agent_sink import Forecast, Sink, tokenize
-from kvshadow.local import Writer
+from kvshadow.local import Writer, frame
 
 
 class Agent(unittest.TestCase):
+    def test_partial_writes_do_not_reset_frame_deadline(self):
+        from unittest.mock import Mock, patch
+        sock = Mock()
+        sock.recv.side_effect = [b"{", b"}", b"\n"]
+        with patch("kvshadow.local.time.monotonic", side_effect=[1, 1.1, 1.3, 1.6]):
+            with self.assertRaises(TimeoutError):
+                frame(sock, 1024, .5)
+        self.assertEqual(sock.recv.call_count, 2)
+        self.assertAlmostEqual(sock.settimeout.call_args.args[0], .2)
+
     def test_tokens(self):
         f = Forecast("rev","m")
         e = dict(scope="a"*64,model="m",request=dict(model="m"),count=49)
@@ -39,6 +49,43 @@ class Agent(unittest.TestCase):
         self.assertEqual(f.report()["hit_accuracy_pct"],100)
         self.assertEqual(f.report()["unmatched"],1)
         self.assertEqual(f.report()["absolute_error"],16)
+
+    def test_mixed_request_and_feedback_keeps_ticket(self):
+        f = Forecast("rev", "m")
+        f.issue("x"*32, 49, 16, time.monotonic())
+        reply = dict(ticket="x"*32, count=49, cached=16)
+        f.feedback(dict(reply, request={"model": "other"}))
+        self.assertEqual(f.report()["pending"], 1)
+        self.assertEqual(f.report().get("scored", 0), 0)
+        f.feedback(reply)
+        self.assertEqual(f.report()["scored"], 1)
+
+    def test_no_poll_needed_to_expire_last_ticket(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                sink.forecast.issue("x"*32, 49, 16, time.monotonic() - 601)
+                sink.handle_timeout()
+                self.assertEqual(json.loads(sink.summary.read_text())["pending"], 0)
+                self.assertEqual(json.loads(sink.summary.read_text())["expired"], 1)
+                initial = sink.summary.stat()
+                sink.handle_timeout()
+                self.assertEqual(initial, sink.summary.stat())
+
+    def test_summary_creation_race_and_missing_file(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                sink.summary.write_bytes(b"operator")
+                with self.assertRaises(FileExistsError):
+                    owner.replace("summary.json", b"unexpected", expected=None)
+                self.assertEqual(sink.summary.read_bytes(), b"operator")
+                sink.summary.unlink()
+                sink.save_summary()
+                sink.summary.unlink()
+                with self.assertRaises(FileNotFoundError):
+                    sink.save_summary()
+                self.assertFalse(sink.summary.exists())
 
     def test_rejected_events_preserve_tickets_and_verified_history(self):
         f = Forecast("r", "m")

@@ -11,8 +11,9 @@ import time
 from collections import Counter, OrderedDict
 
 from .blocks import chain
-from .local import LocalServer, Writer
+from .local import LocalServer, Writer, frame
 from .tier import private
+from .wire import parse
 
 
 class Receipts:
@@ -38,7 +39,13 @@ class Receipts:
             self.stats["evicted"]+=1
 
     def feedback(self,event):
+        if not isinstance(event, dict) or event.keys() != {"ticket", "count", "cached"}:
+            self.stats["unmatched"] += 1
+            return
         ticket=event["ticket"]
+        if not isinstance(ticket, str):
+            self.stats["unmatched"] += 1
+            return
         item=self.pending.get(ticket)
         q=event["cached"]
         if item and time.monotonic() - item[0] > 600:
@@ -60,11 +67,14 @@ class Receipts:
                                exact=int(predicted==q),absolute_error=abs(predicted-q),
                                hit_correct=int(bool(predicted)==bool(q))))
 
-    def report(self):
+    def expire(self):
         now = time.monotonic()
         while self.pending and now - next(iter(self.pending.values()))[0] > 600:
             self.pending.popitem(last=False)
             self.stats["expired"] += 1
+
+    def report(self):
+        self.expire()
         n=self.stats["scored"]
         issued=self.stats["issued"]
         positives=self.stats["tp"]+self.stats["fn"]
@@ -136,22 +146,29 @@ def tokenize(child, body, timeout=5):
                 if b"\n" in block:
                     if not reply.endswith(b"\n") or reply.count(b"\n") != 1:
                         raise EOFError("invalid tokenizer frame")
-                    return json.loads(reply)
+                    return parse(reply)
     raise TimeoutError("tokenizer timeout")
 
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
         srv = self.server
-        self.connection.settimeout(.5)
         try:
-            raw = self.rfile.readline(3 << 20)
-            if not raw.endswith(b"\n"):
-                raise ValueError("truncated")
-            event = json.loads(raw)
+            remaining = srv.remaining()
+            if remaining <= 0:
+                return
+            event = parse(frame(self.connection, 3 << 20, min(.5, remaining)))
+            if not isinstance(event, dict):
+                raise ValueError("invalid message")
             if "cached" in event:
+                if srv.remaining() <= 0:
+                    return
                 srv.forecast.feedback(event)
+            elif srv.drain_at is not None:
+                srv.forecast.stats["rejected_during_drain"] += 1
             else:
+                if event.keys() - {"model", "count", "ticket", "scope", "request"}:
+                    raise ValueError("unknown forecast field")
                 body = json.dumps(event["request"], ensure_ascii=False, separators=(",", ":")).encode()
                 try:
                     ids = tokenize(srv.child, body)
@@ -172,16 +189,54 @@ class Handler(socketserver.StreamRequestHandler):
 class Sink(LocalServer):
     """Refuse to take over previous or externally replaced aggregate reports."""
 
-    def __init__(self, writer, child, digest, model):
+    accept_feedback = True
+
+    def __init__(self, writer, child, digest, model, drain_seconds=10):
+        if type(drain_seconds) is not int or not 1 <= drain_seconds <= 600:
+            raise ValueError("invalid drain interval")
         self.writer = writer
         self.child = child
         self.failed = False
+        self.drain_seconds = drain_seconds
+        self.state = "running"
         self.forecast = Forecast(digest, model)
         self.summary = writer.root / "summary.json"
         self.identity = None
         if os.path.lexists(self.summary):
             raise ValueError("existing summary, archive it or use a new sink directory")
+        if os.path.lexists(writer.root / "route.sock"):
+            raise ValueError("use separate V6 and route directories")
         super().__init__(str(writer.root / "publish.sock"), Handler)
+
+    def remaining(self):
+        if self.drain_at is None:
+            return self.drain_seconds
+        return self.drain_seconds - (time.monotonic() - self.drain_at)
+
+    def handle_timeout(self):
+        # Idle sinks still expire unreturned tickets, without heartbeat writes.
+        if self.child is not None and self.child.poll() is not None and self.drain_at is None:
+            self.failed = self.stopping = True
+            return
+        before = len(self.forecast.pending)
+        self.forecast.expire()
+        if len(self.forecast.pending) != before:
+            self.save_summary()
+
+    def draining(self, notify):
+        if self.state == "running":
+            self.state = "draining"
+            self.save_summary()
+            if notify:
+                notify("draining", pending=len(self.forecast.pending))
+        remaining = self.remaining()
+        if self.forecast.pending and remaining > 0:
+            self.timeout = min(.25, remaining)
+            return True
+        self.forecast.expire()
+        self.state = "timed_out" if self.forecast.pending else "drained"
+        self.save_summary()
+        return False
 
     def save_summary(self):
         self.writer.check()
@@ -190,25 +245,30 @@ class Sink(LocalServer):
             if (self.identity is None or not os.path.samestat(self.identity, st)
                     or self.identity.st_ctime_ns != st.st_ctime_ns or st.st_nlink != 1):
                 raise ValueError("foreign summary")
-        self.identity = self.writer.replace(
-            "summary.json", json.dumps(self.forecast.report()).encode())
+        report = dict(self.forecast.report(), state="failed" if self.failed else self.state)
+        self.identity = self.writer.replace("summary.json", json.dumps(report).encode(),
+                                            expected=self.identity)
 
 
-def serve(root, binary, tokenizer, digest, model):
+def serve(root, binary, tokenizer, digest, model, *, notify=None, drain_seconds=10):
     os.umask(0o077)
     root = private(root)
     with Writer(root) as writer, open(tokenizer,"rb") as f:
         if hashlib.file_digest(f,"sha256").hexdigest()!=digest:
             raise ValueError("tokenizer mismatch")
         f.seek(0)
-        with subprocess.Popen([binary, f"/proc/self/fd/{f.fileno()}"], pass_fds=(f.fileno(),),
+        fd_dir = "/dev/fd" if sys.platform == "darwin" else "/proc/self/fd"
+        with subprocess.Popen([binary, f"{fd_dir}/{f.fileno()}"], pass_fds=(f.fileno(),),
                               stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL) as child:
             try:
-                with Sink(writer, child, digest, model) as server:
-                    server.run()
+                with Sink(writer, child, digest, model, drain_seconds) as server:
+                    if child.poll() is not None:
+                        raise RuntimeError("tokenizer exited during startup")
+                    server.run(notify)
                     if server.failed:
                         raise RuntimeError("shadow sink stopped after tokenizer or summary failure")
+                    return server.state, len(server.forecast.pending)
             finally:
                 child.terminate()
                 try:
@@ -218,4 +278,6 @@ def serve(root, binary, tokenizer, digest, model):
 
 
 if __name__ == "__main__":
-    serve(*sys.argv[1:])
+    state, _ = serve(*sys.argv[1:])
+    if state == "timed_out":
+        sys.exit(1)

@@ -70,6 +70,29 @@ class Prefix:
     count: int
     tail: list
 
+    def __len__(self):
+        return self.count + len(self.tail)
+
+    def __getitem__(self, index):
+        # Hybrid lookup usually needs only a few boundary hashes. Do not
+        # concatenate a 128K prefix just to read those positions.
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            if step < 0:
+                return [self[i] for i in range(start, stop, step)]
+            head = self.sequence.hashes[start:min(stop, self.count):step]
+            if stop > self.count:
+                offset = start + len(head)*step - self.count
+                head.extend(self.tail[offset:stop-self.count:step])
+            return head
+        if index < 0:
+            index += len(self)
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        if index < self.count:
+            return self.sequence.hashes[index]
+        return self.tail[index-self.count]
+
 
 def flat_object(pairs):
     out = dict(pairs)

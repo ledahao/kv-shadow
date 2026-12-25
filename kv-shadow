@@ -4,6 +4,16 @@ set -eu
 umask 077
 base=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
 fail() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
+# A damaged custom installation must never fall back to the default instance.
+if [ -L "$base/.kv-shadow.json" ]; then
+    fail "Invalid installation metadata"
+elif [ ! -f "$base/.kv-shadow.json" ]; then
+    if [ -e "$base/.kv-shadow-outputs.json" ] ||
+       [ -e "$base/interpreter" ] ||
+       { [ ! -f "$base/tools/package_release.py" ] && [ ! -f "$base/SHA256SUMS" ]; }; then
+        fail "Missing installation metadata or release manifest"
+    fi
+fi
 if [ "$#" -eq 0 ]; then set -- --help; fi
 usable() {
     probe=$("$1" -I -B -S -c 'import sys,sqlite3,hashlib,fcntl,ssl,ctypes,socket

@@ -66,6 +66,26 @@ class Index:
             raise ValueError()
         return hashlib.sha256(json.dumps(ids).encode()).digest()
 
+    def window_hit(self, ns, hashes, step, stop, window, full, now):
+        """Return the last complete window in a validated dense vector.
+
+        Positions count group blocks. Look up just the requested tail at
+        its native stride, without copying the entire preceding context.
+        """
+        rows = self.rows
+        while stop:
+            first = max(0, stop - window)
+            for idx in range(stop - 1, first - 1, -1):
+                row = rows.get((ns, hashes[(idx + 1)*step - 1]))
+                if (not row or row[1] != full or not 0 <= now - row[3] < self.ttl
+                        or (not idx and row[0])
+                        or (idx > first and row[0] != hashes[idx*step - 1])):
+                    stop = idx
+                    break
+            else:
+                return stop
+        return 0
+
     def apply(self, x, *, validated_lookup=False):
         ranks = x["ranks"]
         n = x["block_size"]
@@ -106,19 +126,7 @@ class Index:
                     raise ValueError()
                 # A window needs consecutive live chunks at the candidate
                 # endpoint, never an unbroken history back to the first token.
-                stop = len(hashes)
-                while stop:
-                    first = max(0, stop - window)
-                    for idx in range(stop - 1, first - 1, -1):
-                        row = rows.get((ns, hashes[idx]))
-                        if (not row or row[1] != full or not 0 <= now - row[3] < self.ttl
-                                or (not idx and row[0])
-                                or (idx > first and row[0] != hashes[idx-1])):
-                            stop = idx
-                            break
-                    else:
-                        return stop * n
-                return 0
+                return self.window_hit(ns, hashes, 1, len(hashes), window, full, now) * n
             hit = 0
             # A handful of verified runs accelerate repeated tool turns.
             # Invalidate affected runs on writes and cross-namespace eviction.

@@ -134,7 +134,7 @@ class ControlTests(unittest.TestCase):
         query = dict(self.query, tool_remaining_ms=200, ticket="9"*64)
         ctl.handle(query)
         reply = dict(self.feedback, ticket=query["ticket"])
-        for change in (dict(prefix_changed=True), dict(prefix_anchor="f"*64,
+        for change in (dict(prefix_changed=True), dict(key="2"*64), dict(prefix_anchor="f"*64,
                        prefix_changed=True, cached_tokens=600), dict(consumed_tokens=10)):
             with self.assertRaises(ValueError):
                 ctl.handle(dict(reply, **change))
@@ -204,6 +204,31 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(ctl.handle(self.stats)["consumption_pct"], 100)
         with self.assertRaises(ValueError):
             ctl.handle(self.feedback)
+
+    def test_invalid_ready_and_negative_proofs_do_not_score(self):
+        inbox = Inbox(self.agent, "b"*64, 1 << 24, 4096)
+        self.addCleanup(inbox.close)
+        ctl = self.open(True)
+        result = ctl.handle(dict(self.query, tool_remaining_ms=500))
+        self.assertTrue(result["submitted"])
+        address = str(ctl.channels["west"].path)
+        for at, pending in ((time.monotonic(), "yes"), (time.monotonic()+1, True)):
+            inbox.sock.sendto(json.dumps([self.query["key"], at, pending]).encode(), address)
+        inbox.sock.sendto(b"[]", address)
+        self.assertEqual(ctl.handle(self.stats).get("ready", 0), 0)
+        reply = dict(self.feedback, consumed_tokens=0)
+        for at in (0, time.monotonic()+5, False, float("nan")):
+            with self.assertRaises(ValueError):
+                ctl.handle(dict(reply, request_mono=at))
+        self.assertEqual(ctl.handle(self.stats)["pending"], 1)
+        self.assertIsNone(ctl.handle(reply)["consumed"])
+        self.assertEqual(ctl.handle(self.stats)["coverage_pct"], 0)
+        second = dict(self.query, ticket="a"*64, tool_remaining_ms=500)
+        self.assertTrue(ctl.handle(second)["submitted"])
+        self.assertFalse(ctl.handle(dict(reply, ticket=second["ticket"],
+                                         request_mono=time.monotonic()))["consumed"])
+        stats = ctl.handle(self.stats)
+        self.assertEqual((stats["coverage_pct"], stats["consumption_pct"]), (50, 0))
 
     def test_tool_prefix_change_and_malformed_blocks(self):
         ctl = self.open()

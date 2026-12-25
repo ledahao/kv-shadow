@@ -45,6 +45,28 @@ class WireTests(unittest.TestCase):
                     if length >= 512:
                         self.assertIsInstance(decode(raw, self.index)["hashes"], Prefix)
 
+    def test_segmented_view_matches_list_at_stride_boundaries(self):
+        rng = random.Random(128)
+        for cut in (512, 1024, 1537, 2048):
+            tail = [f"{n:064x}" for n in range(63)]
+            view = Prefix(self.seq, cut, tail)
+            expected = self.keys[:cut] + tail
+            self.assertIs(prediction_keys(dict(hashes=view), 8, 131073, self.seq, self.now,
+                                          segmented=True), view)
+            for pos in (0, -1, -len(view), cut, cut-1, len(view)-1):
+                self.assertEqual(view[pos], expected[pos])
+            for pos in (len(view), -len(view)-1):
+                with self.assertRaises(IndexError):
+                    _ = view[pos]
+            for step in (-2, 1, 2, 3, 8, 32, 128):
+                for _ in range(30):
+                    idx = slice(rng.randrange(-2200, 2200), rng.randrange(-2200, 2200), step)
+                    self.assertEqual(view[idx], expected[idx])
+            for bad in (self.keys[0], "z"*64, tail[1]):
+                with self.assertRaises(ValueError):
+                    prediction_keys(dict(hashes=Prefix(self.seq, cut, tail+[bad])),
+                                    8, 131073, self.seq, self.now, segmented=True)
+
     def test_invalid_empty_and_nonfinite(self):
         prefix = json.dumps(dict(op="predict", scope=self.scope, hashes=self.keys)).encode()
         for bad in (prefix[:-1], prefix+b"extra", prefix[:-2]+b',]}',
@@ -79,11 +101,47 @@ class WireTests(unittest.TestCase):
         with patch("kvshadow.wire.time.time", return_value=(self.now+90010)/1000):
             self.assertEqual(decode(raw, self.index), event)
 
+    def test_sparse_tail_checks_use_only_needed_positions(self):
+        class Dense(list):
+            reads = 0
+
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    raise AssertionError("unexpected full projection")
+                self.reads += 1
+                return super().__getitem__(key)
+
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=1, tokens=32, window=4)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        keys = Dense(self.keys)
+        def match():
+            return ctl.match("west", "STORAGE", self.scope, keys)
+
+        self.assertEqual(match(), 0)
+        self.assertEqual(keys.reads, 0)
+        projected = self.keys[3::4]
+        for rank in range(8):
+            ctl.entry("west", "STORAGE", self.scope, "store", projected, rank, group=layout.groups[0])
+        self.assertEqual(match(), 16384)
+        self.assertEqual(keys.reads, 7)
+        for slot in (-3, -8, -12):
+            ctl.entry("west", "STORAGE", self.scope, "drop", [projected[slot]], 4, group=layout.groups[0])
+            reference = ctl.entry("west", "STORAGE", self.scope, "lookup",
+                                  projected, group=layout.groups[0])
+            self.assertEqual(match(), reference)
+        with patch("kvshadow.catalog.time.time", return_value=self.now//1000+91):
+            self.assertEqual(match(), 0)
+
     def test_randomized_matches_and_invalidations(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         cfg["block_tokens"] = 8
         layout = Layout(8, [dict(id=0,tokens=16,window=3),dict(id=7,tokens=32),dict(id=9,tokens=8)])
-        cfg["sources"]["west"].update(protocol=2,layout_id=layout.signature,groups=layout.export())
+        for src in cfg["sources"].values():
+            src.update(protocol=2,layout_id=layout.signature,groups=layout.export())
         ctl = Control(cfg)
         self.addCleanup(ctl.close)
         east, west, *batch, q, _, _ = events()

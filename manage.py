@@ -18,7 +18,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.3"
+VERSION = "1.3.4"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -225,6 +225,7 @@ def check_state(root, d):
 def config(args):
     from kvshadow.hardware import NATIVE_ONLY, detect, require_tier, restricted
     from kvshadow.native import private_dir
+    from kvshadow.nexus import ASSETS, read
 
     require(args.port is None or 1 <= args.port <= 65535, "invalid metrics port")
     require(15 <= args.interval <= 300, "interval must be 15..300 seconds")
@@ -236,12 +237,11 @@ def config(args):
         require(not log.lower().endswith(".spill"), "use --spill-file for spill metadata, not --log")
     asset = None
     if args.asset:
-        from kvshadow.nexus import ASSETS
-        a = json.loads(args.asset.read_text())
-        require(set(a) == set(ASSETS) and all(isinstance(v, str) and
+        a = read(args.asset)
+        require(isinstance(a, dict) and set(a) == set(ASSETS) and all(isinstance(v, str) and
                 re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", v) for v in a.values()), "invalid asset")
         asset = a
-    manifest = json.loads(args.manifest.read_text()) if args.manifest else {}
+    manifest = read(args.manifest) if args.manifest else {}
     require(isinstance(manifest, dict), "invalid manifest")
     hardware = detect(args.hardware, (asset or {}).get("hardware_profile"),
                       manifest.get("hardware_profile"), manifest.get("hardware"))
@@ -295,7 +295,8 @@ def config(args):
                 "nonempty tenant, weights, engine, dtype, tokenizer and template required")
         parallel = manifest.get("parallel")
         require(isinstance(parallel, dict) and type(parallel.get("tp")) is int
-                and parallel["tp"] > 0 and parallel.get("pp") == parallel.get("dp") == 1
+                and parallel["tp"] > 0 and all(type(parallel.get(k)) is int and parallel[k] == 1
+                                               for k in ("pp", "dp"))
                 and isinstance(manifest.get("layout"), dict) and manifest["layout"],
                 "requires one replica and an explicit KV layout")
         ns = namespace(**manifest)
@@ -806,10 +807,22 @@ def uninstall(root, d, dry):
 
 
 class CliParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
     def error(self, message):
         # Never echo untrusted option values into the agent's logs.
         print(json.dumps(dict(ok=False, error="invalid_arguments")))
         self.exit(2)
+
+
+class UniqueOption(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        seen = "_seen_" + self.dest
+        if getattr(namespace, seen, False):
+            parser.error("duplicate option")
+        setattr(namespace, seen, True)
+        setattr(namespace, self.dest, values)
 
 
 def parser():
@@ -820,30 +833,39 @@ def parser():
     control.add_argument("config", type=Path)
     control.add_argument("--dispatch", action="store_true", help="allow local Agent hints")
     control.add_argument("--nexus-dir", type=Path, help="publish final request choices")
+    route = cmds.add_parser("route", help="answer local Nexus routing queries")
+    route.add_argument("directory", type=Path)
+    sink = cmds.add_parser("agent-sink", help="receive V6 shadow requests and feedback")
+    sink.add_argument("directory", type=Path)
+    sink.add_argument("--binary", required=True, type=Path, action=UniqueOption)
+    sink.add_argument("--tokenizer", required=True, type=Path, action=UniqueOption)
+    sink.add_argument("--sha256", required=True, action=UniqueOption)
+    sink.add_argument("--model", required=True, action=UniqueOption)
+    sink.add_argument("--drain-seconds", type=int, default=10, action=UniqueOption)
     cmds.add_parser("benefit", help="analyse paired JSON from stdin")
     hints = cmds.add_parser("hint-config", help="derive read-only hint overlay from stdin")
     hints.add_argument("--agent-dir", type=Path, required=True)
     hints.add_argument("--generation", help="storage digest if absent from the tier")
-    hints.add_argument("--hardware", choices=["auto", "gb10"], default="auto")
+    hints.add_argument("--hardware", choices=["auto", "gb10"], default="auto", action=UniqueOption)
     for cmd in ("install", "uninstall", "status", "doctor", "sample"):
         sub = cmds.add_parser(cmd, aliases=["unstall"] if cmd == "uninstall" else [])
-        default = BASE if (BASE / MARK).is_file() else Path.home() / ".kv-shadow"
-        sub.add_argument("--prefix", type=Path, default=default)
+        default = BASE if os.path.lexists(BASE / MARK) else Path.home() / ".kv-shadow"
+        sub.add_argument("--prefix", type=Path, default=default, action=UniqueOption)
         if cmd in ("install", "uninstall"):
             sub.add_argument("--dry-run", action="store_true")
         if cmd == "install":
             src = sub.add_mutually_exclusive_group()
             src.add_argument("--log", type=Path, help="read dsgb10 rank 0 log")
             src.add_argument("--port", type=int, help="read loopback vLLM metrics")
-            sub.add_argument("--asset", type=Path, help="emit Nexus v1 file for --log")
-            sub.add_argument("--hardware", choices=["auto", "gb10"], default="auto",
+            sub.add_argument("--asset", type=Path, action=UniqueOption, help="emit Nexus v1 file for --log")
+            sub.add_argument("--hardware", choices=["auto", "gb10"], default="auto", action=UniqueOption,
                              help="GB10 permits only engine-owned NVMe and observation")
             sub.add_argument("--spill-file", type=Path,
                              help="optional native file for allocation and device metadata only")
             sub.add_argument("--interval", type=int, default=120)
             sub.add_argument("--systemd", action="store_true", help="user observation timer")
             sub.add_argument("--native", choices=["auto", "off", "required"], default="auto")
-            sub.add_argument("--manifest", type=Path, help="opt-in vLLM tier identity")
+            sub.add_argument("--manifest", type=Path, action=UniqueOption, help="opt-in vLLM tier identity")
             sub.add_argument("--backend", choices=["auto", "observe", "cpu", "fs", "gds", "arena"],
                              default="auto")
             sub.add_argument("--cache-root", type=Path, help="engine-owned private filesystem root")
@@ -862,6 +884,10 @@ def parser():
 def main(args):
     os.umask(0o077)
     sys.path.insert(0, str(BASE))
+    if not os.path.lexists(BASE / MARK):
+        require(not os.path.lexists(BASE / RECEIPTS) and not os.path.lexists(BASE / "interpreter")
+                and ((BASE / "tools/package_release.py").is_file() or (BASE / "SHA256SUMS").is_file()),
+                "missing installation metadata or release manifest")
     given = args.prefix.expanduser()
     require(given.is_absolute() and given.name and ".." not in given.parts, "use absolute prefix")
     root = given.parent.resolve(strict=True) / given.name
@@ -901,17 +927,56 @@ def main(args):
         return root, status(root, d)
 
 
+def external_directory(path):
+    from kvshadow.native import private_dir
+    root = private_dir(path)
+    require(not root.is_relative_to(BASE) and not BASE.is_relative_to(root)
+            and not any(os.path.lexists(p / MARK) for p in (root, *root.parents)),
+            "use a dedicated directory outside the installation")
+    return root
+
+
+def listener(args):
+    root = external_directory(args.directory)
+
+    def notify(state, **counts):
+        print(json.dumps(dict(ok=state != "timed_out", action=args.action,
+                              state=state, **counts)), flush=True)
+
+    if args.action == "route":
+        from kvshadow.route import Server
+        with Server(root) as server:
+            server.run(notify)
+        notify("stopped")
+    else:
+        from kvshadow.agent_sink import serve
+        require(args.binary.is_absolute() and args.binary.is_file()
+                and os.access(args.binary, os.X_OK) and args.tokenizer.is_absolute()
+                and args.tokenizer.is_file() and args.model and re.fullmatch("[a-f0-9]{64}", args.sha256)
+                and 1 <= args.drain_seconds <= 600, "invalid V6 configuration")
+        state, pending = serve(root, args.binary, args.tokenizer, args.sha256, args.model,
+                               notify=notify, drain_seconds=args.drain_seconds)
+        notify(state, pending=pending)
+        if state == "timed_out":
+            sys.exit(1)
+
+
 def run_foreground(args):
     if args.action == "control":
         from kvshadow.control import stream
+        if args.nexus_dir is not None:
+            external_directory(args.nexus_dir)
         stream(args, sys.stdin.buffer)
+    elif args.action in ("route", "agent-sink"):
+        listener(args)
     elif args.action == "hint-config":
         from kvshadow.hardware import detect, require_tier
         from kvshadow.native import add_hints, private_dir
         require_tier(detect(args.hardware))
         raw = sys.stdin.buffer.read(262145)
         require(len(raw) <= 262144, "oversize configuration")
-        result = add_hints(json.loads(raw), private_dir(args.agent_dir), args.generation)
+        from kvshadow.wire import parse
+        result = add_hints(parse(raw), private_dir(args.agent_dir), args.generation)
         print(json.dumps(result, allow_nan=False))
     else:
         from kvshadow.benefit import report
@@ -926,13 +991,13 @@ if __name__ == "__main__":
     args = parser().parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
-        if args.action in ("control", "benefit", "hint-config"):
+        if args.action in ("control", "benefit", "hint-config", "route", "agent-sink"):
             with foreground():
                 run_foreground(args)
             sys.exit(0)
         root, result = main(args)
         print(json.dumps(dict(ok=True, action=args.action, prefix=str(root), **result)))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError,
-            OverflowError, sqlite3.Error, subprocess.SubprocessError) as e:
+            OverflowError, sqlite3.Error, subprocess.SubprocessError, RuntimeError) as e:
         print(json.dumps(dict(ok=False, action=args.action, error=str(e))))
         sys.exit(1)

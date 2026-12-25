@@ -1,5 +1,7 @@
 """Replay the observed five-group split-claim lifecycle on a local socket."""
+import json
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -7,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
-from bench.native_readback import fingerprint, verify
+from bench.native_readback import fingerprint, verify, verify_hook
 from kvshadow.hints import Channel, Inbox
 from kvshadow.layout import Layout
 
@@ -28,6 +30,88 @@ class ReadbackTests(unittest.TestCase):
             self.assertEqual(initial["source_files"], 1)
             module.write_text("x = 2")
             self.assertNotEqual(fingerprint(folder), initial)
+
+    def test_agent_extension_split_claim_and_layout_binding(self):
+        """Actual plugin + synthetic engine surfaces. No vLLM or KV allocation."""
+        class Tier:
+            def __init__(self, access_mode):
+                self._offloading_spec = spec
+                self._primary_kv_view = NS(nbytes=4 << 20)
+                self.block_size_bytes = 4096
+
+            def serve_external_requests(self, parent):
+                raise NotImplementedError
+
+        class Parent:
+            def on_new_request(self, req):
+                self.active = req
+
+            def on_request_finished(self, req):
+                self.done = req
+
+            def lookup(self, key, req):
+                return NS(name=self.state)
+
+            def claim_hits(self, keys, req, *, promote):
+                self.claims.append((keys, promote))
+                return NS(job=None, pending_keys=keys, missing_keys=[], rejected_keys=[])
+
+            def is_landing(self, key, req):
+                return bool(self.claims)
+
+        groups = [NS(group_id=i, tokens_per_block=256, sliding_window_size_in_chunks=2 if not i else None)
+                  for i in range(5)]
+        spec = NS(blocks_per_chunk=1, tokens_per_hash=256, kv_bytes_per_chunk=4096,
+                  config=NS(groups=groups))
+        base = NS(ReqContext=lambda req_id: NS(req_id=req_id), LookupResult=NS(MISS="MISS"),
+                  make_offload_key=lambda raw, group: (group, raw))
+        tier = NS(ParentManager=Parent, SecondaryTierManager=Tier, SecondaryTierRequestContext=NS,
+                  JobResult=lambda job_id, success: NS(job_id=job_id, success=success))
+        with patch.dict(sys.modules, {"vllm.v1.kv_offload.base": base,
+                                      "vllm.v1.kv_offload.tiering.base": tier}), \
+                tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            import kvshadow_hint
+            # Import the external plugin by its configured name, without leaving
+            # synthetic engine bindings in the parent package after the test.
+            with patch.dict(vars(kvshadow_hint)):
+                sys.modules.pop("kvshadow_hint.agent_tier", None)
+                from kvshadow_hint.agent_tier import AgentHints
+                root = Path(tmp).resolve()
+                generation = "a"*64
+                hook = AgentHints(root, generation, access_mode="read", protocol=2)
+                try:
+                    profile = json.loads((root/"layout.json").read_bytes())
+                    verify_hook(hook, profile, spec, generation)
+                    for field, value in (("generation", "b"*64), ("layout_id", "c"*64),
+                                         ("groups", []), ("block_bytes", 128)):
+                        with self.assertRaises(RuntimeError):
+                            verify_hook(hook, dict(profile, **{field: value}), spec, generation)
+                    with self.assertRaises(RuntimeError):
+                        hook.submit_store(None)
+                    parent = Parent()
+                    parent.claims = []
+                    chunks = [[i, f"{i+1:064x}"] for i in range(5)]
+                    client = Channel(root)
+                    try:
+                        self.assertTrue(client.submit(generation, "d"*64, dict(
+                            layout=profile["layout_id"], chunks=chunks), time.monotonic()+2))
+                        for parent.state in ("RETRY", "HIT_PENDING", "HIT_PENDING", "HIT"):
+                            hook.serve_external_requests(parent)
+                            self.assertFalse(hook.disabled)
+                            if parent.state != "HIT":
+                                self.assertTrue(hook.has_pending_work())
+                                self.assertFalse(list(client.receipts()))
+                        receipt, = client.receipts()
+                        self.assertEqual(receipt[::2], ["d"*64, True])
+                        self.assertEqual(parent.claims, [([(g, bytes.fromhex(h)) for g,h in chunks], True)])
+                        self.assertIs(parent.active, parent.done)
+                        self.assertFalse(hook.has_pending_work())
+                        self.assertFalse(hook.get_finished_jobs())
+                    finally:
+                        client.close()
+                finally:
+                    hook.shutdown()
+                self.assertFalse(list(root.iterdir()))
 
     def test_claim_trace(self):
         temp = tempfile.TemporaryDirectory(dir="/tmp")

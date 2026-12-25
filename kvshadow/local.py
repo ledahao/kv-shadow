@@ -5,6 +5,7 @@ import secrets
 import signal
 import socketserver
 import stat
+import time
 from contextlib import AbstractContextManager
 from pathlib import Path
 
@@ -32,7 +33,7 @@ class Writer(AbstractContextManager):
                 or not os.path.samestat(os.fstat(self.fd), private_dir(self.root).lstat())):
             raise ValueError("writer lost directory ownership")
 
-    def replace(self, name, raw):
+    def replace(self, name, raw, *, expected):
         """Pin temporary file creation, publication and cleanup to the locked inode."""
         if not name or name in (".", "..") or Path(name).name != name:
             raise ValueError("invalid output name")
@@ -43,13 +44,24 @@ class Writer(AbstractContextManager):
             with os.fdopen(fd, "wb") as f:
                 f.write(raw)
                 f.flush()
-                os.replace(stage, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                self.check()
+                if expected is None:
+                    os.link(stage, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                    os.unlink(stage, dir_fd=self.fd)
+                else:
+                    current = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                    if (not os.path.samestat(expected, current) or current.st_nlink != 1
+                            or current.st_ctime_ns != expected.st_ctime_ns):
+                        raise ValueError("changed publication target")
+                    os.replace(stage, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                stage = None
                 return os.fstat(fd)
         finally:
-            try:
-                os.unlink(stage, dir_fd=self.fd)
-            except FileNotFoundError:
-                pass
+            if stage is not None:
+                try:
+                    os.unlink(stage, dir_fd=self.fd)
+                except FileNotFoundError:
+                    pass
 
     def close(self):
         if self.fd is not None:
@@ -60,11 +72,33 @@ class Writer(AbstractContextManager):
         self.close()
 
 
+def frame(sock, limit, timeout):
+    """One newline-terminated message with an absolute read deadline."""
+    deadline = time.monotonic() + timeout
+    raw = bytearray()
+    while len(raw) < limit:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("frame timeout")
+        sock.settimeout(remaining)
+        data = sock.recv(min(limit - len(raw), 65536))
+        if not data:
+            break
+        raw.extend(data)
+        if b"\n" in data:
+            if raw.endswith(b"\n") and raw.count(b"\n") == 1:
+                return raw
+            break
+    raise ValueError("invalid frame")
+
+
 class LocalServer(socketserver.UnixStreamServer):
     """Never unlink another listener on failed bind or during a rollback."""
 
     _bound = None
     stopping = False
+    drain_at = None
+    accept_feedback = False
 
     def server_bind(self):
         super().server_bind()
@@ -83,18 +117,26 @@ class LocalServer(socketserver.UnixStreamServer):
                 pass
 
     def verify_request(self, request, client_address):
-        return not self.stopping
+        return not self.stopping and (self.drain_at is None or self.accept_feedback)
 
-    def run(self):
+    def draining(self, notify):
+        return False
+
+    def run(self, notify=None):
         # CLI only. Finish the current handler on SIGTERM, never interrupt a
         # summary write. shutdown() would deadlock in the server's own thread.
         def drain(*_):
-            self.stopping = True
+            if self.drain_at is None:
+                self.drain_at = time.monotonic()
 
         previous = signal.signal(signal.SIGTERM, drain)
         self.timeout = .25
         try:
+            if notify:
+                notify("ready")
             while not self.stopping:
+                if self.drain_at is not None and not self.draining(notify):
+                    break
                 self.handle_request()
         finally:
             signal.signal(signal.SIGTERM, previous)

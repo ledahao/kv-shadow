@@ -15,6 +15,7 @@ from pathlib import Path
 
 from kvshadow.hardware import require_tier
 from kvshadow.hints import Channel
+from kvshadow.layout import Layout
 from kvshadow.native import connector
 
 
@@ -33,6 +34,25 @@ def fingerprint(root):
         digest.update(b"\0")
         digest.update(hashlib.sha256(path.read_bytes()).digest())
     return dict(source_files=len(files), source_sha256=digest.hexdigest())
+
+
+def verify_hook(hook, profile, spec, generation):
+    """Reject stale layout metadata or a different hint extension on sys.path."""
+    from kvshadow_hint.agent_tier import AgentHints
+    from vllm.v1.kv_offload.base import ReqContext
+
+    expected = Path(__file__).resolve().parents[1] / "kvshadow/agent_tier.py"
+    check(type(hook) is AgentHints and Path(inspect.getfile(AgentHints)).resolve() == expected,
+          "unexpected hint module")
+    check(not hook.disabled and profile == hook.profile, "inactive or stale hint profile")
+    layout = Layout.from_spec(spec)
+    check(profile["api"] == "claim" and profile["protocol"] == 2 and
+          profile["generation"] == generation and profile["block_tokens"] == layout.unit and
+          profile["block_bytes"] == spec.kv_bytes_per_chunk and
+          profile["layout_id"] == layout.signature and profile["groups"] == layout.export(),
+          "incompatible hint layout")
+    req = ReqContext(req_id="check-read-only")
+    check(hook.on_new_request(req).receives_stores is False, "hint extension accepts writes")
 
 
 def seed(spec, tier, keys, payload):
@@ -66,14 +86,14 @@ def seed(spec, tier, keys, payload):
         writer.shutdown()
 
 
-def readback(manager, agent, keys, chunks, payload):
+def readback(manager, agent, keys, chunks, payload, spec, generation):
     from vllm.v1.kv_offload.base import LookupResult, ReqContext, ScheduleEndContext
 
     profile = json.loads((agent/"layout.json").read_text())
     primary = manager.primary_tier
     step = ScheduleEndContext(*[[] for _ in ScheduleEndContext._fields])
     hook = manager.secondary_tiers[-1]
-    check(profile["api"] == "claim" and profile["protocol"] == 2, "unexpected native API")
+    verify_hook(hook, profile, spec, generation)
     check(len(profile["groups"]) == len(keys), "missing offload groups")
     client = Channel(agent)
 
@@ -173,12 +193,13 @@ def verify(expected=None):
         factory = spec.get_manager
         manager = factory(None) if "offloading_parent" in inspect.signature(factory).parameters else factory()
         try:
-            result = readback(manager, agent, keys, chunks, payload)
+            result = readback(manager, agent, keys, chunks, payload, spec, options["generation"])
         finally:
             manager.shutdown()
         check(not list(agent.iterdir()), "hint files left behind")
     return dict(schema="kv-shadow.readback.v1", source="synthetic", version=vllm.__version__,
-                python=sys.version.split()[0], tp_metadata=8, gpu_inference=False, **info, **result)
+                python=sys.version.split()[0], tp_metadata=8, gpu_inference=False,
+                plugin_in_target_process=True, nvme_measured=False, **info, **result)
 
 
 if __name__ == "__main__":

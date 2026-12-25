@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .long_ab import LENGTHS, PROFILES, PROTOCOL
+from .wire import parse
 
 ASSETS = ("cluster_id", "group_id", "replica_id", "model_revision", "hardware_profile")
 STATES = {
@@ -33,7 +34,7 @@ def read(path):
         data = f.read(262145)
     if len(data) > 262144:
         raise ValueError("Oversize input")
-    return json.loads(data)
+    return parse(data)
 
 
 def num(x, low=0, high=1e18):
