@@ -105,6 +105,10 @@ class Handler(socketserver.StreamRequestHandler):
                 and a["model"] == q["model"]
                 and 0 <= time.time() * 1000 - a["stamp_ms"] <= 2000
             ):
+                # A reset or replacement can race the read of the old inode.
+                current = entry.lstat()
+                if not os.path.samestat(info, current) or info.st_ctime_ns != current.st_ctime_ns:
+                    return
                 self.wfile.write(data + b"\n")
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
             return

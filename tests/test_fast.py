@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kvshadow.blocks import chain
 from kvshadow.fast import Matcher
@@ -49,6 +50,31 @@ class Fast(unittest.TestCase):
                 path.unlink()
                 path.write_bytes(b"replacement")
             self.assertEqual(path.read_bytes(), b"replacement")
+
+    def test_nexus_does_not_return_a_withdrawn_reply(self):
+        from kvshadow.publish import write_reply
+        from kvshadow.route import valid_reply
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            key = "e"*64
+            row = dict(backend="east", input_tokens=17, matched_tokens=0, estimated_ttft_ms=6,
+                       rank_count=1)
+            write_reply(root, dict(key=key, model="m", stamp_ms=int(time.time()*1000),
+                                   choices=[row, dict(row, backend="west")]))
+
+            def invalidate(reply, name):
+                (root / key).unlink()
+                return valid_reply(reply, name)
+
+            with Server(root) as server, socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(2)
+                client.connect(server.server_address)
+                client.sendall(json.dumps(dict(key=key, model="m")).encode() + b"\n")
+                with patch("kvshadow.route.valid_reply", side_effect=invalidate):
+                    server.handle_request()
+                self.assertFalse((root / key).exists())
+                self.assertEqual(client.recv(4096), b"")
 
     def test_nexus_rejects_linked_prediction(self):
         from kvshadow.publish import write_reply

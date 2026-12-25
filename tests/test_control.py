@@ -74,10 +74,51 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(reply["choices"][1]["matched_tokens"], 480)
         self.assertNotIn(q["hashes"][0], json.dumps(reply))
         ctl.handle(dict(self.batch[-1], op="drop", hashes=q["hashes"][15:16]))
+        self.assertFalse((self.root / q["key"]).exists())
         self.assertEqual(ctl.handle(dict(q, key="0"*64))["matched_tokens"], 240)
         ctl.handle(dict(self.batch[-1], op="reset"))
+        self.assertFalse((self.root / ("0"*64)).exists())
         self.assertEqual(ctl.handle(dict(q, key="1"*64))["action"], "fallback")
         self.assertEqual(ctl.handle(self.stats)["metadata_rows"], 0)
+
+    def test_scoped_clear_and_unhealthy_backend_withdraw_advice(self):
+        ctl = self.open()
+        q = self.query
+        other = dict(q, key="1"*64, scope="2"*64)
+        for e in (q, other):
+            self.assertTrue(ctl.handle(e)["published"])
+        ctl.handle(dict(self.batch[-1], op="clear"))
+        self.assertFalse((self.root / q["key"]).exists())
+        self.assertTrue((self.root / other["key"]).exists())
+        ctl.handle(dict(self.batch[1], kv_fill=.95))
+        self.assertFalse((self.root / other["key"]).exists())
+        for i, change in enumerate((dict(healthy=False), dict(host_free_mib=100),
+                                    dict(disk_free_mib=100), dict(epoch="old"))):
+            ctl.handle(self.batch[1])
+            self.assertTrue(ctl.handle(dict(q, ticket=str(i+3)*64))["published"])
+            if "epoch" in change:
+                with self.assertRaises(ValueError):
+                    ctl.handle(dict(self.batch[1], **change))
+            else:
+                ctl.handle(dict(self.batch[1], **change))
+            self.assertFalse((self.root / q["key"]).exists())
+
+    def test_reset_preserves_modified_or_replaced_files(self):
+        ctl = self.open()
+        edited, replaced, linked, gone = paths = [self.root / (str(i)*64) for i in range(4)]
+        for path in paths:
+            self.assertTrue(ctl.handle(dict(self.query, key=path.name))["published"])
+        edited.write_bytes(b"user data")
+        edited_copy = self.root / "replacement"
+        edited_copy.write_bytes(b"new")
+        edited_copy.replace(replaced)
+        os.link(linked, self.root / "other-name")
+        gone.unlink()
+        ctl.handle(dict(self.batch[-1], op="reset"))
+        self.assertEqual(edited.read_bytes(), b"user data")
+        self.assertEqual(replaced.read_bytes(), b"new")
+        self.assertTrue(linked.exists())
+        self.assertFalse(ctl.published)
 
     def test_scope_epoch_generation_staleness(self):
         ctl = self.open()

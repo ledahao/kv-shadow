@@ -11,6 +11,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.5"
+VERSION = "1.3.6"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -481,11 +482,16 @@ def unlink_units(root, created):
 def enable(root, created):
     paths = timer_paths(root)
     started = False
+    made = []
     try:
         for p in reversed(created):
+            require(p.parent.resolve() == p.parent, "linked systemd directory")
             p.mkdir(mode=0o700)
+            made.append((p, p.lstat()))
         for link, target in paths:
+            require(link.parent.resolve() == link.parent, "linked systemd directory")
             link.symlink_to(target)
+            made.append((link, link.lstat()))
         ctl("daemon-reload")
         started = True
         ctl("start", paths[1][0].name)
@@ -494,7 +500,17 @@ def enable(root, created):
         if started:
             with contextlib.suppress(Exception):
                 ctl("stop", paths[1][0].name, paths[0][0].name)
-        unlink_units(root, created)
+        # A concurrent installer may have won mkdir or symlink even if its
+        # target is identical. Never infer ownership from the planned paths.
+        for path, owned in reversed(made):
+            with contextlib.suppress(OSError):
+                if path.parent.resolve() != path.parent or not os.path.samestat(owned, path.lstat()):
+                    continue
+                if stat.S_ISLNK(owned.st_mode):
+                    if path.lstat().st_ctime_ns == owned.st_ctime_ns:
+                        path.unlink()
+                else:
+                    path.rmdir()
         with contextlib.suppress(Exception):
             ctl("daemon-reload")
         raise
@@ -504,6 +520,9 @@ def disable(root, d):
     check_timer(root, True)
     paths = timer_paths(root)
     ctl("stop", paths[1][0].name, paths[0][0].name)
+    check_timer(root, True)
+    require(metadata(root) == d, "installation changed during timer shutdown")
+    validate(root, d)
     allowed = [paths[2][0].parent, paths[0][0].parent,
                Path.home() / ".config/systemd", Path.home() / ".config"]
     unlink_units(root, [p for p in allowed if str(p) in d["created_dirs"]])
@@ -512,6 +531,22 @@ def disable(root, d):
     except BaseException:
         enable(root, missing_dirs(root))
         raise
+
+
+def timer_attached(root):
+    """A cancelled installation may have removed every unit before stopping cleanup."""
+    paths = timer_paths(root)
+    if any(os.path.lexists(link) for link, _ in paths):
+        check_timer(root, True)
+        return True
+    check_timer(root, False)
+    for link, _ in paths[:2]:
+        state = subprocess.run(
+            ["systemctl", "--user", "show", "--property=ActiveState", "--value", link.name],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=20, check=True)
+        require(state.stdout.strip() == b"inactive", "missing timer links with unconfirmed state")
+    check_timer(root, False)
+    return False
 
 
 def status(root, d):
@@ -694,6 +729,7 @@ def install(root, args):
         return dict(plan="install", **budget, private_runtime=private, config=c, changed=False)
     created = missing_dirs(root) if c["systemd"] else []
     stage = Path(tempfile.mkdtemp(dir=root.parent, prefix=".kv-stage-"))
+    staged = identity(stage)
     try:
         for name in src:
             target = stage / name
@@ -738,17 +774,25 @@ def install(root, args):
         d["files"] = inventory(stage)
         (stage / MARK).write_text(json.dumps(d, sort_keys=True) + "\n")
         validate(stage, d)
+        require(d["identity"] == staged and not stage.is_symlink(), "staging directory changed")
         require(not os.path.lexists(root), "prefix changed during staging")
         stage.rename(root)
         try:
             if c["systemd"]:
                 enable(root, created)
         except BaseException:
-            root.rename(stage)
+            # systemctl can take many seconds. Recheck the same installation
+            # and its inventory before putting it back on the cleanup path.
+            with instance_lock(root, fcntl.LOCK_EX):
+                require(metadata(root) == d, "changed installation during timer setup")
+                validate(root, d)
+                require(not os.path.lexists(stage), "staging path reused during timer setup")
+                root.rename(stage)
             raise
         return dict(**status(root, d), changed=True)
     finally:
-        if stage.exists():
+        if (stage.is_dir() and not stage.is_symlink() and not stage.is_mount()
+                and identity(stage) == staged):
             shutil.rmtree(stage)
 
 
@@ -800,11 +844,10 @@ def uninstall(root, d, dry):
             for suffix in ("-shm", "-wal", "-journal"):
                 require(not os.path.lexists(root / "cache" / ("index.sqlite" + suffix)),
                         "unresolved SQLite sidecars, check shutdown before uninstall")
-        if d["config"]["systemd"]:
-            check_timer(root, True)
+        attached = d["config"]["systemd"] and timer_attached(root)
         if dry:
             return dict(plan="uninstall", changed=False, **status(root, d))
-        if d["config"]["systemd"]:
+        if attached:
             disable(root, d)
         validate(root, d)
         # Never traverse or delete any directory recorded in input flags or KV config.

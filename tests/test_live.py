@@ -49,6 +49,40 @@ class Live(unittest.TestCase):
         self.assertNotIn("prefix_hit_pct", delta)
         self.assertEqual(delta["counts"]["prefix_cache_queries_total"], 20)
 
+    def test_latency_pairs_require_matching_series_and_positive_counts(self):
+        def sample(n, at, label, count):
+            rows = [f'vllm:prefix_cache_queries_total{{model_name="m"}} {50*n}',
+                    f'vllm:prefix_cache_hits_total{{model_name="m"}} {20*n}']
+            for name in ("time_to_first_token", "request_prefill_time"):
+                for kind, tags, value in (("sum", 'engine="a"', .6*n),
+                                          ("count", label, count*n),
+                                          ("sum", 'engine="c"', .4*n),
+                                          ("count", 'engine="c"', 3*n)):
+                    rows.append(f'vllm:{name}_seconds_{kind}{{model_name="m",{tags}}} {value}')
+            return dict(parse("\n".join(rows)), at=at)
+
+        for label, count in [('engine="b"', 2), ('engine="a",finished_reason="stop"', 2),
+                             ('engine="a"', 0), ('engine="a"', 2)]:
+            delta = interval(sample(1, 10, label, count), sample(2, 30, label, count))
+            self.assertEqual(delta["prefix_hit_pct"], 40)
+            for name in ("time_to_first_token", "request_prefill_time"):
+                self.assertEqual(delta["counts"][name+"_seconds_sum"], 1)
+                self.assertEqual(delta.get(name+"_mean_ms"),
+                                 200 if count and label == 'engine="a"' else None)
+
+    def test_latency_preserves_small_delta_beside_large_idle_counter(self):
+        def sample(n, at):
+            rows = [f'vllm:prefix_cache_queries_total{{model_name="m"}} {50*n}']
+            for engine, count, value in (("idle", 1, 1e16), ("active", n, .1*n)):
+                labels = f'model_name="m",engine="{engine}"'
+                rows += [f'vllm:time_to_first_token_seconds_sum{{{labels}}} {value}',
+                         f'vllm:time_to_first_token_seconds_count{{{labels}}} {count}']
+            return dict(parse("\n".join(rows)), at=at)
+
+        delta = interval(sample(1, 10), sample(2, 30))
+        self.assertEqual(delta["time_to_first_token_mean_ms"], 100)
+        self.assertNotIn("request_prefill_time_mean_ms", delta)
+
     def test_cost_requires_per_engine_reconciliation(self):
         def sample(stamp, a, b):
             rows = []

@@ -78,7 +78,8 @@ def parse(text):
             raise ValueError("duplicate or excessive metric series")
         # Reconcile finish reasons against token histograms on the same replica.
         # Exclude only the reason dimension from that join, never from reset checks.
-        labels.pop("finished_reason", None)
+        if key in BILLING:
+            labels.pop("finished_reason", None)
         series[identifier] = [n, fingerprint(labels), key]
         data[key] = data.get(key, 0) + n
     if len(models) != 1 or "prefix_cache_queries_total" not in data:
@@ -115,8 +116,16 @@ def interval(a, b, rate=None, currency=None):
         return None
     result = dict(seconds=seconds, counts=d, paired_saving_pct=None, prefetch_verified=None)
     for name in ("time_to_first_token", "request_prefill_time"):
-        if name+"_seconds_count" in d and name+"_seconds_sum" in d:
-            result[name+"_mean_ms"] = ratio(d[name+"_seconds_sum"], d[name+"_seconds_count"], 1000)
+        count, total = name+"_seconds_count", name+"_seconds_sum"
+        samples = [g for g in groups.values() if count in g or total in g]
+        # Subtract per series before summing. A large idle replica can mask a
+        # small increment even if the count on the active replica is exact.
+        for field in (count, total):
+            if field in d:
+                d[field] = math.fsum(g.get(field, 0) for g in samples)
+        if samples and all(count in g and total in g and (g[count] or not g[total])
+                           for g in samples):
+            result[name+"_mean_ms"] = ratio(d[total], d[count], 1000)
     if "prefix_cache_hits_total" in d and all(
             "prefix_cache_hits_total" in g or not g.get("prefix_cache_queries_total")
             for g in groups.values()):

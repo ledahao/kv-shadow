@@ -157,8 +157,9 @@ class OffloadingSpecFactory:
         self.assertFalse(ok["nvme_measured"] or ok["gpu_inference"] or ok["pending_work"])
         self.assertEqual(ok["source_sha256"], expected)
         self.cli(*args, "f"*64, fail=True)
-        self.env["KV_TEST_CORRUPT"] = "1"
-        self.cli(*args, expected, fail=True)
+        for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH"):
+            with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
+                self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
         self.cli("uninstall")
 
@@ -187,12 +188,14 @@ class OffloadingSpecFactory:
 
 MODULES = {
     "base.py": """
+import os
 from collections import namedtuple
 from types import SimpleNamespace as NS
 LookupResult = NS(**{s:NS(name=s) for s in ("HIT","HIT_PENDING","MISS","RETRY")})
 ScheduleEndContext = namedtuple("ScheduleEndContext", "pending finished")
 def ReqContext(req_id): return NS(req_id=req_id)
-def make_offload_key(raw, group): return raw + bytes([group])
+def make_offload_key(raw, group):
+    return raw if os.getenv("KV_TEST_IGNORE_GROUP") else raw + bytes([group])
 """,
     "config.py": """
 from types import SimpleNamespace as NS
@@ -266,16 +269,22 @@ class Manager(ParentManager):
         self.landing = set()
         self.view = None
     def lookup(self, key, req):
+        if os.getenv("KV_TEST_MISSING_FIFTH") and self.view is not None and key[-1] == 4:
+            return L.HIT
         if key not in self.spec.keys: return L.MISS
         if self.view is not None: return L.HIT
         return L.MISS if req.req_id == "before" else L.HIT_PENDING
-    def prepare_load(self, keys, req): return NS(chunk_ids=range(len(keys)))
+    def prepare_load(self, keys, req):
+        if os.getenv("KV_TEST_BAD_SLOT"): return NS(chunk_ids=[i+.5 for i in range(len(keys))])
+        if os.getenv("KV_TEST_NEGATIVE_SLOT"): return NS(chunk_ids=range(-len(keys)-1, -1))
+        return NS(chunk_ids=range(len(keys)))
     def complete_load(self, keys, req): pass
     def get_kv_memoryview(self): return self.view
     def on_schedule_end(self, step):
         if self.landing:
             data = self.spec.file.read_bytes()
             if os.getenv("KV_TEST_CORRUPT"): data = data[::-1]
+            if os.getenv("KV_TEST_NEGATIVE_SLOT"): data += bytes(4096)
             self.view = memoryview(data)
         self.hook.serve_external_requests(self)
     def has_pending_work(self): return self.hook.has_pending_work()

@@ -143,6 +143,20 @@ class Listeners(unittest.TestCase):
         self.assertEqual((data["verified"], data["skipped"], data["scored"]), (1, 5, 1))
         self.call(self.tool, "uninstall")
 
+    def test_exit_after_prediction_does_not_leave_running_summary(self):
+        self.binary.write_text(f"#!{sys.executable}\nimport sys\n"
+                               "sys.stdin.readline()\nprint([1,2,3],flush=True)\n")
+        proc = self.start(*self.sink)
+        self.send(self.request)
+        self.assertEqual(proc.wait(timeout=5), 1)
+        data = json.loads(self.aggregate.read_bytes())
+        self.assertEqual((data["state"], data["pending"]), ("failed", 1))
+        self.assertIsNone(data["hit_accuracy_pct"])
+        self.assertFalse(self.address.exists())
+        with Writer(self.folder):
+            pass
+        self.call(self.tool, "uninstall")
+
     def test_tokenizer_integrity_and_early_exit(self):
         self.lexicon.write_bytes(b"unexpected")
         self.assertIn("mismatch", self.call(*self.sink, fail=True)["error"])

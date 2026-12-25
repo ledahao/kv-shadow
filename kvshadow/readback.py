@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+from numbers import Integral
 from pathlib import Path
 
 from kvshadow.engine import imported_tree
@@ -97,8 +98,14 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
                 try:
                     view = primary.get_kv_memoryview().cast("B")
                     width = profile["block_bytes"]
-                    restored = [bytes(view[int(i)*width:(int(i)+1)*width])
-                                for i in transfer.chunk_ids]
+                    slots = transfer.chunk_ids
+                    check(len(slots) == len(keys) and all(
+                        isinstance(i, Integral) and not isinstance(i, bool)
+                        and 0 <= int(i) < min(spec.num_chunks, len(view)//width)
+                        for i in slots), "invalid primary chunk IDs")
+                    indices = [int(i) for i in slots]
+                    check(len(set(indices)) == len(keys), "aliased primary chunks")
+                    restored = [bytes(view[i*width:(i+1)*width]) for i in indices]
                     check(restored == payload, "restored bytes differ")
                 finally:
                     primary.complete_load(keys, req)
@@ -122,9 +129,9 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         else:
             raise TimeoutError(f"no ready receipt: {dict(hook.inbox.stats)}")
         probe(False)
-        # A distinct lookup must miss, with no additional ready receipt.
+        # Four resident groups cannot compensate for a missing fifth group.
         time.sleep(.26)
-        missing = dict(message, chunks=[[chunks[0][0], "f"*64]])
+        missing = dict(message, chunks=chunks[:-1] + [[chunks[-1][0], "f"*64]])
         deadline = time.monotonic()+2
         check(client.submit(profile["generation"], "d"*64, missing, deadline), "miss submit failed")
         while time.monotonic() < deadline:
@@ -172,9 +179,14 @@ def verify(expected=None, *, scratch="/tmp", source=None):
         spec = TieringOffloadingSpec(cfg)
         width = spec.kv_bytes_per_chunk
         check(width == 4096 and 5 <= spec.num_chunks <= 1024, "unexpected fixture allocation")
-        chunks = [[i, hashlib.sha256(f"chunk-{i}".encode()).hexdigest()] for i in range(len(groups))]
+        # One prefix at the same token boundary must produce independent KV
+        # keys across groups. Distinct input hashes would hide a lost group ID.
+        prefix = hashlib.sha256(b"kv-shadow/shared-prefix").hexdigest()
+        chunks = [[i, prefix] for i in range(len(groups))]
         keys = [base.make_offload_key(bytes.fromhex(h), gid) for gid, h in chunks]
-        payload = [hashlib.shake_256(key).digest(width) for key in keys]
+        check(len(set(keys)) == len(groups), "aliased offload group keys")
+        payload = [hashlib.shake_256(f"kv-shadow/group/{i}".encode()).digest(width)
+                   for i in range(len(groups))]
         seed(spec, extra["secondary_tiers"][0], keys, payload)
         factory = spec.get_manager
         manager = factory(None) if "offloading_parent" in inspect.signature(factory).parameters else factory()

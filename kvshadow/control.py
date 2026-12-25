@@ -15,7 +15,7 @@ from .local import Writer
 from .metrics import ratio
 from .native import private_dir
 from .nexus import read
-from .publish import publish_reply
+from .publish import publish_reply, withdraw
 from .wire import MAX_LINE, PAGE, Prefix, Sequence, decode
 
 
@@ -169,6 +169,7 @@ class Control:
         self.watermarks = {}
         self.stats = Counter()
         self.closed = False
+        self.published = OrderedDict()
         self.writer = Writer(self.output) if self.output else None
 
     def close(self):
@@ -183,6 +184,7 @@ class Control:
             self.projections.clear()
             self.tickets.clear()
             self.recent_tickets.clear()
+            self.published.clear()
         finally:
             if self.writer:
                 self.writer.close()
@@ -205,6 +207,14 @@ class Control:
         row = self.record(name, medium, scope, op, hashes, rank, parent, group)
         return self.index.apply(row, validated_lookup=op == "lookup")
 
+    def invalidate(self, backend=None, scope=None):
+        if not self.published:
+            return
+        for key, (stamp, names, tenant) in list(self.published.items()):
+            if (backend is None or backend in names) and (scope is None or tenant == scope):
+                withdraw(self.writer, key, stamp)
+                del self.published[key]
+
     def ingest(self, event, now):
         name, op = event["backend"], event["op"]
         src = self.sources[name]
@@ -220,6 +230,7 @@ class Control:
             self.index.reload()
             self.syntax.clear()
             self.projections.clear()
+            self.invalidate()
         elif op == "health":
             check(0 <= age < 2000 and event["stamp_ms"] >= self.health.get(name, {}).get("stamp_ms", 0))
             for field in ("queue_ms", "host_free_mib", "disk_free_mib", "kv_fill"):
@@ -227,6 +238,10 @@ class Control:
             check(type(event["healthy"]) is bool)
             self.health[name] = {k: event[k] for k in (
                 "stamp_ms", "healthy", "queue_ms", "host_free_mib", "disk_free_mib", "kv_fill")}
+            if (not event["healthy"] or event["kv_fill"] >= .90
+                    or event["host_free_mib"] < src.get("min_host_mib", 2048)
+                    or event["disk_free_mib"] < src.get("min_disk_mib", 8192)):
+                self.invalidate(name)
         else:
             if src.get("evidence") == "engine_group":
                 check("rank" not in event and event.get("complete_group") is True
@@ -281,6 +296,8 @@ class Control:
                 elif not group.window:
                     sequence.attest(self.index, ns, group.tokens//self.size)
             self.watermarks[stream] = event["stamp_ms"]
+            if op in ("drop", "clear"):
+                self.invalidate(name, scope)
         return dict(ok=True, op=op)
 
     def receipts(self):
@@ -453,6 +470,11 @@ class Control:
             event = dict(event, tool_remaining_ms=wait)
         choices = {name: row for name, src in self.sources.items()
                    if (row := self.candidate(name, src, event, keys, now, verified))}
+        publishable = (self.writer and not wait and base in choices and len(choices) > 1
+                       and all(c["rank_count"] in (1, 8) for c in choices.values()))
+        if not wait and not publishable and key in self.published:
+            withdraw(self.writer, key, self.published[key][0])
+            del self.published[key]
         if base not in choices:
             return dict(action="fallback", reason="base_unavailable", submitted=False)
         first = choices[base]
@@ -465,12 +487,15 @@ class Control:
         stamp = min(event["stamp_ms"], *(c["stamp_ms"] for c in choices.values()))
         check(0 <= time.time() * 1000 - stamp < 2000)
         published = False
-        if self.writer and not wait and len(choices) > 1 and all(
-                c["rank_count"] in (1, 8) for c in choices.values()):
+        if publishable:
             fields = ("backend", "input_tokens", "matched_tokens", "estimated_ttft_ms", "rank_count")
             reply = dict(key=key, stamp_ms=stamp, model=self.model,
                          choices=[{k: c[k] for k in fields} for c in choices.values()])
-            publish_reply(self.writer, reply)
+            receipt = publish_reply(self.writer, reply)
+            self.published[key] = receipt, tuple(choices), event["scope"]
+            self.published.move_to_end(key)
+            if len(self.published) > 512:
+                self.published.popitem(last=False)
             published = True
         start = time.monotonic()
         submitted = False
@@ -590,6 +615,7 @@ class Control:
             except (TypeError, KeyError, ValueError):
                 if isinstance(event.get("backend"), str):
                     self.health.pop(event["backend"], None)
+                    self.invalidate(event["backend"])
                 raise
         if op == "predict":
             return self.decide(event, now)

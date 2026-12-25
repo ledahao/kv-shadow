@@ -225,8 +225,8 @@ class Sink(LocalServer):
 
     def handle_timeout(self):
         # Idle sinks still expire unreturned tickets, without heartbeat writes.
-        if self.child is not None and self.child.poll() is not None and self.drain_at is None:
-            self.failed = self.stopping = True
+        if self.tokenizer_exited():
+            self.save_summary()
             return
         before = len(self.forecast.pending)
         self.forecast.expire()
@@ -248,7 +248,12 @@ class Sink(LocalServer):
         self.save_summary()
         return False
 
+    def tokenizer_exited(self):
+        return self.drain_at is None and self.child is not None and self.child.poll() is not None
+
     def save_summary(self):
+        if self.tokenizer_exited():
+            self.failed = self.stopping = True
         self.writer.check()
         if os.path.lexists(self.summary):
             st = self.summary.lstat()

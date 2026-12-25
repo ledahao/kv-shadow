@@ -563,6 +563,60 @@ else:
         self.call("uninstall", fail=True)
         self.assertTrue(self.root.exists())
 
+    def test_timer_failure_only_cleans_paths_created_by_this_attempt(self):
+        import manage
+
+        with patch.object(Path, "home", return_value=self.home), patch.object(manage, "ctl"):
+            planned = manage.missing_dirs(self.root)
+            planned[-1].mkdir()
+            with self.assertRaises(FileExistsError):
+                manage.enable(self.root, planned)
+            self.assertTrue(planned[-1].exists())
+            first, (link, target), last = manage.timer_paths(self.root)
+            last[0].parent.mkdir(parents=True)
+            link.symlink_to(target)
+            with self.assertRaises(FileExistsError):
+                manage.enable(self.root, [])
+            self.assertTrue(link.is_symlink())
+            self.assertFalse(os.path.lexists(first[0]))
+            self.assertFalse(os.path.lexists(last[0]))
+
+    def test_timer_failure_preserves_an_edit_during_startup(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--log", str(LOG), "--systemd", "--native", "off"])
+        note = self.root / "user.txt"
+
+        def start(*cmd):
+            if cmd[0] == "start":
+                if modified:
+                    note.write_text("preserve")
+                raise RuntimeError("start failed")
+
+        with (patch.object(Path, "home", return_value=self.home), patch.object(manage, "check_timer"),
+              patch.object(manage, "ctl", side_effect=start)):
+            for modified in (False, True):
+                with self.subTest(modified=modified):
+                    with self.assertRaisesRegex(ValueError if modified else RuntimeError,
+                                                "user.txt" if modified else "start failed"):
+                        manage.install(self.root, args)
+                    self.assertEqual(self.root.exists(), modified)
+                    self.assertFalse((self.home / ".config").exists())
+                    self.assertFalse(list(self.home.glob(".kv-stage*")))
+            self.assertEqual(note.read_text(), "preserve")
+            note.rename(self.home / "saved.txt")
+            record = manage.metadata(self.root)
+            with patch.object(manage.subprocess, "run") as show:
+                show.return_value.stdout = b"active\n"
+                with self.assertRaisesRegex(ValueError, "unconfirmed state"):
+                    manage.uninstall(self.root, record, False)
+                self.assertTrue(self.root.exists())
+                show.return_value.stdout = b"inactive\n"
+                self.assertEqual(manage.uninstall(self.root, record, True)["plan"], "uninstall")
+                self.assertTrue(manage.uninstall(self.root, record, False)["changed"])
+                self.assertFalse(self.root.exists())
+            self.assertEqual((self.home / "saved.txt").read_text(), "preserve")
+
     @unittest.skipUnless(sys.platform == "linux", "Linux user units")
     def test_timer_rollback_clean_and_foreign_unit(self):
         ctl = self.home / "systemctl"

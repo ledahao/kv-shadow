@@ -88,7 +88,23 @@ def publish_reply(writer, reply):
                 count += 1
             if count >= 512:
                 raise ValueError("publisher full")
-    writer.replace(key, raw, expected=previous)
+    return writer.replace(key, raw, expected=previous)
+
+
+def withdraw(writer, key, expected):
+    """Withdraw only the unmodified prediction this writer published."""
+    writer.check()
+    if not re.fullmatch("[a-f0-9]{64}", key):
+        raise ValueError("invalid request key")
+    try:
+        current = os.stat(key, dir_fd=writer.fd, follow_symlinks=False)
+        if (stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+                and os.path.samestat(expected, current)
+                and current.st_ctime_ns == expected.st_ctime_ns
+                and current.st_size == expected.st_size):
+            os.unlink(key, dir_fd=writer.fd)
+    except FileNotFoundError:
+        pass
 
 
 def owned(directory, name, expected):
