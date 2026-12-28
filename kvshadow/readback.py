@@ -5,6 +5,7 @@ GPU, model or existing cache directory is opened. Results are JSON.
 """
 import hashlib
 import inspect
+import json
 import sys
 import tempfile
 import threading
@@ -33,7 +34,14 @@ def verify_hook(hook, profile, spec, generation):
     expected = Path(__file__).resolve().parents[1] / "kvshadow/agent_tier.py"
     check(type(hook) is AgentHints and Path(inspect.getfile(AgentHints)).resolve() == expected,
           "unexpected hint module")
-    check(not hook.disabled and profile == hook.profile, "inactive or stale hint profile")
+    # Python mapping equality would also accept 2.0 for protocol 2 and
+    # False for group 0. The wire profile must echo the typed layout.
+    check(not hook.disabled and json.dumps(profile, sort_keys=True, allow_nan=False) ==
+          json.dumps(hook.profile, sort_keys=True, allow_nan=False), "inactive or stale hint profile")
+    capacity = hook._primary_kv_view.nbytes
+    check(type(capacity) is int and 0 < capacity <= 4 << 20 and
+          capacity == spec.num_chunks * spec.kv_bytes_per_chunk and
+          profile["cpu_mib"] == capacity >> 20, "inconsistent primary capacity")
     layout = Layout.from_spec(spec)
     check(profile["api"] == "claim" and profile["protocol"] == 2 and
           profile["generation"] == generation and profile["block_tokens"] == layout.unit and
@@ -94,10 +102,10 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         check(not hook.disabled and not any(hook.inbox.stats[k]
               for k in ("failed", "errors", "expired", "rejected")), "native hint lifecycle failed")
 
-    def probe(empty, group=None):
+    def probe(empty, group=None, *, after_miss=False):
         selected = keys if group is None else [keys[group]]
         expected = payload if group is None else [payload[group]]
-        name = "before" if empty else "after"
+        name = "before" if empty else ("after-miss" if after_miss else "after")
         req = ReqContext(req_id=name if group is None else f"{name}-{group}")
         primary.on_new_request(req)
         try:
@@ -174,6 +182,8 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         else:
             raise TimeoutError("miss not observed")
         check(hook.inbox.hits_before_miss == len(keys) - 1, "unexpected negative probe boundary")
+        # A failed promotion must not discard or overwrite resident siblings.
+        probe(False, after_miss=True)
         check(hook.inbox.stats["accepted"] == 2 and hook.inbox.stats["miss"] == 1
               and hook.inbox.stats["ready"] == 1 and hook.inbox.active is None
               and not hook.inbox.completed and not hook.has_pending_work()
@@ -212,7 +222,8 @@ def verify(expected=None, *, scratch="/tmp", source=None):
             cache=c.OffloadingCacheConfig(tokens_per_hash=256, blocks_per_chunk=1), parallel=parallel)
         spec = TieringOffloadingSpec(cfg)
         width = spec.kv_bytes_per_chunk
-        check(width == 4096 and 5 <= spec.num_chunks <= 1024, "unexpected fixture allocation")
+        check(type(width) is int and width == 4096 and type(spec.num_chunks) is int
+              and 5 <= spec.num_chunks <= 1024, "unexpected fixture allocation")
         # One prefix at the same token boundary must produce independent KV
         # keys across groups. Distinct input hashes would hide a lost group ID.
         prefix = hashlib.sha256(b"kv-shadow/shared-prefix").hexdigest()

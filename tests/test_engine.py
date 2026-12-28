@@ -160,7 +160,8 @@ class OffloadingSpecFactory:
         for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH",
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
-                      "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY"):
+                      "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
+                      "WRONG_CAPACITY", "POST_MISS"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -213,7 +214,7 @@ def JobResult(job_id, success): return NS(job_id=job_id, success=success)
 class SecondaryTierManager:
     def __init__(self, access_mode, spec):
         self._offloading_spec = spec
-        self._primary_kv_view = NS(nbytes=4 << 20)
+        self._primary_kv_view = NS(nbytes=(8 if os.getenv("KV_TEST_WRONG_CAPACITY") else 4) << 20)
         self.block_size_bytes = 4096
     def serve_external_requests(self, parent): pass
 class ParentManager:
@@ -287,6 +288,7 @@ class Manager(ParentManager):
         self.landing = set()
         self.view = None
     def lookup(self, key, req):
+        if os.getenv("KV_TEST_POST_MISS") and req.req_id == "after-miss": return L.MISS
         if os.getenv("KV_TEST_GROUP_ONLY") and self.view is not None and key[-1] == 2:
             return L.HIT
         if req.req_id == "kvshadow-"+"d"*64 and key[-1] == 0:

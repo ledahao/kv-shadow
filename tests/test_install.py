@@ -432,6 +432,44 @@ else:
         self.assertFalse(list(run.glob(".kv-poll-*")))
         self.call("unstall")
 
+    def test_replaced_receipts_stop_publication_even_with_identical_contents(self):
+        import manage
+
+        self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
+        self.call("sample")
+        d = manage.metadata(self.root)
+        original = manage.read_receipts(self.root, d)
+        receipt = self.root / manage.RECEIPTS
+        copy = self.home / "replacement"
+        copy.write_bytes(receipt.read_bytes())
+        owner = manage.identity(copy)
+        collect = manage.collect_sample
+
+        def replace(*args):
+            result = collect(*args)
+            copy.replace(receipt)
+            return result
+
+        with patch.object(manage, "collect_sample", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "receipts changed"):
+                manage.sample(self.root, d)
+        self.assertEqual(manage.identity(receipt), owner)
+        self.assertEqual(manage.read_receipts(self.root, d), original)
+        for name, stamp in original.items():
+            if name != "shadow.db":
+                self.assertEqual(manage.output_stamp(self.root / "run" / name), stamp)
+
+    def test_redirected_input_blocked_for_discrete_nodes(self):
+        log = self.home / "engine.log"
+        log.write_bytes(LOG.read_bytes())
+        self.call("install", "--native", "off", "--log", log)
+        log.rename(self.home / "saved")
+        log.symlink_to(self.home / "saved")
+        self.call("sample", fail=True)
+        self.assertFalse((self.root / "run/summary.json").exists())
+        self.call("uninstall")
+        self.assertTrue(log.is_symlink())
+
     def test_database_swap_does_not_publish_or_reassign_ownership(self):
         import manage
 
@@ -476,7 +514,8 @@ else:
         for rel in ("kvshadow/nvme/plugin.py", "kvshadow/hardware.py",
                     "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
                     "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md",
-                    "kvshadow/engine.py", "kvshadow/readback.py"):
+                    "kvshadow/engine.py", "kvshadow/readback.py",
+                    "bench/acceptance.py", "bench/control.py"):
             with self.subTest(rel=rel):
                 f = folder / rel
                 data = f.read_bytes()

@@ -40,10 +40,17 @@ class Channel:
                 if self.sock.getsockopt(socket.SOL_SOCKET, opt) < 2 * DATAGRAM:
                     self.sock.setsockopt(socket.SOL_SOCKET, opt, 2 * DATAGRAM)
             self.sock.bind(str(self.path))
-            self.identity = self.path.lstat().st_ino
+            self.identity = self.path.lstat()
+            self.peer = None
         except BaseException:
             self.sock.close()
             raise
+
+    @staticmethod
+    def same_socket(saved, current):
+        return (stat.S_ISSOCK(current.st_mode) and current.st_uid == os.getuid()
+                and current.st_nlink == 1 and os.path.samestat(saved, current)
+                and saved.st_ctime_ns == current.st_ctime_ns)
 
     def submit(self, generation, ticket, keys, deadline):
         message = pack(generation, ticket, keys, deadline)
@@ -51,9 +58,16 @@ class Channel:
             return False
         try:
             path = self.path.parent / "prefetch.sock"
-            if not stat.S_ISSOCK(path.lstat().st_mode) or path.stat().st_uid != os.getuid():
+            peer = path.lstat()
+            if (not self.same_socket(self.identity, self.path.lstat())
+                    or not self.same_socket(self.peer or peer, peer)):
                 return False
-            return self.sock.sendto(message, str(path)) == len(message)
+            if self.sock.sendto(message, str(path)) != len(message):
+                return False
+            # An engine restart must establish a new control stream. Never
+            # silently rebind old tickets to the new owner of the same path.
+            self.peer = peer
+            return True
         except OSError:
             return False
 
@@ -63,10 +77,14 @@ class Channel:
                 data, address = self.sock.recvfrom(257)
             except BlockingIOError:
                 return
-            if len(data) <= 256 and address == str(self.path.parent / "prefetch.sock"):
+            if (self.peer is not None and len(data) <= 256
+                    and address == str(self.path.parent / "prefetch.sock")):
                 try:
+                    if (not self.same_socket(self.identity, self.path.lstat())
+                            or not self.same_socket(self.peer, Path(address).lstat())):
+                        continue
                     ack = parse(data)
-                except (ValueError, RecursionError):
+                except (ValueError, RecursionError, OSError):
                     continue
                 if (isinstance(ack, list) and len(ack) == 3 and digest(ack[0])
                         and type(ack[1]) in (int, float) and 0 <= ack[1] <= time.monotonic()
@@ -76,7 +94,7 @@ class Channel:
     def close(self):
         self.sock.close()
         try:
-            if self.path.lstat().st_ino == self.identity and self.path.is_socket():
+            if self.same_socket(self.identity, self.path.lstat()):
                 self.path.unlink()
         except FileNotFoundError:
             pass

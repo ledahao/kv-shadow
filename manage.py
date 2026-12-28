@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.10"
+VERSION = "1.3.11"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -34,7 +34,8 @@ connector cost decision fast fleet_feed front hardware live long_ab metrics nexu
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
 """.split()
-EXTRAS = ("examples/demo.py", "docs/install.md", "docs/control.md", "examples/control.json.in",
+EXTRAS = ("bench/acceptance.py", "bench/control.py",
+          "examples/demo.py", "docs/install.md", "docs/control.md", "examples/control.json.in",
           "examples/kv-tier.json.in", "examples/nexus-asset.example.json.in")
 
 
@@ -230,15 +231,21 @@ def read_receipts(root, d):
     return records["files"]
 
 
-def save_receipts(root, d, before, files):
+def check_receipts(root, d, before, owner):
+    require(identity(root / RECEIPTS) == owner and read_receipts(root, d) == before,
+            "output receipts changed during sample")
+
+
+def save_receipts(root, d, before, owner, files):
     # Never infer ownership by enumerating public filenames after a poll.
-    require(read_receipts(root, d) == before, "output receipts changed during sample")
+    check_receipts(root, d, before, owner)
     if files != before:
         with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as f:
             try:
                 json.dump(dict(instance=d["identity"], files=files), f, sort_keys=True)
                 f.flush()
                 os.fsync(f.fileno())
+                check_receipts(root, d, before, owner)
                 os.replace(f.name, root / RECEIPTS)
             finally:
                 Path(f.name).unlink(missing_ok=True)
@@ -636,6 +643,7 @@ def sample(root, d):
             "use the matching installed version to sample")
     run = root / "run"
     names = output_names(d["config"])
+    owner = identity(root / RECEIPTS)
     before = read_receipts(root, d)
     files = {}
     for name in names:
@@ -685,6 +693,7 @@ def sample(root, d):
                 src, dest = stage / name, run / name
                 made = report_stamp(src)
                 require(made is not None, "missing staged report")
+                check_receipts(root, d, before, owner)
                 unchanged(name)
                 if name in files:
                     src.replace(dest)
@@ -702,7 +711,7 @@ def sample(root, d):
     finally:
         require(not run.is_symlink() and identity(run) == d["state"]["run"],
                 "run directory changed during sample")
-        save_receipts(root, d, before, files)
+        save_receipts(root, d, before, owner, files)
 
 
 def collect_sample(root, d, out):
@@ -713,9 +722,9 @@ def collect_sample(root, d, out):
     results = dict(sampled=True, output=str(run))
     price = ["--group-hour", c["group_hour"], "--currency", c["currency"]] if c.get("group_hour") else []
     if c["log"]:
+        log = Path(c["log"])
+        require(log.is_file() and log.resolve() == log, "invalid or redirected input log")
         if "cold.json" in output_names(c):
-            log = Path(c["log"])
-            require(log.is_file() and log.resolve() == log, "invalid or redirected input log")
             if c.get("spill_file"):
                 spill = Path(c["spill_file"])
                 if not spill.is_symlink() and spill.is_file():

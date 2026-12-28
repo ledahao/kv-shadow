@@ -10,7 +10,7 @@ from unittest.mock import patch
 from examples.demo import events
 from kvshadow.control import Control, prediction_keys
 from kvshadow.layout import Layout
-from kvshadow.wire import MAX_LINE, Prefix, Sequence, decode
+from kvshadow.wire import MAX_LINE, LiteralTail, Prefix, Sequence, decode
 
 
 class WireTests(unittest.TestCase):
@@ -45,6 +45,44 @@ class WireTests(unittest.TestCase):
                     self.assertEqual(self.unpack(raw), keys)
                     if length >= 512:
                         self.assertIsInstance(decode(raw, self.index)["hashes"], Prefix)
+
+    def test_longest_literal_run_inside_changed_page(self):
+        for mode in ("hashes", "hashes_hex"):
+            for sep in (None, (",", ":")):
+                for split in (1, 31, 254, 511, 512, 513, 639, 1023, 1028, 2047):
+                    with self.subTest(mode=mode, sep=sep, split=split):
+                        # One changed literal with an identical suffix must
+                        # never advance the proof across the changed key.
+                        keys = self.keys.copy()
+                        keys[split] = hashlib.sha256(b"fork").hexdigest()
+                        values = keys if mode == "hashes" else "".join(keys)
+                        raw = json.dumps(dict(op="predict", scope=self.scope, **{mode: values}),
+                                         separators=sep).encode()
+                        vector = decode(raw, self.index)["hashes"]
+                        self.assertIsInstance(vector, Prefix)
+                        self.assertEqual(vector.count, split)
+                        self.assertEqual(self.unpack(raw), keys)
+                        with self.assertRaises(ValueError):
+                            self.unpack(raw.replace(keys[split].encode(), keys[0].encode()))
+
+    def test_canonical_fork_tail_preserves_full_json_validation(self):
+        tail = [hashlib.sha256(f"fork{i}".encode()).hexdigest() for i in range(700)]
+        keys = self.keys[:831] + tail
+        for sep in (None, (",", ":")):
+            raw = json.dumps(dict(hashes=keys, scope=self.scope, op="predict"), separators=sep).encode()
+            self.assertIsInstance(decode(raw, self.index)["hashes"].tail, LiteralTail)
+            self.assertEqual(self.unpack(raw), keys)
+            key = tail[471].encode()
+            escaped = raw.replace(key, b"\\u00"+key[:1].hex().encode()+key[1:])
+            self.assertEqual(self.unpack(escaped), keys)
+            for bad in (key.upper(), keys[0].encode(), tail[20].encode(), key[:-1],
+                        b"\\x"+key[2:], b'"'+key[1:], b"\x00"+key[1:]):
+                with self.assertRaises(ValueError):
+                    self.unpack(raw.replace(key, bad))
+            for bad in (raw.replace(b'"]', b'",]'), raw.replace(b'"]', b'"]x'),
+                        raw[:-1]+b',"hashes":[]}', raw[:-1]+b',"scope":"bad"}'):
+                with self.assertRaises(ValueError):
+                    self.unpack(bad)
 
     def test_independent_field_and_array_delimiters(self):
         raw = json.dumps(dict(op="predict", hashes=self.keys, scope=self.scope)).encode()

@@ -368,6 +368,39 @@ class ControlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ctl.handle(self.feedback)
 
+    def test_engine_rebind_cannot_confirm_an_old_hint(self):
+        inbox = Inbox(self.agent, "b"*64, 16 << 20, 4096)
+        self.addCleanup(inbox.close)
+        ctl = self.open(True)
+        self.assertTrue(ctl.handle(dict(self.query, tool_remaining_ms=1500))["submitted"])
+        address = str(ctl.channels["west"].path)
+        inbox.close()
+        other = Inbox(self.agent, "e"*64, 16 << 20, 4096)
+        self.addCleanup(other.close)
+        other.sock.sendto(json.dumps([self.query["key"], time.monotonic(), True]).encode(), address)
+        self.assertEqual(ctl.handle(self.stats).get("ready", 0), 0)
+        with self.assertRaises(ValueError):
+            ctl.handle(dict(self.feedback, consumed_tokens=480, consumed_ticket=self.query["key"],
+                            request_mono=time.monotonic()))
+        self.assertFalse(ctl.handle(dict(self.query, ticket="7"*64,
+                                         tool_remaining_ms=1500))["submitted"])
+        self.assertFalse(other.pending())
+        self.assertTrue(other.path.is_socket())
+
+    def test_hint_channel_rejects_shared_ack_path_and_keeps_links(self):
+        from kvshadow.hints import Channel
+
+        inbox = Inbox(self.agent, "b"*64, 16 << 20, 4096)
+        self.addCleanup(inbox.close)
+        client = Channel(self.agent)
+        self.addCleanup(client.close)
+        alias = self.agent / "alias"
+        os.link(client.path, alias)
+        self.assertFalse(client.submit("b"*64, "c"*64, ["d"*64], time.monotonic()+1))
+        client.close()
+        self.assertTrue(client.path.is_socket() and alias.is_socket())
+        self.assertFalse(inbox.pending())
+
     def test_invalid_ready_and_negative_proofs_do_not_score(self):
         inbox = Inbox(self.agent, "b"*64, 1 << 24, 4096)
         self.addCleanup(inbox.close)

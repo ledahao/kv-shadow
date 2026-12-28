@@ -61,7 +61,7 @@ class ReadbackTests(unittest.TestCase):
 
         groups = [NS(group_id=i, tokens_per_block=256, sliding_window_size_in_chunks=2 if not i else None)
                   for i in range(5)]
-        spec = NS(blocks_per_chunk=1, tokens_per_hash=256, kv_bytes_per_chunk=4096,
+        spec = NS(blocks_per_chunk=1, tokens_per_hash=256, kv_bytes_per_chunk=4096, num_chunks=1024,
                   config=NS(groups=groups))
         base = NS(ReqContext=lambda req_id: NS(req_id=req_id), LookupResult=NS(MISS="MISS"),
                   make_offload_key=lambda raw, group: (group, raw))
@@ -83,7 +83,8 @@ class ReadbackTests(unittest.TestCase):
                     profile = json.loads((root/"layout.json").read_bytes())
                     verify_hook(hook, profile, spec, generation)
                     for field, value in (("generation", "b"*64), ("layout_id", "c"*64),
-                                         ("groups", []), ("block_bytes", 128)):
+                                         ("groups", []), ("block_bytes", 128),
+                                         ("protocol", 2.0), ("cpu_mib", 4.0)):
                         with self.assertRaises(RuntimeError):
                             verify_hook(hook, dict(profile, **{field: value}), spec, generation)
                     with self.assertRaises(RuntimeError):

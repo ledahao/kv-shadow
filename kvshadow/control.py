@@ -1,5 +1,4 @@
 """Trusted local control stream. KV payloads and prompts never enter this process."""
-import binascii
 import json
 import math
 import re
@@ -16,7 +15,7 @@ from .metrics import ratio
 from .native import private_dir
 from .nexus import read
 from .publish import publish_reply, withdraw
-from .wire import MAX_LINE, PAGE, Prefix, Sequence, decode
+from .wire import HEX_TABLE, MAX_LINE, PAGE, LiteralTail, Prefix, Sequence, decode
 
 
 def check(value):
@@ -33,13 +32,14 @@ def blocks(keys):
     check(isinstance(keys, list) and len(keys) <= 16384)
     if keys:
         check(set(map(len, keys)) == {64})
-        raw = "".join(keys)
-        check(binascii.unhexlify(raw).hex() == raw)
+        raw = "".join(keys).encode("ascii")
+        check(raw.translate(HEX_TABLE) == b"0"*len(raw))
     return keys
 
 
 def validate_tail(run, seen, pos, tail):
-    blocks(tail)
+    if type(tail) is not LiteralTail:
+        blocks(tail)
     check(len(set(tail)) == len(tail))
     # A fork may include some hashes from the discarded suffix.
     if not seen.isdisjoint(tail):

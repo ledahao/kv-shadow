@@ -1,7 +1,8 @@
 """Bounded JSONL decoder. Reuse only an exact, validated string sequence.
 
-The JSON grammar stays with the standard library. A known sequence of
-canonical hash literals can be replaced by a single literal before decoding.
+The standard library parses the envelope and general JSON. An exact known
+sequence and a strictly checked fixed-width hash suffix can be collapsed
+to a single literal before decoding.
 No decisions, health records or per-request fields are memoized.
 """
 import json
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 PAGE = 512
 MAX_LINE = 2 << 20
 MAX_HASHES = 16384
+HEX_TABLE = bytes.maketrans(b"0123456789abcdef", b"0"*16)
 SCOPE = re.compile(rb'"scope"[ \t\r\n]*:[ \t\r\n]*"([a-f0-9]{64})"')
 VECTOR = re.compile(rb'"(hashes_hex|hashes)"[ \t\r\n]*:[ \t\r\n]*(\[[ \t\r\n]*)?"')
 
@@ -73,7 +75,7 @@ class Prefix:
     """Internal parser result. Never accepted as a client-provided mapping."""
     sequence: Sequence
     count: int
-    tail: list
+    tail: list | tuple
 
     def __len__(self):
         return self.count + len(self.tail)
@@ -117,6 +119,42 @@ def parse(raw):
     return json.loads(raw, object_pairs_hook=flat_object, parse_constant=finite, parse_float=finite)
 
 
+class LiteralTail(tuple):
+    """Immutable tail checked against the exact byte grammar below."""
+
+    __slots__ = ()
+
+    def __new__(cls, data, sep):
+        if sep not in (b'", "', b'","') or not isinstance(data, bytes):
+            raise ValueError("invalid literal format")
+        length, rem = divmod(len(data), 64 + len(sep))
+        if rem or length > MAX_HASHES or data.translate(HEX_TABLE) != (sep + b"0"*64)*length:
+            raise ValueError("not a canonical tail")
+        return super().__new__(cls, data.decode("ascii").split(sep.decode("ascii"))[1:])
+
+
+def canonical_tail(raw, end, width, remaining):
+    """Recognize only repeated canonical JSON string literals of 64 hex digits.
+
+    A single translation checks every digit, quote and separator. Escapes,
+    mixed spacing and any other syntax go through the general JSON decoder.
+    The closing quote and array terminator are left for that decoder.
+    """
+    # The canonical alphabet contains no ']'. A single-byte search avoids
+    # testing every quote in a large suffix for an end-of-array delimiter.
+    stop = raw.find(b']', end) - 1
+    if stop < end + PAGE*width or raw[stop] != 34:
+        return None
+    length, rem = divmod(stop-end, width)
+    if rem or length > remaining:
+        return None
+    sep = b'", "' if width == 68 else b'","'
+    try:
+        return stop, LiteralTail(raw[end:stop], sep)
+    except ValueError:
+        return None
+
+
 def decode(raw, sequences):
     """Decode a UTF-8 JSON line, reusing canonical syntax if possible."""
     if len(raw) > MAX_LINE:
@@ -155,6 +193,17 @@ def decode(raw, sequences):
         lo = count*width - (width-64 if count else 0)
         hi = stop*width - (width-64)
         if not raw.startswith(view[lo:hi], begin+lo):
+            # A fork seldom lands on a page boundary. Find the longest
+            # exact run of complete literals inside this one failed page.
+            # Compare every byte of each accepted interval (including the
+            # separator). Equal endpoints cannot certify the middle.
+            while stop - count > 1:
+                mid = (count + stop) // 2
+                end = mid*width - (width-64)
+                if raw.startswith(view[lo:end], begin+lo):
+                    count, lo = mid, end
+                else:
+                    stop = mid
             break
         count = stop
     if not count:
@@ -162,6 +211,11 @@ def decode(raw, sequences):
     end = begin + count*width - (width-64)
     if name == "hashes" and raw[end:end+1] != b'"':
         return parse(raw)
+    literal_tail = None
+    if name == "hashes" and len(raw)-end >= PAGE*width:
+        literals = canonical_tail(raw, end, width, MAX_HASHES-count)
+        if literals is not None:
+            end, literal_tail = literals
     # Keep the closing quote and every following byte. In particular, a
     # trailing comma or an extra element cannot disappear during decoding.
     event = parse(raw[:begin] + raw[end:])
@@ -171,9 +225,10 @@ def decode(raw, sequences):
         raise ValueError("conflicting vectors")
     if name == "hashes":
         tail = event[name]
-        if not isinstance(tail, list) or not tail or tail[0] != "":
+        if (not isinstance(tail, list) or not tail or tail[0] != ""
+                or (literal_tail is not None and len(tail) != 1)):
             return parse(raw)
-        tail = tail[1:]
+        tail = tail[1:] if literal_tail is None else literal_tail
     else:
         suffix = event.pop(name)
         if not isinstance(suffix, str) or len(suffix) % 64:

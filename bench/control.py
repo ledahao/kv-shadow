@@ -25,7 +25,9 @@ def main():
     parser.add_argument("--scope-last", action="store_true", help="place scope after vector")
     parser.add_argument("--reference", action="store_true", help="standard JSON with ordinary lookup")
     parser.add_argument("--gate-ms", type=float, help="fail unless fresh P95 including JSON is below this")
-    parser.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
+    branch = parser.add_mutually_exclusive_group()
+    branch.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
+    branch.add_argument("--suffix-tokens", type=int, help="change the final N tokens, including partial blocks")
     parser.add_argument("--drop", choices=("tail", "interior", "repair", "head-repair"),
                         help="remove or remove and restore one shard from mixed10 group 9")
     parser.add_argument("--refresh", choices=("dense", "strided", "all"),
@@ -61,9 +63,12 @@ def main():
     keys = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(131071 // unit)]
     alignment = layout.alignment if layout else unit
     expected = 131071 // alignment * alignment
-    if args.fork:
-        split = (131072 - 4096) // unit
-        expected = split * unit
+    suffix = args.suffix_tokens if args.suffix_tokens is not None else (4096 if args.fork else 0)
+    if not 0 <= suffix <= 131072:
+        parser.error("--suffix-tokens must be in 0..131072")
+    if suffix:
+        split = min(len(keys), (131072 - suffix) // unit)
+        expected = split * unit // alignment * alignment
     else:
         split = len(keys)
 
@@ -103,6 +108,14 @@ def main():
                                     stamp_ms=int(time.time()*1000)))
             else:
                 expected = min(expected, pos*unit // alignment * alignment)
+        # A very short common prefix need not justify changing replicas.
+        src = config["sources"]["west"]
+        score = east["queue_ms"] + config["sources"]["east"]["ms_per_token"]*131072
+        demand = (max(west["queue_ms"], src["read_ms"]) + src["install_ms"]
+                  + (131072-expected)*src["ms_per_token"])
+        target = "west" if demand <= min(score-5, score*.95) else "east"
+        if target == "east":
+            expected = 0
         metrics = {}
         for phase in ("fresh", "repeated"):
             compute, parsed = [], []
@@ -126,7 +139,7 @@ def main():
                 ready = time.perf_counter()
                 reply = control.handle(request)
                 end = time.perf_counter()
-                if reply["matched_tokens"] != expected or reply["backend"] != "west":
+                if reply["matched_tokens"] != expected or reply["backend"] != target:
                     raise RuntimeError("incorrect matching boundary or target")
                 if i >= 5:
                     accelerated += int(isinstance(request.get("hashes"), Prefix))
@@ -136,7 +149,8 @@ def main():
                                   verified_vectors=accelerated)
         p95 = metrics["fresh"]["with_json_ms"]["p95"]
         print(json.dumps(dict(schema="kv-shadow.control-bench.v1", source="synthetic",
-                              profile=profile, fork=args.fork, drop=args.drop, refresh=args.refresh,
+                              profile=profile, fork=bool(suffix), suffix_tokens=suffix,
+                              drop=args.drop, refresh=args.refresh,
                               compact=args.compact,
                               minify=args.minify, json_style=args.json_style, scope_last=args.scope_last,
                               reference=args.reference, input_tokens=131072,
