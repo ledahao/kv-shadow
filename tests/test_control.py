@@ -103,6 +103,38 @@ class ControlTests(unittest.TestCase):
                 ctl.handle(dict(self.batch[1], **change))
             self.assertFalse((self.root / q["key"]).exists())
 
+    def test_store_refresh_reparent_and_cross_scope_capacity_eviction(self):
+        ctl = self.open()
+        original = self.root / self.query["key"]
+        other = dict(self.query, key="1"*64, scope="2"*64)
+        for event in (self.query, other):
+            self.assertTrue(ctl.handle(event)["published"])
+        hashes = self.query["hashes"]
+        store = dict(self.batch[-1], hashes=hashes[15:16], parent=hashes[14])
+        ctl.handle(store)
+        self.assertTrue(original.exists())
+        ctl.handle(dict(store, parent="9"*64))
+        self.assertFalse(original.exists())
+        self.assertTrue((self.root / other["key"]).exists())
+        self.assertEqual(ctl.handle(dict(self.query, key="3"*64))["matched_tokens"], 240)
+        ctl.index.limit = len(ctl.index.rows)
+        ctl.handle(dict(store, scope="e"*64))
+        self.assertEqual(ctl.index.evictions, 1)
+        self.assertFalse(ctl.published or (self.root / other["key"]).exists())
+        self.assertFalse((self.root / ("3"*64)).exists())
+
+    def test_unsupported_operation_cannot_leave_stale_advice(self):
+        for invalid in ("remove", None, [], 0):
+            with self.subTest(op=invalid):
+                ctl = self.open()
+                self.assertTrue(ctl.handle(self.query)["published"])
+                with self.assertRaises(ValueError):
+                    ctl.handle(dict(self.batch[-1], op=invalid))
+                self.assertEqual(ctl.handle(self.stats)["invalidation_gaps"], 1)
+                self.assertFalse(ctl.index.rows or ctl.tickets or ctl.published)
+                self.assertFalse((self.root / self.query["key"]).exists())
+                ctl.close()
+
     def test_reset_preserves_modified_or_replaced_files(self):
         ctl = self.open()
         edited, replaced, linked, gone = paths = [self.root / (str(i)*64) for i in range(4)]

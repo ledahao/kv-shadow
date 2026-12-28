@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.9"
+VERSION = "1.3.10"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -202,6 +202,13 @@ def output_names(config):
     return allowed
 
 
+def valid_receipt(name, stamp):
+    database = name == "shadow.db"
+    return (isinstance(stamp, list) and len(stamp) == (5 if database else 6)
+            and all(type(v) is int for v in stamp[:5])
+            and (database or isinstance(stamp[5], str) and re.fullmatch("[a-f0-9]{64}", stamp[5])))
+
+
 def read_receipts(root, d):
     from kvshadow.wire import parse
 
@@ -213,9 +220,12 @@ def read_receipts(root, d):
             and path.stat().st_nlink == 1 and path.stat().st_uid == os.getuid()
             and path.stat().st_size < 8192, "missing or invalid output receipts")
     records = parse(path.read_bytes())
-    require(isinstance(records, dict) and records.get("instance") == d["identity"]
+    require(isinstance(records, dict) and records.keys() == {"instance", "files"}
+            and records["instance"] == d["identity"]
+            and all(type(v) is int for v in records["instance"])
             and isinstance(records.get("files"), dict)
-            and records["files"].keys() <= output_names(d["config"]),
+            and records["files"].keys() <= output_names(d["config"])
+            and all(valid_receipt(name, stamp) for name, stamp in records["files"].items()),
             "inconsistent output receipts")
     return records["files"]
 

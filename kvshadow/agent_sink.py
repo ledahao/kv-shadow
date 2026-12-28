@@ -236,7 +236,9 @@ class Sink(LocalServer):
         super().listener_lost()
 
     def handle_timeout(self):
-        # Idle sinks still expire unreturned tickets, without heartbeat writes.
+        # Detect a missing or replaced report even without incoming traffic.
+        # An idle writer must not advertise a stale running/draining state.
+        self.check_summary()
         if self.tokenizer_exited():
             self.save_summary()
             return
@@ -263,15 +265,18 @@ class Sink(LocalServer):
     def tokenizer_exited(self):
         return self.drain_at is None and self.child is not None and self.child.poll() is not None
 
-    def save_summary(self):
-        if self.tokenizer_exited():
-            self.failed = self.stopping = True
+    def check_summary(self):
         self.writer.check()
-        if os.path.lexists(self.summary):
+        if self.identity is not None or os.path.lexists(self.summary):
             st = self.summary.lstat()
             if (self.identity is None or not os.path.samestat(self.identity, st)
                     or self.identity.st_ctime_ns != st.st_ctime_ns or st.st_nlink != 1):
                 raise ValueError("foreign summary")
+
+    def save_summary(self):
+        if self.tokenizer_exited():
+            self.failed = self.stopping = True
+        self.check_summary()
         report = dict(self.forecast.report(), state="failed" if self.failed else self.state)
         self.identity = self.writer.replace("summary.json", json.dumps(report).encode(),
                                             expected=self.identity)

@@ -59,13 +59,20 @@ def receipt(arm, row, evidence, success, cached, request, end):
     validate(pending is not True or ready is not None)
     tokens = evidence.get("tokens")
     validate(tokens is None or (type(tokens) is int and 0 <= tokens <= row["input_tokens"]))
+    matched = evidence.get("matched_tokens")
+    if "matched_tokens" in evidence:
+        # Optional echo of the control decision. The engine still needs
+        # the final token, and a warm slice fits inside the predicted hit.
+        validate(type(matched) is int and 0 < matched < row["input_tokens"]
+                 and (tokens is None or tokens <= matched))
     if "consumed_tokens" in evidence:
         validate(type(evidence["consumed_tokens"]) is type(tokens)
                  and evidence["consumed_tokens"] == tokens)
     if "warm_offset" in evidence or "warm_tokens" in evidence:
         offset, count = evidence.get("warm_offset"), evidence.get("warm_tokens")
         validate(type(offset) is int and type(count) is int
-                 and offset >= 0 and count > 0 and offset + count <= row["input_tokens"])
+                 and offset >= 0 and count > 0 and offset + count <= row["input_tokens"]
+                 and (matched is None or offset + count <= matched))
         if evidence.get("consumed_ticket") is not None:
             validate(tokens == count and cached is not None and offset + count <= cached)
     trusted = (success and evidence.get("source") == "engine" and identity is not None

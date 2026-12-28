@@ -29,6 +29,7 @@ class Index:
         self.reload()
 
     def reload(self):
+        self.reparents = self.evictions = 0
         self.rows = OrderedDict()
         self.recent = OrderedDict()
         self.runs = {}
@@ -229,15 +230,22 @@ class Index:
         try:
             if op == "drop" and ns in self.runs:
                 self.truncate_run(ns, hashes)
+            elif op == "clear":
+                # Every complete row in this namespace loses one rank.
+                self.runs.pop(ns, None)
+                self.run_ids.pop(ns, None)
             with db if db is not None else nullcontext():
                 for h in hashes:
                     key = (ns, h)
                     prev, mask, stamps, _ = rows.get(key, ("", 0, b"", 0))
-                    # An incomplete row cannot belong to the accelerated
-                    # run. Preserve earlier batches while collecting ranks.
-                    if db is None and op != "drop" and mask == full and ns in self.runs:
-                        self.runs.pop(ns)
-                        self.run_ids.pop(ns)
+                    # Repeated storage acknowledgements can update a rank's
+                    # timestamp without changing chain membership. A new
+                    # parent, however, invalidates the entire existing proof.
+                    refresh = op == "store" and mask == full and prev == parent
+                    if db is None and op == "store" and mask == full and not refresh:
+                        self.reparents += 1
+                        self.runs.pop(ns, None)
+                        self.run_ids.pop(ns, None)
                     if op == "store":
                         if prev != parent:
                             mask, stamps = 0, b""
@@ -272,7 +280,12 @@ class Index:
                                 self.canonical.clear()
                             h = self.canonical.setdefault(h, h)
                             info = self.runs.get(ns)
-                            if not prev:
+                            if refresh and info:
+                                # Keep conservative bounds even on clock
+                                # rollback. One fresh rank cannot renew peers.
+                                run, low, high = info
+                                self.runs[ns] = run, min(low, oldest), max(high, now)
+                            elif not prev:
                                 self.runs[ns] = [h], oldest, now
                                 self.run_ids[ns] = object()
                             elif info and info[0][-1] == prev:
@@ -285,6 +298,7 @@ class Index:
                         dirty[key] = None
                     while len(rows) > self.limit or self.payload > 16 * 1024**2:
                         expired, item = rows.popitem(last=False)
+                        self.evictions += 1
                         self.recent.pop(expired[0], None)
                         self.runs.pop(expired[0], None)
                         self.run_ids.pop(expired[0], None)

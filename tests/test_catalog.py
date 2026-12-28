@@ -6,6 +6,57 @@ from tools.bench_catalog import request
 
 
 class Catalog(unittest.TestCase):
+    def test_clear_after_refresh_discards_run_and_query_proof(self):
+        idx = Index(None)
+        x = dict(request(8), hashes=["a", "b", "c"])
+        ns = idx.namespace(x)
+        for rank in range(8):
+            idx.apply(dict(x, op="store", rank=rank))
+        idx.apply(dict(x, op="store", rank=7, hashes=["c"], parent="b"))
+        self.assertEqual(idx.apply(x, validated_lookup=True), 48)
+        idx.apply(dict(x, op="clear", rank=7))
+        for cache in (idx.runs, idx.run_ids, idx.recent):
+            self.assertNotIn(ns, cache)
+        self.assertEqual(idx.apply(x, validated_lookup=True), 0)
+        idx.apply(dict(x, op="store", rank=7))
+        self.assertEqual(idx.apply(x, validated_lookup=True), 48)
+
+    def test_repeated_store_keeps_membership_but_cannot_extend_peer_ttl(self):
+        idx = Index(None, ttl=90)
+        x = dict(request(8), hashes=[str(i) for i in range(640)])
+        ns = idx.namespace(x)
+        def hit():
+            idx.recent.clear()
+            return idx.apply(x, validated_lookup=True)
+
+        with patch("kvshadow.catalog.time.time", return_value=10000):
+            for rank in range(8):
+                idx.apply(dict(x, rank=rank, op="store"))
+        token = idx.run_ids[ns]
+        with patch("kvshadow.catalog.time.time", return_value=10089):
+            for i in (384, 0, 128, 128):
+                idx.apply(dict(x, op="store", rank=3, parent=x["hashes"][i-1] if i else "",
+                               hashes=x["hashes"][i:i+128]))
+                self.assertIs(idx.run_ids[ns], token)
+                self.assertEqual(idx.runs[ns][0], x["hashes"])
+                self.assertEqual(hit(), 640*16)
+        with patch("kvshadow.catalog.time.time", return_value=10090):
+            self.assertEqual(hit(), 0)
+        with patch("kvshadow.catalog.time.time", return_value=10089):
+            idx.apply(dict(x, op="store", rank=3, parent="other", hashes=["320"]))
+            self.assertNotIn(ns, idx.run_ids)
+            self.assertEqual(hit(), 320*16)
+
+    def test_clock_rollback_during_rank_refresh_does_not_keep_expired_row(self):
+        idx = Index(None, ttl=90)
+        x = dict(request(1), hashes=["a", "b", "c"])
+        with patch("kvshadow.catalog.time.time", return_value=10000):
+            idx.apply(dict(x, op="store"))
+        with patch("kvshadow.catalog.time.time", return_value=9990):
+            idx.apply(dict(x, op="store", parent="a", hashes=["b"]))
+        with patch("kvshadow.catalog.time.time", return_value=10080):
+            self.assertEqual(idx.apply(x, validated_lookup=True), 16)
+
     def test_split_ingest_and_drop_preserve_exact_result(self):
         idx = Index(None, ttl=90)
         hashes = [str(i) for i in range(640)]

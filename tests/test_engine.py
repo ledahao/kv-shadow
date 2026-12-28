@@ -160,7 +160,7 @@ class OffloadingSpecFactory:
         for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH",
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
-                      "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID"):
+                      "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -287,6 +287,8 @@ class Manager(ParentManager):
         self.landing = set()
         self.view = None
     def lookup(self, key, req):
+        if os.getenv("KV_TEST_GROUP_ONLY") and self.view is not None and key[-1] == 2:
+            return L.HIT
         if req.req_id == "kvshadow-"+"d"*64 and key[-1] == 0:
             if os.getenv("KV_TEST_EARLY_MISS"): return L.MISS
             if os.getenv("KV_TEST_EARLY_RETRY"): return L.RETRY

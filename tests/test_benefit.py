@@ -190,6 +190,19 @@ class Benefit(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(case)
 
+    def test_consumed_span_must_fit_predicted_prefix(self):
+        case = dict(three_arm_evidence(), source="isolated")
+        proof = case["candidate"]["requests"][0]["prefetch"]
+        for matched in (True, None, 0, 256, 480.0, 512, 513):
+            proof["matched_tokens"] = matched
+            with self.subTest(matched=matched), self.assertRaises(ValueError):
+                report(case)
+        proof.update(matched_tokens=400, warm_offset=145, warm_tokens=256, tokens=256)
+        with self.assertRaises(ValueError):
+            report(case)
+        proof.update(warm_offset=144)
+        self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+
     def test_bad_proof_rejected(self):
         for change in ({"ready_ms": 100}, {"pending_to_ready": False}, {"tokens": 481},
                        {"consumed_ticket": "2"*64}, {"source": "agent"}):

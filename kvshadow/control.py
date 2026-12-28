@@ -273,7 +273,15 @@ class Control:
             scope = event["scope"]
             row = self.record(name, event["medium"], scope, op, hashes,
                               rank, event.get("parent", ""), group)
+            old_parents, evictions = self.index.reparents, self.index.evictions
             self.index.apply(row)
+            if self.published:
+                # A store can also shorten a prediction. Capacity eviction
+                # may concern any namespace, not just the one being written.
+                if self.index.evictions != evictions:
+                    self.invalidate()
+                elif op in ("drop", "clear") or self.index.reparents != old_parents:
+                    self.invalidate(name, scope)
             if layout and not group.window:
                 slots = self.projections.setdefault(scope, {})
                 self.projections.move_to_end(scope)
@@ -309,8 +317,6 @@ class Control:
                 elif not group.window:
                     sequence.attest(self.index, ns, group.tokens//self.size)
             self.watermarks[stream] = event["stamp_ms"]
-            if op in ("drop", "clear"):
-                self.invalidate(name, scope)
         return dict(ok=True, op=op)
 
     def receipts(self):
@@ -634,7 +640,12 @@ class Control:
         while self.tickets and time.monotonic() - next(iter(self.tickets.values()))["start"] > 600:
             self.tickets.popitem(last=False)
             self.stats["expired"] += 1
-        op = event["op"]
+        op = event.get("op") if isinstance(event, dict) else None
+        if op not in ("stats", "health", "store", "drop", "clear", "reset", "predict", "feedback"):
+            # An unsupported event might be an eviction in a newer protocol.
+            self.stats["invalidation_gaps"] += 1
+            self.reset(int(time.time() * 1000))
+            raise ValueError("unknown control operation")
         if op == "stats":
             return dict(**self.stats, backend_feedback=self.history,
                         consumption_pct=ratio(self.stats["consumed"], self.stats["resolved"]),
@@ -668,12 +679,13 @@ def stream(args, source):
             try:
                 check(raw.endswith(b"\n"))
                 event = decode(raw, ctl.syntax)
+                check(event is not None)
                 result = ctl.handle(event)
                 print(json.dumps(result, allow_nan=False), flush=True)
             except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, OverflowError):
                 # An unreadable frame might have contained a removal. A
                 # rejected but recognizable prediction/feedback is different.
-                if not isinstance(event, dict) or not isinstance(event.get("op"), str):
+                if event is None:
                     ctl.stats["invalidation_gaps"] += 1
                     ctl.reset(int(time.time()*1000))
                 print('{"action":"fallback","reason":"invalid_or_unavailable"}', flush=True)

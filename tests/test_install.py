@@ -509,6 +509,36 @@ else:
         self.call("uninstall")
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_foreign_or_mistyped_receipt_survives_sample_and_uninstall(self):
+        from manage import RECEIPTS
+        self.call("install", "--native", "off", "--log", LOG)
+        self.call("sample")
+        receipt = self.root / RECEIPTS
+        original = receipt.read_bytes()
+        summary = self.root / "run/summary.json"
+        identity = summary.stat()
+        for change in ("notes", "owner", "report", "database", "dangling"):
+            data = json.loads(original)
+            if change == "notes":
+                data["operator_notes"] = "preserve"
+            elif change == "owner":
+                data["instance"][0] = float(data["instance"][0])
+            elif change == "dangling":
+                data["files"]["summary.md"] = [0]
+                (self.root / "run/summary.md").unlink()
+            else:
+                stamp = data["files"]["shadow.db" if change == "database" else "summary.json"]
+                stamp[2] = float(stamp[2])
+            edited = json.dumps(data).encode()
+            receipt.write_bytes(edited)
+            with self.subTest(change=change):
+                self.call("sample", fail=True)
+                self.call("uninstall", fail=True)
+                self.assertEqual(receipt.read_bytes(), edited)
+                self.assertEqual(summary.stat(), identity)
+        receipt.write_bytes(original)
+        self.call("uninstall")
+
     def test_conflicting_inventory_cannot_authorize_removal(self):
         from manage import MARK, RECEIPTS
         self.call("install", "--log", LOG)

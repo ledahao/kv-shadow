@@ -176,6 +176,32 @@ class Listeners(unittest.TestCase):
             pass
         self.call(self.tool, "uninstall")
 
+    def test_idle_foreign_summary_fails_closed_and_releases_owner(self):
+        for mode in ("replace", "remove", "draining"):
+            with self.subTest(mode=mode):
+                proc = self.start(*self.sink)
+                self.send(self.request)
+                if mode == "draining":
+                    proc.terminate()
+                    self.read(proc, "draining")
+                if mode == "remove":
+                    self.aggregate.unlink()
+                else:
+                    note = self.folder / "new"
+                    note.write_bytes(b"operator notes")
+                    note.replace(self.aggregate)
+                self.assertEqual(proc.wait(timeout=4), 1)
+                self.assertFalse(json.loads(proc.stdout.readline())["ok"])
+                self.assertFalse(self.address.exists())
+                if mode == "remove":
+                    self.assertFalse(self.aggregate.exists())
+                else:
+                    self.assertEqual(self.aggregate.read_bytes(), b"operator notes")
+                    self.aggregate.unlink()
+                with Writer(self.folder):
+                    pass
+        self.call(self.tool, "uninstall")
+
     def test_route_exits_on_missing_socket(self):
         proc = self.start(self.tool, "route", self.folder)
         (self.folder / "route.sock").unlink()

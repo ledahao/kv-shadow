@@ -79,7 +79,7 @@ def seed(spec, tier, keys, payload):
 
 
 def readback(manager, agent, keys, chunks, payload, spec, generation):
-    from vllm.v1.kv_offload.base import LookupResult, ReqContext, ScheduleEndContext
+    from vllm.v1.kv_offload.base import LookupResult, ReqContext, ScheduleEndContext, make_offload_key
 
     profile = parse((agent/"layout.json").read_bytes())
     primary = manager.primary_tier
@@ -147,6 +147,19 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         # that always returns slots 0..N-1 independently of the key.
         for group in reversed(range(len(keys))):
             probe(False, group)
+        # Confirm primary residency is keyed by the prefix as well as the
+        # group. The secondary negative probe below visits only its last
+        # group with a changed prefix and cannot establish this for the rest.
+        absent = [make_offload_key(bytes.fromhex("f"*64), gid) for gid, _ in chunks]
+        check(len(set(absent)) == len(keys) and set(absent).isdisjoint(keys),
+              "aliased absent prefix")
+        req = ReqContext(req_id="absent-primary")
+        primary.on_new_request(req)
+        try:
+            for key in absent:
+                check(primary.lookup(key, req) == LookupResult.MISS, "false primary prefix hit")
+        finally:
+            primary.on_request_finished(req)
         # Four resident groups cannot compensate for a missing fifth group.
         time.sleep(.26)
         missing = dict(message, chunks=chunks[:-1] + [[chunks[-1][0], "f"*64]])
