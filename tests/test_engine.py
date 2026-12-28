@@ -157,7 +157,9 @@ class OffloadingSpecFactory:
         self.assertFalse(ok["nvme_measured"] or ok["gpu_inference"] or ok["pending_work"])
         self.assertEqual(ok["source_sha256"], expected)
         self.cli(*args, "f"*64, fail=True)
-        for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH"):
+        for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH",
+                      "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
+                      "ALREADY_LANDING"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -203,6 +205,7 @@ OffloadingConfig = OffloadingModelConfig = OffloadingParallelConfig = NS
 OffloadingCacheConfig = OffloadingGroupConfig = NS
 """,
     "tiering/base.py": """
+import os
 from types import SimpleNamespace as NS
 ParentContext = SecondaryTierRequestContext = NS
 def JobResult(job_id, success): return NS(job_id=job_id, success=success)
@@ -220,6 +223,12 @@ class ParentManager:
     def claim_hits(self, keys, req, *, promote):
         assert promote
         self.landing.update(keys)
+        if os.getenv("KV_TEST_PARTIAL_CLAIM"): keys = keys[:1]
+        if os.getenv("KV_TEST_DUPLICATE_CLAIM"): keys = [keys[0]] * len(keys)
+        if os.getenv("KV_TEST_FOREIGN_CLAIM"):
+            keys = [*keys[:-1], b"unexpected"]
+            self.landing.update(keys)
+        if os.getenv("KV_TEST_NO_LANDING"): self.landing.discard(keys[-1])
         return NS(job=None, pending_keys=keys, missing_keys=[], rejected_keys=[])
 """,
     "tiering/factory.py": """
@@ -269,6 +278,8 @@ class Manager(ParentManager):
         self.landing = set()
         self.view = None
     def lookup(self, key, req):
+        if os.getenv("KV_TEST_ALREADY_LANDING") and req.req_id.startswith("kvshadow-") and key[-1] == 4:
+            self.landing.add(key)
         if os.getenv("KV_TEST_MISSING_FIFTH") and self.view is not None and key[-1] == 4:
             return L.HIT
         if key not in self.spec.keys: return L.MISS

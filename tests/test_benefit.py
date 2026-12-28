@@ -163,6 +163,33 @@ class Benefit(unittest.TestCase):
         receipt["pending_to_ready"] = False
         self.assertEqual(report(case)["arms"]["candidate"]["resolved"], 1)
 
+    def test_explicit_receipt_bindings_and_consumed_span(self):
+        case = dict(evidence(), source="isolated")
+        arm = case["candidate"]
+        row = arm["requests"][0]
+        proof = row["prefetch"]
+        proof.update({k: arm[k] for k in ("generation", "workload", "group")})
+        proof.update({k: row[k] for k in ("pair", "input_tokens", "cached_tokens")})
+        proof.update(warm_offset=80, warm_tokens=256, tokens=256, consumed_tokens=256)
+        self.assertTrue(report(case)["prefetch_attributable"])
+        for field, bad in (("generation", "0"*64), ("workload", "0"*64),
+                           ("group", "0"*64), ("pair", "0"*64), ("input_tokens", 512.0),
+                           ("cached_tokens", 479), ("consumed_tokens", 255),
+                           ("warm_tokens", 128), ("warm_offset", True),
+                           ("warm_offset", 225), ("warm_offset", -1)):
+            with self.subTest(field=field, value=bad):
+                row["prefetch"] = dict(proof, **{field: bad})
+                with self.assertRaises(ValueError):
+                    report(case)
+        row["prefetch"] = proof
+        del proof["consumed_ticket"]
+        self.assertEqual(report(case)["arms"]["candidate"]["unresolved"], 1)
+        proof.update(tokens=0, consumed_tokens=0, warm_offset=256)
+        self.assertEqual(report(case)["arms"]["candidate"]["consumption_pct"], 0)
+        del proof["warm_tokens"]
+        with self.assertRaises(ValueError):
+            report(case)
+
     def test_bad_proof_rejected(self):
         for change in ({"ready_ms": 100}, {"pending_to_ready": False}, {"tokens": 481},
                        {"consumed_ticket": "2"*64}, {"source": "agent"}):

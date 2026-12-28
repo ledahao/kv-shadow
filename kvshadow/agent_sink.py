@@ -138,15 +138,22 @@ def tokenize(child, body, timeout=5):
         source, target = child.stdout.fileno(), child.stdin.fileno()
         os.set_blocking(target, False)
         os.set_blocking(source, False)
+        selector.register(source, selectors.EVENT_READ)
         selector.register(target, selectors.EVENT_WRITE)
         pending = memoryview(body + b"\n")
         reply = bytearray()
-        while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
+        while (remaining := deadline - time.monotonic()) > 0:
+            events = selector.select(remaining)
+            if not events:
+                break
             if pending:
+                # Replies have no request ID. A frame before the terminating
+                # newline cannot belong to this request, even if writable too.
+                if any(key.fd == source for key, _ in events):
+                    raise EOFError("unsolicited tokenizer output")
                 pending = pending[os.write(target, pending):]
                 if not pending:
                     selector.unregister(target)
-                    selector.register(source, selectors.EVENT_READ)
             else:
                 block = os.read(source, 65536)
                 if not block or len(reply) + len(block) > 2 << 20:

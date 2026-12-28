@@ -114,16 +114,33 @@ class ReadbackTests(unittest.TestCase):
                 self.assertFalse(list(root.iterdir()))
 
     def test_claim_trace(self):
+        # Replay the aggregate transitions captured in the native-only check.
+        # The keys are synthetic. No plugin or GPU ran in that captured process.
+        trace = json.loads((Path(__file__).resolve().parents[1] /
+                            "docs/validation/native-109.json").read_bytes())
+        self.assertEqual(trace["schema"], "kv-shadow.native-check.v1")
+        self.assertEqual(trace["source_sha256"],
+                         "59f63ebd7c600a6c290afb14f70b7797608c63451ee2155577fe82697241442f")
+        self.assertTrue(trace["live_tree_matches_test"])
+        self.assertFalse(trace["plugin_in_target_process"] or trace["gpu_inference"]
+                         or trace["nvme_measured"])
+        self.assertEqual(trace["initial_primary"], "MISS")
+        self.assertEqual(trace["lookup"], ["RETRY", "HIT_PENDING", "HIT"])
+        self.assertEqual(trace["absent_key"], "MISS")
+        self.assertEqual(trace["groups"], 5)
+        self.assertEqual(trace["claim"], dict(pending=5, landing=5, missing=0, rejected=0))
+        self.assertEqual(trace["restored_bytes"], trace["chunk_bytes"] * trace["byte_exact"])
+        self.assertEqual(trace["byte_exact"], trace["groups"])
         temp = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(temp.cleanup)
         path = Path(temp.name).resolve()
         layout = Layout(256, [dict(id=i, tokens=256, window=2 if i == 0 else None)
                               for i in range(5)])
-        inbox = Inbox(path, "a"*64, 4 << 20, 4096, layout)
+        inbox = Inbox(path, "a"*64, trace["cpu_pool_mib"] << 20, trace["chunk_bytes"], layout)
         client = Channel(path)
         self.addCleanup(inbox.close)
         self.addCleanup(client.close)
-        chunks = [[i, (bytes([10+i])*32).hex()] for i in range(5)]
+        chunks = [[i, "c"*64] for i in range(trace["groups"])]
         expected = [(g, bytes.fromhex(h)) for g, h in chunks]
         claims = []
         started, finished = [], []
@@ -132,7 +149,8 @@ class ReadbackTests(unittest.TestCase):
             claims.append((keys, promote))
             return NS(job=None, pending_keys=keys, missing_keys=[], rejected_keys=[])
 
-        state = "RETRY"
+        retry, waiting, loaded = trace["lookup"]
+        state = retry
         parent = NS(on_new_request=started.append, on_request_finished=finished.append,
                     lookup=lambda key, ctx: NS(name=state), claim_hits=claim,
                     is_landing=lambda key, ctx: bool(claims) and key in claims[0][0])
@@ -146,23 +164,25 @@ class ReadbackTests(unittest.TestCase):
         submit("b"*64, chunks)
         poll()
         self.assertFalse(claims)
-        state = "HIT_PENDING"
+        state = waiting
         poll()
         self.assertEqual(claims, [(expected, True)])
+        self.assertEqual(len(inbox.claimed), trace["claim"]["pending"])
+        self.assertEqual(len(inbox.claimed), trace["claim"]["landing"])
         self.assertFalse(list(client.receipts()))
-        state = "HIT"
+        state = loaded
         poll()
         receipt, = client.receipts()
         self.assertEqual(receipt[0], "b"*64)
         self.assertIs(receipt[2], True)
-        self.assertFalse(inbox.pending())
+        self.assertEqual(inbox.pending(), trace["pending_work"])
         inbox.next_at = 0
         submit("d"*64, [[3, (b"x"*32).hex()]])
-        state = "MISS"
+        state = trace["absent_key"]
         poll()
         self.assertFalse(list(client.receipts()))
         self.assertEqual(inbox.stats["miss"], 1)
         self.assertEqual(started, finished)
         self.assertEqual(len(finished), 2)
-        self.assertFalse(inbox.active)
-        self.assertFalse(inbox.finished())
+        self.assertEqual(int(inbox.active is not None), trace["requests_left"])
+        self.assertEqual(len(inbox.finished()), trace["jobs_left"])

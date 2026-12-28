@@ -162,6 +162,7 @@ class Control:
         agents = [s["agent_dir"] for s in self.sources.values() if s.get("agent_dir")]
         check(len(set(agents)) == len(agents) and str(self.output) not in agents)
         self.health = {}
+        self.health_marks = {}
         self.channels = {}
         self.tickets = OrderedDict()
         self.recent_tickets = OrderedDict()
@@ -215,6 +216,17 @@ class Control:
                 withdraw(self.writer, key, stamp)
                 del self.published[key]
 
+    def reset(self, now):
+        # A lost eviction cannot be repaired by the next health sample.
+        self.health.clear()
+        self.health_marks = dict.fromkeys(self.sources, now)
+        self.watermarks = {(n, r): now for n, s in self.sources.items() for r in range(s["ranks"])}
+        self.tickets.clear()
+        self.index.reload()
+        self.syntax.clear()
+        self.projections.clear()
+        self.invalidate()
+
     def ingest(self, event, now):
         name, op = event["backend"], event["op"]
         src = self.sources[name]
@@ -223,19 +235,13 @@ class Control:
               == src.get("generation", self.generation))
         age = now - number(event["stamp_ms"], 10**14)
         if op == "reset":
-            # On a gap we cannot prove what survived, including other tenants.
-            self.health.clear()
-            self.watermarks = {(n, r): now for n, s in self.sources.items() for r in range(s["ranks"])}
-            self.tickets.clear()
-            self.index.reload()
-            self.syntax.clear()
-            self.projections.clear()
-            self.invalidate()
+            self.reset(now)
         elif op == "health":
-            check(0 <= age < 2000 and event["stamp_ms"] >= self.health.get(name, {}).get("stamp_ms", 0))
+            check(0 <= age < 2000 and event["stamp_ms"] >= self.health_marks.get(name, 0))
             for field in ("queue_ms", "host_free_mib", "disk_free_mib", "kv_fill"):
                 number(event[field], dict(queue_ms=600000, kv_fill=1).get(field, 10**12))
             check(type(event["healthy"]) is bool)
+            self.health_marks[name] = event["stamp_ms"]
             self.health[name] = {k: event[k] for k in (
                 "stamp_ms", "healthy", "queue_ms", "host_free_mib", "disk_free_mib", "kv_fill")}
             if (not event["healthy"] or event["kv_fill"] >= .90
@@ -258,8 +264,10 @@ class Control:
                 check(event["layout_id"] == layout.signature and type(event["group"]) is int)
                 group = layout.ids[event["group"]]
             else:
-                check(event.get("group", 0) == 0 and "layout_id" not in event)
+                check(type(event.get("group", 0)) is int and event.get("group", 0) == 0
+                      and "layout_id" not in event)
             hashes = blocks(event.get("hashes", []))
+            check(op == "clear" or hashes)
             unique = set(hashes)
             check(len(unique) == len(hashes))
             scope = event["scope"]
@@ -607,16 +615,20 @@ class Control:
                         consumption_pct=ratio(self.stats["consumed"], self.stats["resolved"]),
                         coverage_pct=ratio(self.stats["resolved"], self.stats["submitted"]),
                         metadata_rows=len(self.index.rows), pending=len(self.tickets))
-        check(event["model"] == self.model and event["generation"] == self.generation)
         now = int(time.time() * 1000)
         if op in ("health", "store", "drop", "clear", "reset"):
             try:
+                check(event["model"] == self.model and event["generation"] == self.generation)
                 return self.ingest(event, now)
             except (TypeError, KeyError, ValueError):
-                if isinstance(event.get("backend"), str):
+                if op in ("drop", "clear", "reset"):
+                    self.stats["invalidation_gaps"] += 1
+                    self.reset(now)
+                elif isinstance(event.get("backend"), str):
                     self.health.pop(event["backend"], None)
                     self.invalidate(event["backend"])
                 raise
+        check(event["model"] == self.model and event["generation"] == self.generation)
         if op == "predict":
             return self.decide(event, now)
         check(op == "feedback")
@@ -627,11 +639,18 @@ def stream(args, source):
     ctl = Control(read(args.config), args.dispatch, args.nexus_dir)
     try:
         while raw := source.readline(MAX_LINE):
+            event = None
             try:
                 check(raw.endswith(b"\n"))
-                result = ctl.handle(decode(raw, ctl.syntax))
+                event = decode(raw, ctl.syntax)
+                result = ctl.handle(event)
                 print(json.dumps(result, allow_nan=False), flush=True)
             except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, OverflowError):
+                # An unreadable frame might have contained a removal. A
+                # rejected but recognizable prediction/feedback is different.
+                if not isinstance(event, dict) or not isinstance(event.get("op"), str):
+                    ctl.stats["invalidation_gaps"] += 1
+                    ctl.reset(int(time.time()*1000))
                 print('{"action":"fallback","reason":"invalid_or_unavailable"}', flush=True)
                 if not raw.endswith(b"\n"):
                     break

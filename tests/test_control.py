@@ -120,6 +120,60 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(linked.exists())
         self.assertFalse(ctl.published)
 
+    def test_eviction_gap_cannot_be_repaired_by_health(self):
+        now = self.query["stamp_ms"] + 100
+        with patch("kvshadow.control.time.time", return_value=now / 1000):
+            for invalid in (dict(op="drop", stamp_ms=now-2001), dict(op="drop", hashes=[]),
+                            dict(op="clear", epoch="unknown"), dict(op="reset", generation="old")):
+                with self.subTest(invalid=invalid):
+                    ctl = self.open()
+                    self.assertTrue(ctl.handle(self.query)["published"])
+                    with self.assertRaises(ValueError):
+                        ctl.handle(dict(self.batch[-1], **invalid))
+                    self.assertFalse((self.root / self.query["key"]).exists())
+                    self.assertEqual(ctl.handle(self.stats)["invalidation_gaps"], 1)
+                    self.assertFalse(ctl.tickets or ctl.syntax or ctl.index.rows)
+                    with self.assertRaises(ValueError):
+                        ctl.handle(self.batch[1])
+                    for e in self.batch[:2]:
+                        ctl.handle(dict(e, stamp_ms=now))
+                    self.assertEqual(ctl.handle(dict(self.query, key="1"*64))["matched_tokens"], 0)
+                    for e in self.batch[2:]:
+                        ctl.handle(dict(e, stamp_ms=now))
+                    self.assertEqual(ctl.handle(dict(self.query, key="2"*64))["matched_tokens"], 480)
+                    ctl.close()
+
+    def test_bad_health_cannot_revive_an_older_sample(self):
+        ctl = self.open()
+        previous = dict(self.batch[1], stamp_ms=self.query["stamp_ms"]-1)
+        for _ in range(2):
+            with self.assertRaises(ValueError):
+                ctl.handle(previous)
+        self.assertNotIn("west", ctl.health)
+        ctl.handle(self.batch[1])
+        self.assertEqual(ctl.handle(self.query)["matched_tokens"], 480)
+
+    def test_jsonl_gap_resets_residency_but_bad_feedback_does_not(self):
+        from contextlib import redirect_stdout
+        from io import BytesIO, StringIO
+        from kvshadow.control import stream
+
+        args = NS(config=Path(__file__).resolve().parents[1]/"examples/control.json.in",
+                  dispatch=False, nexus_dir=self.root)
+        frames = [*self.batch, self.query, dict(self.feedback, source="bad"), self.stats,
+                  b'{"op":"drop",', self.stats]
+        payload = b"".join((e if isinstance(e, bytes) else json.dumps(e).encode())+b"\n"
+                           for e in frames)
+        out = StringIO()
+        with redirect_stdout(out):
+            stream(args, BytesIO(payload))
+        rows = list(map(json.loads, out.getvalue().splitlines()))
+        self.assertEqual(rows[-3]["pending"], 1)
+        self.assertEqual(rows[-2]["action"], "fallback")
+        self.assertEqual(rows[-1]["invalidation_gaps"], 1)
+        self.assertEqual(rows[-1]["metadata_rows"], 0)
+        self.assertFalse((self.root / self.query["key"]).exists())
+
     def test_scope_epoch_generation_staleness(self):
         ctl = self.open()
         for change in (dict(generation="e"*64), dict(epoch="dead"), dict(storage_generation="e"*64),

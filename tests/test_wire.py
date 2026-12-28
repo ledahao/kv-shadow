@@ -29,7 +29,8 @@ class WireTests(unittest.TestCase):
 
     def test_standard_equivalence(self):
         for mode in ("hashes", "hashes_hex"):
-            for sep in (None, (",", ":"), (",  ", " : ")):
+            for sep in (None, (",", ":"), (",", ": "), (", ", ":"), (", ", " : "),
+                        (",", "\t:\t"), (",  ", " : ")):
                 for length in (0, 511, 512, 513, 1023, 1024, 2047, 2048):
                     keys = self.keys[:length]+["e"*64]
                     data = keys if mode == "hashes" else "".join(keys)
@@ -44,6 +45,21 @@ class WireTests(unittest.TestCase):
                     self.assertEqual(self.unpack(raw), keys)
                     if length >= 512:
                         self.assertIsInstance(decode(raw, self.index)["hashes"], Prefix)
+
+    def test_independent_field_and_array_delimiters(self):
+        raw = json.dumps(dict(op="predict", hashes=self.keys, scope=self.scope)).encode()
+        raw = raw.replace(b'"hashes": [', b'"hashes" :[\t').replace(b'"scope": ', b'"scope":')
+        self.assertIsInstance(decode(raw, self.index)["hashes"], Prefix)
+        self.assertEqual(self.unpack(raw), self.keys)
+        cut = raw.index(self.keys[1024].encode())
+        mixed = raw[:cut] + raw[cut:].replace(b'", "', b'",\t"')
+        self.assertEqual(self.unpack(mixed), self.keys)
+        with self.assertRaises(ValueError):
+            self.unpack(raw[:cut] + raw[cut:].replace(b'", "', b'" "', 1))
+        for invalid in (raw.replace(b'"hashes"', b'"hashes_hex"'),
+                        raw.replace(b'"hashes" :', b'"hashes"\v:')):
+            with self.assertRaises((ValueError, TypeError)):
+                self.unpack(invalid)
 
     def test_segmented_view_matches_list_at_stride_boundaries(self):
         rng = random.Random(128)

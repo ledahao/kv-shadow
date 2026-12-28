@@ -6,12 +6,15 @@ No decisions, health records or per-request fields are memoized.
 """
 import json
 import math
+import re
 import time
 from dataclasses import dataclass, field
 
 PAGE = 512
 MAX_LINE = 2 << 20
 MAX_HASHES = 16384
+SCOPE = re.compile(rb'"scope"[ \t\r\n]*:[ \t\r\n]*"([a-f0-9]{64})"')
+VECTOR = re.compile(rb'"(hashes_hex|hashes)"[ \t\r\n]*:[ \t\r\n]*(\[[ \t\r\n]*)?"')
 
 
 @dataclass
@@ -122,34 +125,26 @@ def decode(raw, sequences):
     # then recheck scope and shape against the decoded object.
     header = raw[:4096]
     envelope = header + b"\x00" + raw[-4096:]
-    for sep in (b": ", b":"):
-        marker = b'"scope"' + sep + b'"'
-        idx = envelope.find(marker)
-        if idx >= 0:
-            break
-    else:
+    binding = SCOPE.search(envelope)
+    if not binding:
         return parse(raw)
-    start = idx + len(marker)
-    if not envelope[start:start+64].isascii():
-        return parse(raw)
-    scope = envelope[start:start+64].decode("ascii")
+    scope = binding[1].decode("ascii")
     prior = sequences.get(scope)
     if not prior or not prior.fresh(int(time.time()*1000)):
         return parse(raw)
-    for name, opening in (("hashes_hex", b'"'), ("hashes", b'["')):
-        marker = b'"' + name.encode() + b'"' + sep + opening
-        idx = header.find(marker)
-        if idx >= 0:
-            break
-    else:
+    field = VECTOR.search(header)
+    if not field or (field[1] == b"hashes") != bool(field[2]):
         return parse(raw)
+    name = field[1].decode("ascii")
     # Do not rewrite a tag inside a string, nested object or array.
-    preamble = header[:idx]
+    preamble = header[:field.start()]
     if (any(ch in preamble for ch in (b"\\", b"[", b"}"))
             or preamble.count(b"{") != 1):
         return parse(raw)
-    begin = idx + len(marker)
-    packed, width = prior.vector(name, sep == b": ")
+    begin = field.end()
+    # Array separators do not depend on whitespace around object colons.
+    # Probe the first delimiter, then check every byte of every reused page.
+    packed, width = prior.vector(name, raw.startswith(b'", "', begin+64))
     view = memoryview(packed)
     count = 0
     # Compare all bytes, including quotes and delimiters, in bounded pages.

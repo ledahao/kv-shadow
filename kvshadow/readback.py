@@ -120,10 +120,15 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         check(client.submit(profile["generation"], ticket, message, deadline), "submit failed")
         while time.monotonic() < deadline:
             manager.on_schedule_end(step)
+            check(not hook.disabled and not hook.inbox.stats["failed"]
+                  and not hook.inbox.stats["rejected"], "native promotion failed")
             replies = list(client.receipts())
             if replies:
                 check(len(replies) == 1 and replies[0][0] == ticket and replies[0][2] is True,
                       "no confirmed pending transition")
+                # The fixture starts with an empty primary and has no other
+                # reader. Every group must be claimed by this hint itself.
+                check(hook.inbox.claimed == set(keys), "incomplete group promotion")
                 break
             time.sleep(.002)
         else:

@@ -12,6 +12,9 @@ CASES = {
     "fork_array": ["--profile", "mixed10", "--batch", "128", "--fork"],
     "fork_hex": ["--profile", "mixed10", "--batch", "128", "--fork", "--compact"],
     "fork_minified": ["--profile", "mixed10", "--batch", "128", "--fork", "--minify", "--scope-last"],
+    **{"fork_" + style.replace("-", "_"): [
+        "--profile", "mixed10", "--batch", "128", "--fork", "--scope-last", "--json-style", style]
+       for style in ("tight-arrays", "tight-fields", "space-colon")},
 }
 GATE_MS = 5
 

@@ -19,7 +19,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.6"
+VERSION = "1.3.7"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -860,6 +860,10 @@ def uninstall(root, d, dry):
 class CliParser(argparse.ArgumentParser):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, allow_abbrev=False, **kwargs)
+        # An agent must never silently override a path, budget or price.
+        # Register the default store action for every parser, including
+        # options added through a mutually exclusive argument group.
+        self.register("action", None, UniqueOption)
 
     def error(self, message):
         # Never echo untrusted option values into the agent's logs.
@@ -869,10 +873,11 @@ class CliParser(argparse.ArgumentParser):
 
 class UniqueOption(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
-        seen = "_seen_" + self.dest
-        if getattr(namespace, seen, False):
-            parser.error("duplicate option")
-        setattr(namespace, seen, True)
+        if option_string is not None:
+            seen = "_seen_" + self.dest
+            if getattr(namespace, seen, False):
+                parser.error("duplicate option")
+            setattr(namespace, seen, True)
         setattr(namespace, self.dest, values)
 
 
@@ -888,39 +893,39 @@ def parser():
     route.add_argument("directory", type=Path)
     sink = cmds.add_parser("agent-sink", help="receive V6 shadow requests and feedback")
     sink.add_argument("directory", type=Path)
-    sink.add_argument("--binary", required=True, type=Path, action=UniqueOption)
-    sink.add_argument("--tokenizer", required=True, type=Path, action=UniqueOption)
-    sink.add_argument("--sha256", required=True, action=UniqueOption)
-    sink.add_argument("--model", required=True, action=UniqueOption)
-    sink.add_argument("--drain-seconds", type=int, default=10, action=UniqueOption)
+    sink.add_argument("--binary", required=True, type=Path)
+    sink.add_argument("--tokenizer", required=True, type=Path)
+    sink.add_argument("--sha256", required=True)
+    sink.add_argument("--model", required=True)
+    sink.add_argument("--drain-seconds", type=int, default=10)
     readback = cmds.add_parser("readback", help="verify a disposable vLLM file tier in isolation")
-    readback.add_argument("--vllm-python", type=Path, required=True, action=UniqueOption)
-    readback.add_argument("--vllm-root", type=Path, action=UniqueOption)
-    readback.add_argument("--vllm-sha256", required=True, action=UniqueOption)
+    readback.add_argument("--vllm-python", type=Path, required=True)
+    readback.add_argument("--vllm-root", type=Path)
+    readback.add_argument("--vllm-sha256", required=True)
     cmds.add_parser("benefit", help="analyse paired JSON from stdin")
     hints = cmds.add_parser("hint-config", help="derive read-only hint overlay from stdin")
     hints.add_argument("--agent-dir", type=Path, required=True)
     hints.add_argument("--generation", help="storage digest if absent from the tier")
-    hints.add_argument("--hardware", choices=["auto", "gb10"], default="auto", action=UniqueOption)
+    hints.add_argument("--hardware", choices=["auto", "gb10"], default="auto")
     for cmd in ("install", "uninstall", "status", "doctor", "sample"):
         sub = cmds.add_parser(cmd, aliases=["unstall"] if cmd == "uninstall" else [])
         default = BASE if os.path.lexists(BASE / MARK) else Path.home() / ".kv-shadow"
-        sub.add_argument("--prefix", type=Path, default=default, action=UniqueOption)
+        sub.add_argument("--prefix", type=Path, default=default)
         if cmd in ("install", "uninstall"):
             sub.add_argument("--dry-run", action="store_true")
         if cmd == "install":
             src = sub.add_mutually_exclusive_group()
             src.add_argument("--log", type=Path, help="read dsgb10 rank 0 log")
             src.add_argument("--port", type=int, help="read loopback vLLM metrics")
-            sub.add_argument("--asset", type=Path, action=UniqueOption, help="emit Nexus v1 file for --log")
-            sub.add_argument("--hardware", choices=["auto", "gb10"], default="auto", action=UniqueOption,
+            sub.add_argument("--asset", type=Path, help="emit Nexus v1 file for --log")
+            sub.add_argument("--hardware", choices=["auto", "gb10"], default="auto",
                              help="GB10 permits only engine-owned NVMe and observation")
             sub.add_argument("--spill-file", type=Path,
                              help="optional native file for allocation and device metadata only")
             sub.add_argument("--interval", type=int, default=120)
             sub.add_argument("--systemd", action="store_true", help="user observation timer")
             sub.add_argument("--native", choices=["auto", "off", "required"], default="auto")
-            sub.add_argument("--manifest", type=Path, action=UniqueOption, help="opt-in vLLM tier identity")
+            sub.add_argument("--manifest", type=Path, help="opt-in vLLM tier identity")
             sub.add_argument("--backend", choices=["auto", "observe", "cpu", "fs", "gds", "arena"],
                              default="auto")
             sub.add_argument("--cache-root", type=Path, help="engine-owned private filesystem root")
@@ -931,9 +936,9 @@ def parser():
             sub.add_argument("--currency")
             sub.add_argument("--cpu-mib", type=int, default=0)
             sub.add_argument("--disk-mib", type=int, default=0)
-            sub.add_argument("--vllm-python", type=Path, action=UniqueOption, help="check existing host engine imports")
-            sub.add_argument("--vllm-sha256", action=UniqueOption, help="expected vLLM offload source digest")
-            sub.add_argument("--vllm-root", type=Path, action=UniqueOption, help="trusted source tree containing vllm/")
+            sub.add_argument("--vllm-python", type=Path, help="check existing host engine imports")
+            sub.add_argument("--vllm-sha256", help="expected vLLM offload source digest")
+            sub.add_argument("--vllm-root", type=Path, help="trusted source tree containing vllm/")
     return p
 
 

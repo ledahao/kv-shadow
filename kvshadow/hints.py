@@ -165,6 +165,9 @@ class Inbox(Channel):
             ticket, hashes, deadline = message
             req = context(req_id="kvshadow-" + ticket)
             keys = [offload_key(bytes.fromhex(h), group) for group, h in hashes]
+            if len(set(keys)) != len(keys):
+                self.stats["rejected"] += 1
+                return
             parent.on_new_request(req)
             self.claimed = set()
             self.polls = 0
@@ -205,10 +208,16 @@ class Inbox(Channel):
                             self.completed.append(job_result(job_id=result.job.job_id, success=True))
                         if result.missing_keys or result.rejected_keys:
                             raise ValueError("unavailable native chunks")
-                        for key in result.pending_keys:
-                            if parent.is_landing(key, req):
-                                self.claimed.add(key)
-                                self.waited = True
+                        promoted = set(result.pending_keys)
+                        # A concurrent primary hit may return a pinned job.
+                        # Without a job every requested key must be pending.
+                        if (len(promoted) != len(result.pending_keys)
+                                or not promoted.issubset(need)
+                                or (result.job is None and len(promoted) != len(need))
+                                or not all(parent.is_landing(key, req) for key in promoted)):
+                            raise ValueError("inconsistent native promotion receipt")
+                        self.claimed.update(promoted)
+                        self.waited = bool(self.claimed)
                     if pending:
                         # No pins. Recheck the full prefix in the same callback.
                         return

@@ -18,13 +18,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", type=int, default=16384, help="store event size in chunks")
     parser.add_argument("--compact", action="store_true", help="concatenated predict hashes")
-    parser.add_argument("--minify", action="store_true", help="no whitespace in JSON")
+    style = parser.add_mutually_exclusive_group()
+    style.add_argument("--minify", action="store_true", help="no whitespace in JSON")
+    style.add_argument("--json-style", choices=("tight-arrays", "tight-fields", "space-colon"),
+                       help="vary object and array spacing independently")
     parser.add_argument("--scope-last", action="store_true", help="place scope after vector")
     parser.add_argument("--reference", action="store_true", help="standard JSON with ordinary lookup")
     parser.add_argument("--gate-ms", type=float, help="fail unless fresh P95 including JSON is below this")
     parser.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
     parser.add_argument("--profile", choices=("classic", "mixed10", "hybrid5"), default="classic")
     args = parser.parse_args()
+    separators = {None: None, "tight-arrays": (",", ": "), "tight-fields": (", ", ":"),
+                  "space-colon": (", ", " : ")}[args.json_style]
+    if args.minify:
+        separators = (",", ":")
     if args.gate_ms is not None and not 0 < args.gate_ms <= 600000:
         parser.error("gate must be a positive finite number in milliseconds")
     if not 1 <= args.batch <= 16384:
@@ -84,8 +91,7 @@ def main():
                              key=f"{len(metrics)*200+i:064x}")
                 if args.scope_last:
                     event["scope"] = event.pop("scope")
-                raw = (json.dumps(event, separators=(",", ":") if args.minify else None)
-                       +"\n").encode("utf-8")
+                raw = (json.dumps(event, separators=separators)+"\n").encode("utf-8")
                 start = time.perf_counter()
                 request = json.loads(raw) if args.reference else decode(raw, control.syntax)
                 ready = time.perf_counter()
@@ -102,7 +108,7 @@ def main():
         p95 = metrics["fresh"]["with_json_ms"]["p95"]
         print(json.dumps(dict(schema="kv-shadow.control-bench.v1", source="synthetic",
                               profile=profile, fork=args.fork, compact=args.compact,
-                              minify=args.minify, scope_last=args.scope_last,
+                              minify=args.minify, json_style=args.json_style, scope_last=args.scope_last,
                               reference=args.reference, input_tokens=131072,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

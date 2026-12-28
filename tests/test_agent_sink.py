@@ -1,5 +1,6 @@
 import hashlib
 import json
+import select
 import socket
 import subprocess
 import sys
@@ -122,6 +123,18 @@ class Agent(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     Sink(owner, None, "r", "m")
             self.assertEqual(summary.read_bytes(), b"edited by operator")
+
+    def test_unsolicited_tokenizer_frame_cannot_seed_next_request(self):
+        script = ("import sys; print('[7]', flush=True); sys.stdin.readline(); "
+                  "sys.stdin.readline()")
+        with subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 3)[0])
+                with self.assertRaisesRegex(EOFError, "unsolicited"):
+                    tokenize(child, b"{}")
+            finally:
+                child.terminate()
 
     def test_stalled_tokenizer_is_bounded(self):
         with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
