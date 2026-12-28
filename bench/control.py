@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--reference", action="store_true", help="standard JSON with ordinary lookup")
     parser.add_argument("--gate-ms", type=float, help="fail unless fresh P95 including JSON is below this")
     parser.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
+    parser.add_argument("--drop", choices=("tail", "interior", "repair", "head-repair"),
+                        help="remove or remove and restore one shard from mixed10 group 9")
     parser.add_argument("--profile", choices=("classic", "mixed10", "hybrid5"), default="classic")
     args = parser.parse_args()
     separators = {None: None, "tight-arrays": (",", ": "), "tight-fields": (", ", ":"),
@@ -37,6 +39,8 @@ def main():
     if not 1 <= args.batch <= 16384:
         parser.error("batch must be 1..16384")
     profile = args.profile
+    if args.drop and profile != "mixed10":
+        parser.error("--drop requires --profile mixed10")
     config = json.loads(Path("examples/control.json.in").read_text())
     layout = None
     if profile != "classic":
@@ -74,6 +78,19 @@ def main():
                     store(record, keys[stride-1::stride], layout_id=layout.signature, group=group.id)
             else:
                 store(record, keys)
+        if args.drop:
+            # Lose one shard, leaving seven copies in the metadata index.
+            # A branch may also diverge *before* the missing chunk.
+            pos = {"tail": len(keys) - 8, "interior": 114688 // unit,
+                   "repair": 32768 // unit, "head-repair": 0}[args.drop]
+            event = dict(batch[3], op="drop", group=9, layout_id=layout.signature,
+                         hashes=[keys[pos]], stamp_ms=int(time.time()*1000))
+            control.handle(json.loads(json.dumps(event)))
+            if args.drop in ("repair", "head-repair"):
+                control.handle(dict(event, op="store", parent=keys[pos-1] if pos else "",
+                                    stamp_ms=int(time.time()*1000)))
+            else:
+                expected = min(expected, pos*unit // alignment * alignment)
         metrics = {}
         for phase in ("fresh", "repeated"):
             compute, parsed = [], []
@@ -107,7 +124,7 @@ def main():
                                   verified_vectors=accelerated)
         p95 = metrics["fresh"]["with_json_ms"]["p95"]
         print(json.dumps(dict(schema="kv-shadow.control-bench.v1", source="synthetic",
-                              profile=profile, fork=args.fork, compact=args.compact,
+                              profile=profile, fork=args.fork, drop=args.drop, compact=args.compact,
                               minify=args.minify, json_style=args.json_style, scope_last=args.scope_last,
                               reference=args.reference, input_tokens=131072,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,

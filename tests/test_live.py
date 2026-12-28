@@ -83,6 +83,39 @@ class Live(unittest.TestCase):
         self.assertEqual(delta["time_to_first_token_mean_ms"], 100)
         self.assertNotIn("request_prefill_time_mean_ms", delta)
 
+    def test_exact_token_billing_beside_idle_replica(self):
+        def sample(n):
+            rows = []
+            for replica, tokens, requests in (("idle", "1e16", 1), ("active", n, n)):
+                labels = f'model_name="m",engine="{replica}"'
+                for metric in ("prefix_cache_queries_total", "prefix_cache_hits_total",
+                               "request_prompt_tokens_sum"):
+                    rows.append(f"vllm:{metric}{{{labels}}} {tokens}")
+                for metric in ("request_generation_tokens_sum", "request_generation_tokens_count",
+                               "request_prompt_tokens_count"):
+                    rows.append(f"vllm:{metric}{{{labels}}} {requests}")
+                rows.append(f'vllm:request_success_total{{{labels},finished_reason="stop"}} {requests}')
+            return dict(parse("\n".join(rows)), at=10+n*20)
+
+        a, b = sample(0), sample(1)
+        r = interval(json.loads(json.dumps(a)), b, 20, "CNY")
+        self.assertEqual(r["prefix_hit_pct"], 100)
+        self.assertEqual(r["cost"]["effective_tokens"], 2)
+        self.assertEqual(r["counts"]["prefix_cache_queries_total"], 1)
+        for series in a["series"].values():
+            series[0] = float(series[0])
+        self.assertIsNone(interval(a, b))
+
+    def test_large_decimal_counter_units_survive_scientific_notation(self):
+        def sample(value, at):
+            return dict(parse(f'vllm:prefix_cache_queries_total{{model_name="m"}} {value}'), at=at)
+        a = sample("10000000000000000", 10)
+        b = sample("1.0000000000000001e16", 30)
+        self.assertEqual(interval(a, b)["counts"]["prefix_cache_queries_total"], 1)
+        for value in ("10000000000000000.1", "1e-1000"):
+            with self.assertRaises(ValueError):
+                sample(value, 10)
+
     def test_cost_requires_per_engine_reconciliation(self):
         def sample(stamp, a, b):
             rows = []

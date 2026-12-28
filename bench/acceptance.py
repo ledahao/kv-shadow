@@ -12,6 +12,10 @@ CASES = {
     "fork_array": ["--profile", "mixed10", "--batch", "128", "--fork"],
     "fork_hex": ["--profile", "mixed10", "--batch", "128", "--fork", "--compact"],
     "fork_minified": ["--profile", "mixed10", "--batch", "128", "--fork", "--minify", "--scope-last"],
+    "drop_tail_fork": ["--profile", "mixed10", "--batch", "128", "--fork", "--drop", "tail"],
+    "drop_interior": ["--profile", "mixed10", "--batch", "128", "--drop", "interior"],
+    "drop_repair": ["--profile", "mixed10", "--batch", "128", "--drop", "repair"],
+    "drop_head_repair": ["--profile", "mixed10", "--batch", "128", "--drop", "head-repair"],
     **{"fork_" + style.replace("-", "_"): [
         "--profile", "mixed10", "--batch", "128", "--fork", "--scope-last", "--json-style", style]
        for style in ("tight-arrays", "tight-fields", "space-colon")},

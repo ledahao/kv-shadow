@@ -288,8 +288,13 @@ class Control:
                 values = [self.index.canonical.get(h, h) for h in hashes]
                 prior = self.syntax.get(key)
                 if not event.get("parent"):
-                    self.syntax[key] = Sequence(now)
-                    self.syntax[key].extend(values)
+                    # A repaired head may be just one shard of the first
+                    # chunk. Keep the longer, exact syntax without refreshing
+                    # its lifetime. Residency is re-attested below.
+                    if not (prior and prior.fresh(now) and len(values) < len(prior.hashes)
+                            and values == prior.hashes[:len(values)]):
+                        self.syntax[key] = Sequence(now)
+                        self.syntax[key].extend(values)
                     self.syntax.move_to_end(key)
                     if len(self.syntax) > 4:
                         self.syntax.popitem(last=False)
@@ -342,7 +347,12 @@ class Control:
                         n = min(verified//step, proof[1])
                         if n*group.tokens >= boundary:
                             return boundary
-                        if (ns, keys[(n+1)*step-1]) not in self.index.rows:
+                        row = self.index.rows.get((ns, keys[(n+1)*step-1]))
+                        src = self.sources[name]
+                        ranks = 1 if src.get("evidence") == "engine_group" else src["ranks"]
+                        if (not row or row[1] != (1 << ranks) - 1
+                                or row[0] != (keys[n*step-1] if n else "")
+                                or not 0 <= now - row[3] < self.index.ttl):
                             return n*group.tokens
                     elif ns not in self.index.counts:
                         return 0

@@ -66,13 +66,16 @@ def seed(spec, tier, keys, payload):
             results = list(writer.get_finished_jobs())
             if results:
                 result, = results
-                check(result.success and result.job_id == 1, "file-tier store failed")
+                check(result.success is True and type(result.job_id) is int and result.job_id == 1,
+                      "file-tier store failed")
                 return
             time.sleep(.002)
         raise TimeoutError("file-tier store timeout")
     finally:
-        writer.on_request_finished(req)
-        writer.shutdown()
+        try:
+            writer.on_request_finished(req)
+        finally:
+            writer.shutdown()
 
 
 def readback(manager, agent, keys, chunks, payload, spec, generation):
@@ -91,29 +94,32 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         check(not hook.disabled and not any(hook.inbox.stats[k]
               for k in ("failed", "errors", "expired", "rejected")), "native hint lifecycle failed")
 
-    def probe(empty):
-        req = ReqContext(req_id="before" if empty else "after")
+    def probe(empty, group=None):
+        selected = keys if group is None else [keys[group]]
+        expected = payload if group is None else [payload[group]]
+        name = "before" if empty else "after"
+        req = ReqContext(req_id=name if group is None else f"{name}-{group}")
         primary.on_new_request(req)
         try:
-            states = [primary.lookup(key, req) for key in keys]
+            states = [primary.lookup(key, req) for key in selected]
             check(all(s == (LookupResult.MISS if empty else LookupResult.HIT) for s in states),
                   "unexpected primary residency")
             if not empty:
-                transfer = primary.prepare_load(keys, req)
+                transfer = primary.prepare_load(selected, req)
                 try:
                     view = primary.get_kv_memoryview().cast("B")
                     width = profile["block_bytes"]
                     slots = transfer.chunk_ids
-                    check(len(slots) == len(keys) and all(
+                    check(len(slots) == len(selected) and all(
                         isinstance(i, Integral) and not isinstance(i, bool)
                         and 0 <= int(i) < min(spec.num_chunks, len(view)//width)
                         for i in slots), "invalid primary chunk IDs")
                     indices = [int(i) for i in slots]
-                    check(len(set(indices)) == len(keys), "aliased primary chunks")
+                    check(len(set(indices)) == len(selected), "aliased primary chunks")
                     restored = [bytes(view[i*width:(i+1)*width]) for i in indices]
-                    check(restored == payload, "restored bytes differ")
+                    check(restored == expected, "restored bytes differ")
                 finally:
-                    primary.complete_load(keys, req)
+                    primary.complete_load(selected, req)
         finally:
             primary.on_request_finished(req)
 
@@ -137,6 +143,10 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         else:
             raise TimeoutError(f"no ready receipt: {dict(hook.inbox.stats)}")
         probe(False)
+        # Reading the whole batch in write order cannot detect a loader
+        # that always returns slots 0..N-1 independently of the key.
+        for group in reversed(range(len(keys))):
+            probe(False, group)
         # Four resident groups cannot compensate for a missing fifth group.
         time.sleep(.26)
         missing = dict(message, chunks=chunks[:-1] + [[chunks[-1][0], "f"*64]])

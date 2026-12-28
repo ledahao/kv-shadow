@@ -86,6 +86,52 @@ class Index:
                 return stop
         return 0
 
+    def truncate_run(self, ns, removed):
+        """Keep the complete prefix before the first explicitly removed key."""
+        run = self.runs[ns][0]
+        # No second persistent hash index. Scan at most once per drop batch.
+        if len(removed) == 1:
+            try:
+                cut = run.index(removed[0])
+            except ValueError:
+                return
+        else:
+            lost = set(removed)
+            cut = next((i for i, h in enumerate(run) if h in lost), len(run))
+            if cut == len(run):
+                return
+        if cut:
+            del run[cut:]
+            # Older time bounds may make the proof expire early, never late.
+            # A new identity invalidates all previously attested lengths.
+            self.run_ids[ns] = object()
+        else:
+            del self.runs[ns], self.run_ids[ns]
+
+    def extend_run(self, ns, hashes, step):
+        """Rejoin an existing suffix once the missing shard has been stored.
+
+        The caller has matched the complete run against this dense sequence.
+        Check every following row independently. Never infer a hit from the
+        presence of the final hash, or retain a second copy of the suffix.
+        """
+        run, oldest, newest = self.runs[ns]
+        parent = run[-1]
+        full = self.rows[ns, parent][1]
+        now = int(time.time())
+        for i in range((len(run)+1)*step - 1, len(hashes), step):
+            h = hashes[i]
+            row = self.rows.get((ns, h))
+            if (not row or row[0] != parent or row[1] != full
+                    or not 0 <= now - row[3] < self.ttl):
+                break
+            run.append(h)
+            parent = h
+            oldest = min(oldest, row[3])
+            newest = max(newest, now)
+        self.runs[ns] = run, oldest, newest
+        return len(run)
+
     def apply(self, x, *, validated_lookup=False):
         ranks = x["ranks"]
         n = x["block_size"]
@@ -181,13 +227,15 @@ class Index:
         bit = 1 << k
         dirty = {}
         try:
+            if op == "drop" and ns in self.runs:
+                self.truncate_run(ns, hashes)
             with db if db is not None else nullcontext():
                 for h in hashes:
                     key = (ns, h)
                     prev, mask, stamps, _ = rows.get(key, ("", 0, b"", 0))
                     # An incomplete row cannot belong to the accelerated
                     # run. Preserve earlier batches while collecting ranks.
-                    if db is None and mask == full and ns in self.runs:
+                    if db is None and op != "drop" and mask == full and ns in self.runs:
                         self.runs.pop(ns)
                         self.run_ids.pop(ns)
                     if op == "store":

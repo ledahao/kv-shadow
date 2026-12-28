@@ -252,6 +252,35 @@ else:
         self.root.unlink()
         self.assertEqual(list(self.home.iterdir()), [])
 
+    def test_sample_rejects_program_and_hardware_drift_before_writing(self):
+        self.call("install", "--native", "off", "--hardware", "gb10", "--log", LOG)
+        for rel in ("kvshadow/p0.py", "kvshadow/.native-nvme-only"):
+            file = self.root / rel
+            saved = file.read_bytes()
+            file.write_bytes(saved + b"\n# local edit\n")
+            self.call("sample", installed=True, fail=True)
+            self.assertEqual(list((self.root / "run").iterdir()), [])
+            self.assertEqual(file.read_bytes(), saved + b"\n# local edit\n")
+            file.write_bytes(saved)
+        self.assertTrue(self.call("sample", installed=True)["sampled"])
+        self.call("uninstall")
+
+    def test_ambiguous_installation_identity_does_not_authorize_uninstall(self):
+        self.call("install", "--native", "off")
+        mark = self.root / ".kv-shadow.json"
+        original = mark.read_bytes()
+        for field in ("uid", "identity"):
+            data = json.loads(original)
+            if field == "uid":
+                data[field] = float(data[field])
+            else:
+                data[field][0] = float(data[field][0])
+            mark.write_text(json.dumps(data))
+            self.call("uninstall", fail=True)
+            self.assertTrue(self.root.is_dir())
+        mark.write_bytes(original)
+        self.call("uninstall")
+
     def test_interpreter_probe_rejects_noop_and_falls_back_offline(self):
         stub = self.home / "python-stub"
         stub.write_text("#!/bin/sh\necho unavailable\nexit 0\n")

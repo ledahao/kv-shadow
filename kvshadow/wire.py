@@ -30,7 +30,7 @@ class Sequence:
     def attest(self, index, ns, step):
         """Bind an exact projection to a complete rank run at ingestion.
 
-        Index removes the run on any invalidation. Never retain the run
+        Index replaces the run identity on invalidation. Never retain the run
         object here: an unbounded set of evicted rows must not stay alive.
         """
         info = index.runs.get(ns)
@@ -43,6 +43,8 @@ class Sequence:
             pos = 0
         stop = min(len(run), len(self.hashes)//step)
         if stop > pos and run[pos:stop] == self.hashes[(pos+1)*step-1:stop*step:step]:
+            if stop == len(run) and stop < len(self.hashes)//step:
+                stop = index.extend_run(ns, self.hashes, step)
             self.verified[ns] = index.run_ids[ns], stop
 
     def fresh(self, now):

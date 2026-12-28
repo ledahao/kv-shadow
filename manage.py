@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.8"
+VERSION = "1.3.9"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -90,7 +90,9 @@ def metadata(root):
             "unmanaged directory, refusing")
     d = parse(mark.read_bytes())
     require(isinstance(d, dict) and d.get("schema") == SCHEMA and d["prefix"] == str(root)
-            and [st.st_dev, st.st_ino] == d["identity"] and d["uid"] == os.getuid(),
+            and [st.st_dev, st.st_ino] == d["identity"]
+            and all(type(v) is int for v in d["identity"])
+            and type(d["uid"]) is int and d["uid"] == os.getuid(),
             "installation identity mismatch")
     return d
 
@@ -124,12 +126,18 @@ def module_cache(path):
             and header[8:16] == importlib.util.source_hash(source.read_bytes()))
 
 
-def inventory(root):
+def inventory(root, *, skip_runtime=False):
     """Compare all paths without following aliases. Hash program files, never hash the arena."""
     result = {}
     for here, dirs, files in os.walk(root, onerror=raise_walk):
         if Path(here) == root:
             dirs[:] = [name for name in dirs if name not in ("run", "cache")]
+            if skip_runtime:
+                runtime = root / "python"
+                require(runtime.is_dir() and not runtime.is_symlink() and not runtime.is_mount(),
+                        "unexpected private runtime directory")
+                dirs.remove("python")
+                result["python"] = "dir"
         for name in dirs + files:
             p = Path(here) / name
             rel = p.relative_to(root)
@@ -159,16 +167,18 @@ def raise_walk(err):
 
 
 def validate(root, d, *, full=True):
-    if full:
-        check_inventory(root, d)
+    check_inventory(root, d, skip_runtime=not full and d["private_runtime"])
     check_state(root, d)
 
 
-def check_inventory(root, d):
-    actual = inventory(root)
-    if actual != d["files"]:
-        mismatches = sorted(k for k in actual.keys() | d["files"].keys()
-                            if actual.get(k) != d["files"].get(k))
+def check_inventory(root, d, *, skip_runtime=False):
+    actual = inventory(root, skip_runtime=skip_runtime)
+    expected = d["files"]
+    if skip_runtime:
+        expected = {k: v for k, v in expected.items() if not k.startswith("python/")}
+    if actual != expected:
+        mismatches = sorted(k for k in actual.keys() | expected.keys()
+                            if actual.get(k) != expected.get(k))
         raise ValueError("unexpected, missing or changed files: " + ", ".join(mismatches[:5]))
 
 

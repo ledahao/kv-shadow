@@ -152,6 +152,80 @@ class WireTests(unittest.TestCase):
         with patch("kvshadow.catalog.time.time", return_value=self.now//1000+91):
             self.assertEqual(match(), 0)
 
+    def test_repair_checks_each_shard_parent_and_timestamp(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=3, tokens=16), dict(id=9, tokens=8)])
+        for src in cfg["sources"].values():
+            src.update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        _, _, *batch, q, _, _ = events()
+        raw = json.dumps(dict(q, hashes=self.keys, input_tokens=16385)).encode()
+
+        def emit(gid, rank, op, positions, parent=None):
+            keys = self.keys if gid == 9 else self.keys[1::2]
+            if parent is None:
+                parent = keys[positions[0]-1] if positions[0] else ""
+            ctl.handle(dict(batch[rank], group=gid, layout_id=layout.signature,
+                            op=op, hashes=[keys[i] for i in positions], parent=parent))
+
+        def expect(tokens):
+            vector = decode(raw, ctl.syntax)["hashes"]
+            self.assertIsInstance(vector, Prefix)
+            ctl.index.recent.clear()
+            self.assertEqual(ctl.match("west", "STORAGE", self.scope, vector, vector.count), tokens)
+            ctl.index.recent.clear()
+            self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), tokens)
+
+        for rank in range(8):
+            emit(3, rank, "store", range(1024))
+            emit(9, rank, "store", range(2048))
+        expect(16384)
+        original = ctl.syntax[self.scope]
+        emit(9, 4, "drop", [0])
+        expect(0)
+        emit(9, 4, "store", [0])
+        self.assertIs(ctl.syntax[self.scope], original)
+        expect(16384)
+        # Compare against a shard set independent of both index lookup
+        # paths, including multiple losses in the same physical chunk.
+        rng = random.Random(809)
+        lost = set()
+        for _ in range(80):
+            if lost and rng.randrange(2):
+                gid, rank, pos = rng.choice(sorted(lost))
+                emit(gid, rank, "store", [pos])
+                lost.remove((gid, rank, pos))
+            else:
+                gid, rank = rng.choice([3, 9]), rng.randrange(8)
+                pos = rng.choice([0, 1, 32, 450, 700, 999])
+                lost.add((gid, rank, pos))
+                emit(gid, rank, "drop", [pos])
+            tokens = min((pos*layout.ids[gid].tokens for gid, _, pos in lost), default=16384)
+            expect(tokens//16*16)
+        for gid, rank, pos in sorted(lost, reverse=True):
+            emit(gid, rank, "store", [pos])
+        expect(16384)
+        emit(3, 1, "drop", [900, 256])
+        emit(3, 4, "drop", [256])
+        expect(4096)
+        emit(3, 1, "store", [256])
+        expect(4096)
+        emit(3, 4, "store", [256])
+        expect(14400)
+        emit(3, 1, "store", [900])
+        expect(16384)
+        ns = ctl.projections[self.scope]["west", "STORAGE", 3][0]
+        self.assertEqual(len(ctl.index.runs[ns][0]), 1024)
+        emit(9, 2, "drop", [770, 1500])
+        for rank in range(8):
+            emit(9, rank, "store", [1500], parent="f"*64)
+        emit(9, 2, "store", [770])
+        expect(12000)
+        with patch("kvshadow.catalog.time.time", return_value=self.now//1000+91):
+            self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys, 2048), 0)
+
     def test_randomized_matches_and_invalidations(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         cfg["block_tokens"] = 8

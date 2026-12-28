@@ -7,6 +7,7 @@ import math
 import os
 import re
 import time
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from .metrics import economics, ratio
@@ -68,9 +69,18 @@ def parse(text):
             raise ValueError("missing model label")
         models.add(model)
         n = float(value)
-        if (not math.isfinite(n) or n < 0 or not math.isfinite(data.get(key, 0) + n)
-                or (not key.endswith("_seconds_sum") and not n.is_integer())):
+        if not math.isfinite(n) or n < 0 or not math.isfinite(data.get(key, 0) + n):
             raise ValueError("counter")
+        if not key.endswith("_seconds_sum"):
+            # Prometheus can render an integer in scientific notation. A
+            # round trip through binary64 would lose units above 2**53.
+            try:
+                exact = Decimal(value)
+            except InvalidOperation as exc:
+                raise ValueError("counter") from exc
+            if exact != exact.to_integral_value():
+                raise ValueError("fractional counter")
+            n = int(exact)
         # Retain only an opaque fingerprint per series. A growing replica can
         # otherwise conceal another replica's counter reset or disappearance.
         identifier = fingerprint([metric[1], labels])
@@ -101,16 +111,29 @@ def interval(a, b, rate=None, currency=None):
     prior, current = a.get("series"), b.get("series")
     if (not 10 <= seconds <= 360 or a["model"] != b["model"] or x.keys() != y.keys()
             or not prior or not current or prior.keys() != current.keys()
-            or any(y[k] < x[k] for k in x)):
+            or any(y[k] < x[k] for k in x if not k.endswith("_seconds_sum"))):
         return None
     groups = {}
+    totals = {}
     for identifier, (value, replica, key) in current.items():
         previous, old_replica, old_key = prior[identifier]
-        if value < previous or replica != old_replica or key != old_key:
+        if value < previous or replica != old_replica or key != old_key or key not in x:
             return None
+        if not key.endswith("_seconds_sum"):
+            # A legacy floating point baseline may already have lost
+            # precision. Require one new scrape before using that interval.
+            if any(isinstance(v, float) and v >= 2**53 for v in (value, previous)):
+                return None
+            previous, value = int(previous), int(value)
+            old, new = totals.get(key, (0, 0))
+            totals[key] = old + previous, new + value
         group = groups.setdefault(replica, {})
         group[key] = group.get(key, 0) + (value - previous)
-    d = {k: y[k] - x[k] for k in x}
+    # Difference per series first, including latency sums. Preserve exact
+    # integers for token billing, hit ratios and source-attributed reads.
+    d = {k: (math.fsum if k.endswith("_seconds_sum") else sum)(
+        g.get(k, 0) for g in groups.values()) for k in x}
+    consistent = all(totals.get(k) == (x[k], y[k]) for k in x if not k.endswith("_seconds_sum"))
     if any(g.get("prefix_cache_hits_total", 0) > g.get("prefix_cache_queries_total", 0)
            for g in groups.values()):
         return None
@@ -118,11 +141,6 @@ def interval(a, b, rate=None, currency=None):
     for name in ("time_to_first_token", "request_prefill_time"):
         count, total = name+"_seconds_count", name+"_seconds_sum"
         samples = [g for g in groups.values() if count in g or total in g]
-        # Subtract per series before summing. A large idle replica can mask a
-        # small increment even if the count on the active replica is exact.
-        for field in (count, total):
-            if field in d:
-                d[field] = math.fsum(g.get(field, 0) for g in samples)
         if samples and all(count in g and total in g and (g[count] or not g[total])
                            for g in samples):
             result[name+"_mean_ms"] = ratio(d[total], d[count], 1000)
@@ -130,7 +148,8 @@ def interval(a, b, rate=None, currency=None):
             "prefix_cache_hits_total" in g or not g.get("prefix_cache_queries_total")
             for g in groups.values()):
         result["prefix_hit_pct"] = ratio(d["prefix_cache_hits_total"], d["prefix_cache_queries_total"])
-    if accounted(d) and all(accounted(g) for g in groups.values() if any(g.get(k) for k in BILLING)):
+    if consistent and accounted(d) and all(
+            accounted(g) for g in groups.values() if any(g.get(k) for k in BILLING)):
         result["cost"] = economics(seconds, d["request_prompt_tokens_sum"],
                                    d["request_generation_tokens_sum"], rate, currency)
     return result

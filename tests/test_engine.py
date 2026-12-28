@@ -160,7 +160,7 @@ class OffloadingSpecFactory:
         for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH",
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
-                      "EARLY_RETRY"):
+                      "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -233,6 +233,7 @@ class ParentManager:
         return NS(job=None, pending_keys=keys, missing_keys=[], rejected_keys=[])
 """,
     "tiering/factory.py": """
+import os
 from types import SimpleNamespace as NS
 class SecondaryTierFactory:
     @staticmethod
@@ -243,7 +244,9 @@ class SecondaryTierFactory:
             def submit_store(self, job):
                 spec.file.write_bytes(ctx.kv_view.cast("B")[:len(job.keys)*4096])
                 spec.keys = job.keys
-            def get_finished_jobs(self): return [NS(job_id=1, success=True)]
+            def get_finished_jobs(self):
+                return [NS(job_id=True if os.getenv("KV_TEST_BOOL_ID") else 1,
+                           success="false" if os.getenv("KV_TEST_FALSE_ACK") else True)]
             def shutdown(self): pass
         return Writer()
 """,
@@ -297,7 +300,8 @@ class Manager(ParentManager):
     def prepare_load(self, keys, req):
         if os.getenv("KV_TEST_BAD_SLOT"): return NS(chunk_ids=[i+.5 for i in range(len(keys))])
         if os.getenv("KV_TEST_NEGATIVE_SLOT"): return NS(chunk_ids=range(-len(keys)-1, -1))
-        return NS(chunk_ids=range(len(keys)))
+        if os.getenv("KV_TEST_POSITION_ONLY"): return NS(chunk_ids=range(len(keys)))
+        return NS(chunk_ids=[self.spec.keys.index(k) for k in keys])
     def complete_load(self, keys, req): pass
     def get_kv_memoryview(self): return self.view
     def on_schedule_end(self, step):
