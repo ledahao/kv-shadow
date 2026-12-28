@@ -174,6 +174,7 @@ class Inbox(Channel):
             self.active = (req, keys, deadline)
             self.stats["accepted"] += 1
         req, keys, deadline = self.active
+        ready = False
         try:
             self.polls += 1
             if now >= deadline or self.polls > 128:
@@ -183,10 +184,13 @@ class Inbox(Channel):
                 # Only claim secondary hits not already landing in primary.
                 pending = False
                 need = []
-                for key in keys:
+                for position, key in enumerate(keys):
                     state = parent.lookup(key, req).name
                     if state == "MISS":
                         self.stats["miss"] += 1
+                        # The isolated negative probe must show that every
+                        # preceding key hit, without retaining any key data.
+                        self.hits_before_miss = None if pending else position
                         break
                     if state in ("HIT_PENDING", "RETRY"):
                         if state == "HIT_PENDING":
@@ -221,14 +225,25 @@ class Inbox(Channel):
                     if pending:
                         # No pins. Recheck the full prefix in the same callback.
                         return
-                    self.stats["ready"] += 1
-                    address, ticket = self.reply
-                    self.sock.sendto(json.dumps([ticket, time.monotonic(), self.waited]).encode(),
-                                     address)
+                    ready = True
         except Exception:
             self.stats["failed"] += 1
         self.active = None
+        # A failed cleanup disables the hook. It must not already have
+        # acknowledged the promotion to the control stream.
         parent.on_request_finished(req)
+        if ready:
+            at = time.monotonic()
+            if at >= deadline:
+                self.stats["expired"] += 1
+                return
+            address, ticket = self.reply
+            try:
+                self.sock.sendto(json.dumps([ticket, at, self.waited]).encode(), address)
+            except OSError:
+                self.stats["failed"] += 1
+            else:
+                self.stats["ready"] += 1
 
     def reset(self):
         # Ignore queued datagrams for their maximum possible lifetime. A

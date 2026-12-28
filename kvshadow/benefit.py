@@ -23,23 +23,35 @@ def distribution(values):
                 if len(values) >= 100 else None)
 
 
-def receipt(arm, row, evidence, success, cached, earliest, end):
-    """Return (request time, consumed, resolved). Missing evidence is unknown."""
+def request_time(row, evidence, earliest, end):
+    """All arms use the same serial timeline, including rows without prefetch."""
+    start = row.get("request_ms")
+    nested = evidence.get("request_ms") if evidence is not None else None
+    for t in (start, nested):
+        if t is not None:
+            validate(amount(t) + .001 >= earliest and t + row["wall_ms"] <= end + .001)
+    validate(start is None or nested is None or start == nested)
+    return start if start is not None else nested
+
+
+def receipt(arm, row, evidence, success, cached, request, end):
+    """Return (consumed, resolved). Missing evidence is unknown."""
     for owner, fields in ((arm, ("generation", "group", "workload")),
                           (row, ("pair", "input_tokens", "cached_tokens"))):
         for field in fields:
             if field in evidence:
                 value = owner.get(field)
                 validate(type(evidence[field]) is type(value) and evidence[field] == value)
-    submit, ready, request = (evidence.get(k) for k in ("submit_ms", "ready_ms", "request_ms"))
-    for t in (submit, ready, request):
+    submit, ready = evidence.get("submit_ms"), evidence.get("ready_ms")
+    for t in (submit, ready):
         if t is not None:
             validate(amount(t) <= end + .001)
     if submit is not None:
         validate((ready is None or submit <= ready) and (request is None or submit <= request))
-    if request is not None:
-        validate(request + .001 >= earliest and request + row["wall_ms"] <= end + .001)
-        earliest = max(earliest, request)
+    if "ready" in evidence:
+        validate(evidence["ready"] is (ready is not None))
+    changed = evidence.get("prefix_changed", False)
+    validate(type(changed) is bool)
     identity = evidence.get("input_digest")
     validate(identity is None or identity == row["input_digest"])
     pending = evidence.get("pending_to_ready")
@@ -58,12 +70,17 @@ def receipt(arm, row, evidence, success, cached, earliest, end):
             validate(tokens == count and cached is not None and offset + count <= cached)
     trusted = (success and evidence.get("source") == "engine" and identity is not None
                and cached is not None and submit is not None and request is not None)
+    consumed = evidence.get("consumed")
+    validate(consumed is None or type(consumed) is bool)
     if evidence.get("consumed_ticket") is not None:
-        validate(trusted and evidence["consumed_ticket"] == evidence["ticket"]
+        validate(trusted and not changed and evidence.get("consumed", True) is True
+                 and evidence["consumed_ticket"] == evidence["ticket"]
                  and evidence.get("pending_to_ready") is True and ready is not None
                  and ready < request and tokens is not None and 0 < tokens <= cached)
-        return earliest, 1, 1
-    return earliest, 0, int(trusted and tokens == 0)
+        return 1, 1
+    validate(consumed is not True and (consumed is not False or (tokens == 0 and not changed)))
+    return 0, int(trusted and not changed and tokens == 0
+                  and evidence.get("consumed", False) is False)
 
 
 def measure(arm, data, currency, slo, tickets):
@@ -121,13 +138,15 @@ def measure(arm, data, currency, slo, tickets):
                 covered += n
                 reused += cached
         evidence = row.get("prefetch")
+        request = request_time(row, evidence, earliest_start, seconds * 1000)
+        if request is not None:
+            earliest_start = max(earliest_start, request)
         if evidence is not None:
             validate(arm["mode"] in ("prefetch", "adaptive") and digest(evidence["ticket"])
                      and evidence["ticket"] not in tickets and evidence["submitted"] is True)
             tickets.add(evidence["ticket"])
             dispatched += 1
-            earliest_start, used, known_result = receipt(
-                arm, row, evidence, success, cached, earliest_start, seconds * 1000)
+            used, known_result = receipt(arm, row, evidence, success, cached, request, seconds * 1000)
             consumed += used
             resolved += known_result
         # A serial arm must accommodate uninstrumented requests before,

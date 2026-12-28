@@ -295,6 +295,40 @@ else:
         self.assertIn("checksum", self.call("install", fail=True)["error"])
         self.assertEqual(list(self.home.iterdir()), [archive])
 
+    def test_bootstrap_relative_tmpdir_cleanup(self):
+        archive = self.home / "invalid.tgz"
+        archive.write_bytes(b"invalid")
+        stage = self.home / "temp files"
+        stage.mkdir()
+        self.env.update(TMPDIR=stage.name, KV_SHADOW_RUNTIME_ARCHIVE=str(archive))
+        self.assertIn("checksum", self.call("install", "--dry-run", fail=True)["error"])
+        self.assertFalse(self.root.exists())
+        self.assertEqual(list(stage.iterdir()), [])
+        self.assertEqual(archive.read_bytes(), b"invalid")
+
+    def test_uninstall_checks_bytecode_before_removing_it(self):
+        import py_compile
+        self.call("install", "--native", "off")
+        source = self.root / "kvshadow/agent_sink.py"
+        cache = Path(py_compile.compile(str(source), doraise=True,
+                     invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
+        self.assertTrue(self.call("uninstall", "--dry-run")["installed"])
+        original = cache.read_bytes()
+        for raw in (b"operator notes", original[:8]+bytes(8)+original[16:]):
+            cache.write_bytes(raw)
+            self.assertIn("bytecode", self.call("uninstall", fail=True)["error"])
+            self.assertEqual(cache.read_bytes(), raw)
+        cache.write_bytes(original)
+        alias = self.home / "unmanaged"
+        os.link(cache, alias)
+        self.call("unstall", "--dry-run", fail=True)
+        self.assertEqual(alias.read_bytes(), original)
+        alias.unlink()
+        py_compile.compile(str(source), doraise=True, optimize=1,
+                           invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+        self.assertTrue(self.call("uninstall")["changed"])
+        self.assertFalse(self.root.exists())
+
     def test_reports_are_owned_only_after_collection(self):
         self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
         out = self.root / "run"

@@ -104,17 +104,25 @@ class LocalServer(socketserver.UnixStreamServer):
         super().server_bind()
         self._bound = Path(self.server_address).lstat()
 
+    def owns_listener(self):
+        if self._bound is None:
+            return False
+        try:
+            current = Path(self.server_address).lstat()
+        except OSError:
+            return False
+        return (stat.S_ISSOCK(current.st_mode) and current.st_nlink == 1
+                and os.path.samestat(self._bound, current)
+                and self._bound.st_ctime_ns == current.st_ctime_ns)
+
+    def listener_lost(self):
+        raise RuntimeError("listener removed or replaced")
+
     def server_close(self):
         super().server_close()
-        bound, self._bound = self._bound, None
-        if bound is not None:
-            path = Path(self.server_address)
-            try:
-                current = path.lstat()
-                if stat.S_ISSOCK(current.st_mode) and os.path.samestat(bound, current):
-                    path.unlink()
-            except FileNotFoundError:
-                pass
+        if self.owns_listener():
+            Path(self.server_address).unlink(missing_ok=True)
+        self._bound = None
 
     def verify_request(self, request, client_address):
         return not self.stopping and (self.drain_at is None or self.accept_feedback)
@@ -132,9 +140,14 @@ class LocalServer(socketserver.UnixStreamServer):
         previous = signal.signal(signal.SIGTERM, drain)
         self.timeout = .25
         try:
-            if notify:
-                notify("ready")
+            ready = False
             while not self.stopping:
+                if not self.owns_listener():
+                    self.listener_lost()
+                    break
+                if not ready and notify:
+                    notify("ready")
+                    ready = True
                 if self.drain_at is not None and not self.draining(notify):
                     break
                 self.handle_request()

@@ -29,7 +29,7 @@ class AgentHints(SecondaryTierManager):
             raise ValueError("hint endpoint must be read-only")
         super().__init__(**kwargs)
         self.inbox = None
-        self.profile_inode = None
+        self.profile_stat = None
         try:
             spec = self._offloading_spec
             layout = Layout.from_spec(spec)
@@ -49,8 +49,11 @@ class AgentHints(SecondaryTierManager):
                 self.profile_path = self.inbox.path.parent / "layout.json"
                 fd = os.open(self.profile_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as output:
-                    self.profile_inode = os.fstat(fd).st_ino
-                    json.dump(self.profile, output)
+                    try:
+                        json.dump(self.profile, output)
+                        output.flush()
+                    finally:
+                        self.profile_stat = os.fstat(fd)
             logging.getLogger(__name__).info("KV Shadow layout %s", json.dumps(self.profile))
         except (OSError, ValueError, AttributeError, TypeError):
             logging.getLogger(__name__).warning("Agent hints disabled: check layout and private socket")
@@ -93,12 +96,15 @@ class AgentHints(SecondaryTierManager):
             self.inbox.reset()
 
     def shutdown(self):
-        if self.profile_inode is not None:
+        if self.profile_stat is not None:
             try:
-                if self.profile_path.lstat().st_ino == self.profile_inode:
+                current = self.profile_path.lstat()
+                if (os.path.samestat(current, self.profile_stat) and current.st_nlink == 1
+                        and current.st_ctime_ns == self.profile_stat.st_ctime_ns
+                        and current.st_size == self.profile_stat.st_size):
                     self.profile_path.unlink()
             except OSError:
                 pass
-            self.profile_inode = None
+            self.profile_stat = None
         if self.inbox is not None:
             self.inbox.close()

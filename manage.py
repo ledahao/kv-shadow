@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -19,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.7"
+VERSION = "1.3.8"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -94,6 +95,35 @@ def metadata(root):
     return d
 
 
+def module_cache(path):
+    """Recognize CPython cache headers without loading or executing bytecode."""
+    match = re.fullmatch(r"(\w+)\.cpython-(3\d{2}t?)(?:\.opt-[12])?\.pyc", path.name)
+    if (not match or path.parent.name != "__pycache__" or path.is_symlink()
+            or not path.is_file() or path.is_mount()):
+        return False
+    source = path.parent.parent / (match[1] + ".py")
+    if not source.is_file() or source.is_symlink():
+        return False
+    info = path.stat()
+    if info.st_uid != os.getuid() or info.st_nlink != 1 or not 32 < info.st_size <= 16 << 20:
+        return False
+    with path.open("rb") as f:
+        header = f.read(17)
+    # The engine and the launcher can use different CPython versions.
+    # Cross-version timestamp headers have the same source metadata layout.
+    if (header[2:4] != b"\r\n" or header[16:] not in (b"c", b"\xe3")
+            or ("cpython-" + match[2] == sys.implementation.cache_tag
+                and header[:4] != importlib.util.MAGIC_NUMBER)):
+        return False
+    flags = int.from_bytes(header[4:8], "little")
+    if flags == 0:
+        st = source.stat()
+        return (int.from_bytes(header[8:12], "little") == int(st.st_mtime) & 0xffffffff
+                and int.from_bytes(header[12:16], "little") == st.st_size)
+    return (flags in (1, 3) and header[:4] == importlib.util.MAGIC_NUMBER
+            and header[8:16] == importlib.util.source_hash(source.read_bytes()))
+
+
 def inventory(root):
     """Compare all paths without following aliases. Hash program files, never hash the arena."""
     result = {}
@@ -108,11 +138,7 @@ def inventory(root):
             if rel.parts[0] in ("kvshadow", "kvshadow_hint") and "__pycache__" in rel.parts:
                 if p.is_dir() and not p.is_symlink() and not p.is_mount() and p.name == "__pycache__":
                     continue
-                source = p.parent.parent / (name.split(".")[0] + ".py")
-                require(p.parent.name == "__pycache__" and p.is_file() and not p.is_symlink()
-                        and not p.is_mount() and source.is_file()
-                        and re.fullmatch(r"\w+\.cpython-\d+[a-z]*(\.opt-[12])?\.pyc", name),
-                        f"unexpected bytecode file {rel}")
+                require(module_cache(p), f"unexpected bytecode file {rel}")
                 continue
             if p.is_symlink():
                 require(rel.parts[0] == "python" and p.resolve().is_relative_to(root / "python"),

@@ -553,6 +553,20 @@ class Control:
                                 ("epoch", src["epoch"]), ("layout_id", src.get("layout_id"))):
             if field in event:
                 check(expected is not None and event[field] == expected)
+        # Optional echoes must agree with locally observed facts. They must
+        # never supply missing readiness or authorization for a warm slice.
+        for field, expected in (("submitted", ticket["submitted"]),
+                                ("ready", "ready" in ticket),
+                                ("pending_to_ready", ticket.get("pending")),
+                                ("warm_offset", ticket["offset"]), ("warm_tokens", ticket["warm"]),
+                                ("matched_tokens", ticket["hit"])):
+            if field in event:
+                check(type(event[field]) is type(expected) and event[field] == expected)
+        for field, expected in (("ready_mono", ticket.get("ready")),
+                                ("submit_mono", ticket["start"] if ticket["submitted"] else None)):
+            if field in event:
+                check(event[field] is None if expected is None else
+                      type(event[field]) in (int, float) and event[field] == expected)
         if "request_mono" in event:
             at = event["request_mono"]
             check(type(at) in (int, float) and ticket["start"] <= at <= time.monotonic())
@@ -566,7 +580,7 @@ class Control:
             # prefix at the predicted boundary, not a session handle.
             if count <= ticket["hit"] or event.get("prefix_anchor") != ticket["anchor"]:
                 check(event.get("source") == "engine" and event.get("consumed_ticket") is None
-                      and event.get("prefix_changed") is True)
+                      and event.get("prefix_changed") is True and event.get("consumed") is None)
                 del self.tickets[key]
                 self.stats["feedback"] += 1
                 self.stats["changed_prefix"] += 1
@@ -591,6 +605,7 @@ class Control:
         elif (ticket["submitted"] and cached is not None and "request_mono" in event
               and type(event.get("consumed_tokens")) is int and event["consumed_tokens"] == 0):
             consumed = False
+        check(event.get("consumed", consumed) is consumed)
         del self.tickets[key]
         self.stats["feedback"] += 1
         self.stats["resolved"] += int(consumed is not None)

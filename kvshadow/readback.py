@@ -86,6 +86,11 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
     check(len(profile["groups"]) == len(keys), "missing offload groups")
     client = Channel(agent)
 
+    def advance():
+        manager.on_schedule_end(step)
+        check(not hook.disabled and not any(hook.inbox.stats[k]
+              for k in ("failed", "errors", "expired", "rejected")), "native hint lifecycle failed")
+
     def probe(empty):
         req = ReqContext(req_id="before" if empty else "after")
         primary.on_new_request(req)
@@ -119,9 +124,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         deadline = time.monotonic()+2
         check(client.submit(profile["generation"], ticket, message, deadline), "submit failed")
         while time.monotonic() < deadline:
-            manager.on_schedule_end(step)
-            check(not hook.disabled and not hook.inbox.stats["failed"]
-                  and not hook.inbox.stats["rejected"], "native promotion failed")
+            advance()
             replies = list(client.receipts())
             if replies:
                 check(len(replies) == 1 and replies[0][0] == ticket and replies[0][2] is True,
@@ -140,14 +143,17 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         deadline = time.monotonic()+2
         check(client.submit(profile["generation"], "d"*64, missing, deadline), "miss submit failed")
         while time.monotonic() < deadline:
-            manager.on_schedule_end(step)
+            advance()
             check(not list(client.receipts()), "false positive on missing key")
             if hook.inbox.stats["miss"]:
                 break
             time.sleep(.002)
         else:
             raise TimeoutError("miss not observed")
-        check(hook.inbox.stats["ready"] == 1 and not hook.has_pending_work()
+        check(hook.inbox.hits_before_miss == len(keys) - 1, "unexpected negative probe boundary")
+        check(hook.inbox.stats["accepted"] == 2 and hook.inbox.stats["miss"] == 1
+              and hook.inbox.stats["ready"] == 1 and hook.inbox.active is None
+              and not hook.inbox.completed and not hook.has_pending_work()
               and not manager.has_pending_work(), "pending native work")
         return dict(api=profile["api"], groups=len(keys), restored_bytes=sum(map(len, payload)),
                     initially_empty=True, byte_exact=True, miss_rejected=True,

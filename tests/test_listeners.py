@@ -157,6 +157,33 @@ class Listeners(unittest.TestCase):
             pass
         self.call(self.tool, "uninstall")
 
+    def test_replaced_socket_aborts_drain_and_keeps_foreign_file(self):
+        proc = self.start(*self.sink, "--drain-seconds", "8")
+        self.send(self.request)
+        proc.terminate()
+        self.assertEqual(self.read(proc, "draining")["pending"], 1)
+        self.address.unlink()
+        self.address.write_bytes(b"operator data")
+        self.assertEqual(proc.wait(timeout=5), 1)
+        failure = json.loads(proc.stdout.readline())
+        self.assertFalse(failure["ok"])
+        self.assertIn("listener", failure["error"])
+        self.assertEqual(self.address.read_bytes(), b"operator data")
+        data = json.loads(self.aggregate.read_bytes())
+        self.assertEqual((data["state"], data["pending"]), ("failed", 1))
+        self.assertIsNone(data["hit_accuracy_pct"])
+        with Writer(self.folder):
+            pass
+        self.call(self.tool, "uninstall")
+
+    def test_route_exits_on_missing_socket(self):
+        proc = self.start(self.tool, "route", self.folder)
+        (self.folder / "route.sock").unlink()
+        self.assertEqual(proc.wait(timeout=5), 1)
+        self.assertFalse(json.loads(proc.stdout.readline())["ok"])
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.call(self.tool, "uninstall")
+
     def test_tokenizer_integrity_and_early_exit(self):
         self.lexicon.write_bytes(b"unexpected")
         self.assertIn("mismatch", self.call(*self.sink, fail=True)["error"])

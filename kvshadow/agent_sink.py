@@ -230,6 +230,11 @@ class Sink(LocalServer):
             return self.drain_seconds
         return self.drain_seconds - (time.monotonic() - self.drain_at)
 
+    def listener_lost(self):
+        self.failed = self.stopping = True
+        self.save_summary()
+        super().listener_lost()
+
     def handle_timeout(self):
         # Idle sinks still expire unreturned tickets, without heartbeat writes.
         if self.tokenizer_exited():

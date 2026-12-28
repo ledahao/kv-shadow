@@ -112,6 +112,19 @@ class ReadbackTests(unittest.TestCase):
                 finally:
                     hook.shutdown()
                 self.assertFalse(list(root.iterdir()))
+                for action in ("edit", "link"):
+                    with self.subTest(action=action):
+                        hook = AgentHints(root, generation, access_mode="read", protocol=2)
+                        path = root / "layout.json"
+                        if action == "edit":
+                            path.write_bytes(b"operator notes")
+                        else:
+                            (root / "copy").hardlink_to(path)
+                        expected = path.read_bytes()
+                        hook.shutdown()
+                        self.assertEqual(path.read_bytes(), expected)
+                        self.assertFalse((root / "prefetch.sock").exists())
+                        path.unlink()
 
     def test_claim_trace(self):
         # Replay the aggregate transitions captured in the native-only check.
@@ -186,3 +199,15 @@ class ReadbackTests(unittest.TestCase):
         self.assertEqual(len(finished), 2)
         self.assertEqual(int(inbox.active is not None), trace["requests_left"])
         self.assertEqual(len(inbox.finished()), trace["jobs_left"])
+
+        def fail_release(ctx):
+            raise RuntimeError("release failed")
+
+        inbox.next_at = 0
+        parent.on_request_finished = fail_release
+        state = loaded
+        submit("e"*64, chunks)
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            poll()
+        self.assertFalse(list(client.receipts()))
+        self.assertEqual(inbox.stats["ready"], 1)

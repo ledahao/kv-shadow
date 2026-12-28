@@ -214,6 +214,52 @@ class Benefit(unittest.TestCase):
             self.assertTrue(result["paired"])
             self.assertFalse(result["prefetch_attributable"])
 
+    def test_window_includes_every_timed_request_even_without_prefetch(self):
+        for name in ("recompute", "baseline", "candidate"):
+            case = three_arm_evidence()
+            arm = case[name]
+            row = arm["requests"][0]
+            for start in (-1, True, arm["elapsed_s"] * 1000 - row["wall_ms"] + 1):
+                row["request_ms"] = start
+                with self.subTest(arm=name, start=start), self.assertRaises(ValueError):
+                    report(case)
+            row["request_ms"] = 100
+            self.assertTrue(report(case)["paired"])
+        row["request_ms"] = 99
+        with self.assertRaises(ValueError):
+            report(case)
+        del row["prefetch"]["request_ms"]
+        row["request_ms"] = 100
+        case["source"] = "isolated"
+        self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+        arm = case["baseline"]
+        arm["elapsed_s"] = 1
+        arm["requests"].append(dict(arm["requests"][0], pair="2"*64, request_ms=140))
+        with self.assertRaises(ValueError):
+            report(case)
+
+    def test_explicit_outcomes_must_agree_with_proof(self):
+        case = dict(evidence(), source="business")
+        row = case["candidate"]["requests"][0]
+        proof = row["prefetch"]
+        proof.update(ready=True, consumed=True, prefix_changed=False)
+        self.assertTrue(report(case)["prefetch_attributable"])
+        for change in (dict(consumed=False), dict(consumed=1), dict(consumed=None),
+                       dict(ready=False), dict(ready=1), dict(prefix_changed=True)):
+            row["prefetch"] = dict(proof, **change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                report(case)
+        row["prefetch"] = proof
+        del proof["consumed_ticket"]
+        proof.update(tokens=0)
+        with self.assertRaises(ValueError):
+            report(case)
+        for status in (dict(consumed=None), dict(consumed=None, prefix_changed=True)):
+            proof.update(status)
+            self.assertEqual(report(case)["arms"]["candidate"]["unresolved"], 1)
+        proof.update(consumed=False, prefix_changed=False)
+        self.assertEqual(report(case)["arms"]["candidate"]["consumption_pct"], 0)
+
     def test_serial_window_rejects_overlapping_consumption(self):
         case = evidence()
         case["source"] = "isolated"

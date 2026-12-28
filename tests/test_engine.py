@@ -159,7 +159,8 @@ class OffloadingSpecFactory:
         self.cli(*args, "f"*64, fail=True)
         for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH",
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
-                      "ALREADY_LANDING"):
+                      "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
+                      "EARLY_RETRY"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -268,6 +269,11 @@ class TieringOffloadingSpec:
         return Manager(self)
 
 class Manager(ParentManager):
+    def on_request_finished(self, req):
+        if ((os.getenv("KV_TEST_RELEASE_HIT") and req.req_id == "kvshadow-"+"b"*64)
+                or (os.getenv("KV_TEST_RELEASE_MISS") and req.req_id == "kvshadow-"+"d"*64)):
+            raise RuntimeError("simulated unfinished native request")
+
     def __init__(self, spec):
         self.spec = spec
         args = dict(spec.tier)
@@ -278,6 +284,9 @@ class Manager(ParentManager):
         self.landing = set()
         self.view = None
     def lookup(self, key, req):
+        if req.req_id == "kvshadow-"+"d"*64 and key[-1] == 0:
+            if os.getenv("KV_TEST_EARLY_MISS"): return L.MISS
+            if os.getenv("KV_TEST_EARLY_RETRY"): return L.RETRY
         if os.getenv("KV_TEST_ALREADY_LANDING") and req.req_id.startswith("kvshadow-") and key[-1] == 4:
             self.landing.add(key)
         if os.getenv("KV_TEST_MISSING_FIFTH") and self.view is not None and key[-1] == 4:

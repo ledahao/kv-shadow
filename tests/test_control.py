@@ -254,6 +254,23 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(stats["backend_feedback"]["west"]["rated"], 8)
         self.assertIsNone(stats["consumption_pct"])
 
+    def test_feedback_cannot_invent_dispatch_or_adjust_warm_slice(self):
+        ctl = self.open()
+        decision = ctl.handle(dict(self.query, tool_remaining_ms=500))
+        self.assertFalse(decision["submitted"])
+        for change in (dict(ready=True), dict(submitted=1), dict(submitted=True),
+                       dict(consumed=True), dict(consumed=False), dict(pending_to_ready=True),
+                       dict(submit_mono=1), dict(ready_mono=1), dict(warm_offset=False),
+                       dict(warm_tokens=decision["warm_tokens"]+1), dict(matched_tokens=-1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctl.handle(dict(self.feedback, **change))
+        stats = ctl.handle(self.stats)
+        self.assertEqual(stats["pending"], 1)
+        self.assertFalse(stats["backend_feedback"]["west"])
+        ok = ctl.handle(dict(self.feedback, submitted=False, consumed=None, ready=False,
+                             warm_tokens=decision["warm_tokens"], warm_offset=decision["warm_offset"]))
+        self.assertIsNone(ok["consumed"])
+
     def test_old_replica_receipt_does_not_train_or_close_ticket(self):
         ctl = self.open()
         ctl.handle(dict(self.query, tool_remaining_ms=250))
@@ -308,7 +325,12 @@ class ControlTests(unittest.TestCase):
         proof = dict(self.feedback, consumed_tokens=480, consumed_ticket=self.query["key"])
         with self.assertRaises(ValueError):
             ctl.handle(dict(proof, request_mono=0))
-        ok = ctl.handle(dict(proof, request_mono=time.monotonic()))
+        for change in (dict(ready=False), dict(consumed=False), dict(consumed=1),
+                       dict(pending_to_ready=False), dict(warm_offset=1)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctl.handle(dict(proof, request_mono=time.monotonic(), **change))
+        ok = ctl.handle(dict(proof, request_mono=time.monotonic(), ready=True,
+                             consumed=True, pending_to_ready=True))
         self.assertTrue(ok["consumed"])
         self.assertEqual(ctl.handle(self.stats)["consumption_pct"], 100)
         with self.assertRaises(ValueError):
