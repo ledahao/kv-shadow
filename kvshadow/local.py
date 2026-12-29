@@ -40,13 +40,26 @@ class Writer(AbstractContextManager):
         self.check()
         stage = ".kv-" + secrets.token_hex(12)
         fd = os.open(stage, os.O_CREAT | os.O_WRONLY | os.O_EXCL, 0o600, dir_fd=self.fd)
+        saved = os.fstat(fd)
+
+        def check_stage(links=1):
+            current = os.stat(stage, dir_fd=self.fd, follow_symlinks=False)
+            if (not os.path.samestat(saved, current) or current.st_nlink != links
+                    or current.st_ctime_ns != saved.st_ctime_ns
+                    or current.st_size != saved.st_size):
+                raise ValueError("changed publication staging file")
+
         try:
             with os.fdopen(fd, "wb") as f:
                 f.write(raw)
                 f.flush()
+                saved = os.fstat(fd)
                 self.check()
+                check_stage()
                 if expected is None:
                     os.link(stage, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+                    saved = os.fstat(fd)
+                    check_stage(2)
                     os.unlink(stage, dir_fd=self.fd)
                 else:
                     current = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
@@ -55,12 +68,18 @@ class Writer(AbstractContextManager):
                         raise ValueError("changed publication target")
                     os.replace(stage, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
                 stage = None
-                return os.fstat(fd)
+                published = os.fstat(fd)
+                current = os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+                if (not os.path.samestat(published, current) or current.st_nlink != 1
+                        or current.st_size != len(raw) or current.st_ctime_ns != published.st_ctime_ns):
+                    raise ValueError("publication replaced before confirmation")
+                return published
         finally:
             if stage is not None:
                 try:
+                    check_stage()
                     os.unlink(stage, dir_fd=self.fd)
-                except FileNotFoundError:
+                except (FileNotFoundError, ValueError):
                     pass
 
     def close(self):

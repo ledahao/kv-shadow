@@ -101,16 +101,14 @@ elif command -v wget >/dev/null; then
 else
     fail "Supply curl, wget or KV_SHADOW_RUNTIME_ARCHIVE"
 fi
-cd "$tmp"
-if command -v sha256sum >/dev/null; then
-    got=$(sha256sum runtime.tgz)
-elif command -v shasum >/dev/null; then
-    got=$(shasum -a 256 runtime.tgz)
-else
-    fail "A SHA-256 verification tool is required"
-fi
+cd "$tmp" || fail "Cannot enter private staging directory"
+# A minimal host may ship a command stub without its runtime. Fall back
+# only on tool failure. A completed checksum mismatch always stops here.
+got=$(sha256sum runtime.tgz 2>/dev/null) ||
+    got=$(shasum -a 256 runtime.tgz 2>/dev/null) ||
+    fail "A working SHA-256 verification tool is required"
 [ "${got%% *}" = "$sha" ] || fail "Python runtime checksum mismatch"
 tar --no-same-owner -xzf runtime.tgz || fail "Cannot extract runtime with tar"
 usable "$tmp/python/bin/python3" || fail "Incompatible private runtime"
-cd - >/dev/null
+cd - >/dev/null || fail "Cannot return to the installation directory"
 "$tmp/python/bin/python3" -I -B -S "$base/manage.py" --bootstrap-runtime "$tmp/python" "$@"

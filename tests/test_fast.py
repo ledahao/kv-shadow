@@ -76,6 +76,33 @@ class Fast(unittest.TestCase):
                 self.assertFalse((root / key).exists())
                 self.assertEqual(client.recv(4096), b"")
 
+    def test_nexus_drops_reply_if_listener_is_replaced_during_read(self):
+        from kvshadow.publish import write_reply
+        from kvshadow.route import valid_reply
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            key = "e"*64
+            row = dict(backend="east", input_tokens=17, matched_tokens=0, estimated_ttft_ms=6,
+                       rank_count=1)
+            write_reply(root, dict(key=key, model="m", stamp_ms=int(time.time()*1000),
+                                   choices=[row, dict(row, backend="west")]))
+            listener = root / "route.sock"
+
+            def replace(reply, name):
+                listener.unlink()
+                listener.write_bytes(b"operator")
+                return valid_reply(reply, name)
+
+            with Server(root) as server, socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(2)
+                client.connect(server.server_address)
+                client.sendall(json.dumps(dict(key=key, model="m")).encode()+b"\n")
+                with patch("kvshadow.route.valid_reply", side_effect=replace):
+                    server.handle_request()
+                self.assertEqual(client.recv(4096), b"")
+            self.assertEqual(listener.read_bytes(), b"operator")
+
     def test_nexus_rejects_linked_prediction(self):
         from kvshadow.publish import write_reply
 

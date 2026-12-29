@@ -78,6 +78,10 @@ class ReadbackTests(unittest.TestCase):
                 from kvshadow_hint.agent_tier import AgentHints
                 root = Path(tmp).resolve()
                 generation = "a"*64
+                invalid = AgentHints(root, generation, access_mode="read", protocol=2.0)
+                self.assertTrue(invalid.disabled)
+                invalid.shutdown()
+                self.assertFalse(list(root.iterdir()))
                 hook = AgentHints(root, generation, access_mode="read", protocol=2)
                 try:
                     profile = json.loads((root/"layout.json").read_bytes())

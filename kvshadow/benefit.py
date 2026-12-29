@@ -52,6 +52,15 @@ def receipt(arm, row, evidence, success, cached, request, end):
         validate(evidence["ready"] is (ready is not None))
     changed = evidence.get("prefix_changed", False)
     validate(type(changed) is bool)
+    # A tool result can replace the original prefix with a shorter prompt.
+    # Its predicted interval belongs to the earlier control request, never
+    # to the engine's consumed slice. Keep the window and bill that work.
+    limit = 131072 if changed else row["input_tokens"]
+    layout = evidence.get("layout_id")
+    if "layout_id" in evidence:
+        validate(digest(layout))
+        if "layout_id" in arm:
+            validate(layout == arm["layout_id"])
     identity = evidence.get("input_digest")
     validate(identity is None or identity == row["input_digest"])
     pending = evidence.get("pending_to_ready")
@@ -59,11 +68,13 @@ def receipt(arm, row, evidence, success, cached, request, end):
     validate(pending is not True or ready is not None)
     tokens = evidence.get("tokens")
     validate(tokens is None or (type(tokens) is int and 0 <= tokens <= row["input_tokens"]))
+    if changed:
+        validate(tokens in (None, 0))
     matched = evidence.get("matched_tokens")
     if "matched_tokens" in evidence:
         # Optional echo of the control decision. The engine still needs
         # the final token, and a warm slice fits inside the predicted hit.
-        validate(type(matched) is int and 0 < matched < row["input_tokens"]
+        validate(type(matched) is int and 0 < matched <= limit and (changed or matched < limit)
                  and (tokens is None or tokens <= matched))
     if "consumed_tokens" in evidence:
         validate(type(evidence["consumed_tokens"]) is type(tokens)
@@ -71,7 +82,7 @@ def receipt(arm, row, evidence, success, cached, request, end):
     if "warm_offset" in evidence or "warm_tokens" in evidence:
         offset, count = evidence.get("warm_offset"), evidence.get("warm_tokens")
         validate(type(offset) is int and type(count) is int
-                 and offset >= 0 and count > 0 and offset + count <= row["input_tokens"]
+                 and offset >= 0 and count > 0 and offset + count <= limit
                  and (matched is None or offset + count <= matched))
         if evidence.get("consumed_ticket") is not None:
             validate(tokens == count and cached is not None and offset + count <= cached)
@@ -84,6 +95,12 @@ def receipt(arm, row, evidence, success, cached, request, end):
                  and evidence["consumed_ticket"] == evidence["ticket"]
                  and evidence.get("pending_to_ready") is True and ready is not None
                  and ready < request and tokens is not None and 0 < tokens <= cached)
+        # Mirror control.feedback for multi-group reads. A short warmed
+        # slice does not prove reuse at the common end of all groups.
+        if layout is not None or "layout_id" in arm:
+            if matched is None:
+                return 0, 0
+            validate(matched <= cached)
         return 1, 1
     validate(consumed is not True and (consumed is not False or (tokens == 0 and not changed)))
     return 0, int(trusted and not changed and tokens == 0
@@ -95,6 +112,8 @@ def measure(arm, data, currency, slo, tickets):
     validate(arm["mode"] in ("recompute", "demand", "prefetch", "adaptive")
              and arm["workload"] == data["workload"] and arm["generation"] == data["generation"]
              and digest(arm["group"]))
+    if "layout_id" in arm:
+        validate(digest(arm["layout_id"]))
     rate = arm.get("group_hour")
     if rate is not None:
         amount(rate, True)
@@ -208,6 +227,8 @@ def report(data):
     reason = None
     if any(data[k]["group"] != data["baseline"]["group"] for k in arms):
         reason = "different_replica_group"
+    elif any(data[k].get("layout_id") != data["baseline"].get("layout_id") for k in arms):
+        reason = "different_cache_layout"
     elif any(list(left) != list(right) or any(
             left[k]["input_digest"] != right[k]["input_digest"]
             or left[k]["input_tokens"] != right[k]["input_tokens"] for k in left)

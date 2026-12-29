@@ -107,7 +107,8 @@ class Handler(socketserver.StreamRequestHandler):
             ):
                 # A reset or replacement can race the read of the old inode.
                 current = entry.lstat()
-                if not os.path.samestat(info, current) or info.st_ctime_ns != current.st_ctime_ns:
+                if (not os.path.samestat(info, current) or info.st_ctime_ns != current.st_ctime_ns
+                        or not self.server.owns_listener()):
                     return
                 self.wfile.write(data + b"\n")
         except (OSError, ValueError, TypeError, KeyError, RecursionError):

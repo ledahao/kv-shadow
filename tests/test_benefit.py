@@ -203,6 +203,49 @@ class Benefit(unittest.TestCase):
         proof.update(warm_offset=144)
         self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
 
+    def test_hybrid_slice_needs_common_endpoint_and_paired_layout(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            proof = case["candidate"]["requests"][0]["prefetch"]
+            for name in ("baseline", "candidate", "recompute"):
+                if name in case:
+                    case[name]["layout_id"] = "3"*64
+            proof.update(warm_offset=0, warm_tokens=256, tokens=256)
+            result = report(case)
+            self.assertEqual(result["arms"]["candidate"]["unresolved"], 1)
+            self.assertFalse(result.get("comparisons", {}).get(
+                "demand_to_candidate", result)["prefetch_attributable"])
+            proof["matched_tokens"] = 480
+            self.assertEqual(report(case)["arms"]["candidate"]["consumed"], 1)
+            proof["layout_id"] = "4"*64
+            with self.assertRaises(ValueError):
+                report(case)
+            proof["layout_id"] = "3"*64
+            case["baseline"]["layout_id"] = "4"*64
+            self.assertEqual(report(case)["excluded_reason"], "different_cache_layout")
+            for name in ("baseline", "candidate"):
+                del case[name]["layout_id"]
+                case[name]["requests"][0]["cached_tokens"] = 256
+            with self.assertRaises(ValueError):
+                report(case)
+
+    def test_shortened_tool_result_keeps_cost_without_credit(self):
+        case = dict(three_arm_evidence(), source="isolated")
+        proof = case["candidate"]["requests"][0]["prefetch"]
+        del proof["consumed_ticket"]
+        proof.update(prefix_changed=True, consumed=None, tokens=0,
+                     matched_tokens=768, warm_offset=512, warm_tokens=256)
+        result = report(case)
+        self.assertEqual(result["arms"]["candidate"]["unresolved"], 1)
+        comp = result["comparisons"]["demand_to_candidate"]
+        self.assertFalse(comp["prefetch_attributable"])
+        self.assertEqual(comp["cost_saving_pct"], 10)
+        for field, bad in (("tokens", 1), ("consumed", False), ("matched_tokens", 131073),
+                           ("warm_tokens", 257), ("prefix_changed", False)):
+            case["candidate"]["requests"][0]["prefetch"] = dict(proof, **{field: bad})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report(case)
+
     def test_bad_proof_rejected(self):
         for change in ({"ready_ms": 100}, {"pending_to_ready": False}, {"tokens": 481},
                        {"consumed_ticket": "2"*64}, {"source": "agent"}):

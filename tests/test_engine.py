@@ -161,7 +161,8 @@ class OffloadingSpecFactory:
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
-                      "WRONG_CAPACITY", "POST_MISS"):
+                      "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
+                      "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -267,6 +268,10 @@ class TieringOffloadingSpec:
     kv_bytes_per_chunk = 4096
     def __init__(self, cfg):
         self.config = cfg
+        if os.getenv("KV_TEST_DROP_WINDOW"): cfg.groups[0].sliding_window_size_in_chunks = None
+        if os.getenv("KV_TEST_WRONG_GROUP_SIZE"): cfg.groups[1].tokens_per_block = 512
+        if os.getenv("KV_TEST_WRONG_TP"): cfg.parallel.tp_size = 1
+        if os.getenv("KV_TEST_FLOAT_TP"): cfg.parallel.tp_size = 8.0
         self.tier = cfg.extra_config["secondary_tiers"][-1]
         self.file = Path(self.tier["directory"]).parent / "fixture.blocks"
     def get_manager(self, offloading_parent):
@@ -309,6 +314,7 @@ class Manager(ParentManager):
     def complete_load(self, keys, req): pass
     def get_kv_memoryview(self): return self.view
     def on_schedule_end(self, step):
+        if os.getenv("KV_TEST_MUTATE_WORLD"): self.spec.config.parallel.world_size = 1
         if self.landing:
             data = self.spec.file.read_bytes()
             if os.getenv("KV_TEST_CORRUPT"): data = data[::-1]

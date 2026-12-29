@@ -228,6 +228,12 @@ class Hybrid(unittest.TestCase):
             "from kvshadow_hint.hints import Inbox; assert kvshadow.writer",
             str(self.root), str(ROOT)], check=True)
 
+    def test_layout_protocol_and_unit_require_integer_fields(self):
+        for change in (dict(protocol=2.0), dict(block_tokens=8.0), dict(protocol=True)):
+            with self.subTest(change=change), patch.dict(self.src, change):
+                with self.assertRaises(ValueError):
+                    Control(self.cfg)
+
     def test_matching_keys_cannot_authorize_residency(self):
         del self.src["groups"], self.src["layout_id"], self.src["protocol"]
         self.src["layout"] = "full-single-group"

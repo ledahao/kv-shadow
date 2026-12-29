@@ -133,7 +133,8 @@ class Control:
                 check(src["backend"] == "native_nvme_only")
             if "groups" in src:
                 layout = Layout(self.size, src["groups"])
-                check(src["layout_id"] == layout.signature and src.get("protocol") == 2
+                check(src["layout_id"] == layout.signature and type(src.get("protocol")) is int
+                      and src["protocol"] == 2 and type(src.get("block_tokens", self.size)) is int
                       and src.get("block_tokens", self.size) == self.size)
                 self.layouts[name] = layout
             if src.get("evidence") == "engine_group":

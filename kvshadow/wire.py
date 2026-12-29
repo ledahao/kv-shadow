@@ -8,10 +8,12 @@ No decisions, health records or per-request fields are memoized.
 import json
 import math
 import re
+import struct
 import time
 from dataclasses import dataclass, field
 
 PAGE = 512
+PACKED_PAGE = struct.Struct("64s" * PAGE)
 MAX_LINE = 2 << 20
 MAX_HASHES = 16384
 HEX_TABLE = bytes.maketrans(b"0123456789abcdef", b"0"*16)
@@ -125,30 +127,52 @@ class LiteralTail(tuple):
     __slots__ = ()
 
     def __new__(cls, data, sep):
-        if sep not in (b'", "', b'","') or not isinstance(data, bytes):
+        if sep not in (b'", "', b'","', b"") or not isinstance(data, bytes):
             raise ValueError("invalid literal format")
         length, rem = divmod(len(data), 64 + len(sep))
-        if rem or length > MAX_HASHES or data.translate(HEX_TABLE) != (sep + b"0"*64)*length:
+        if rem or length > MAX_HASHES:
             raise ValueError("not a canonical tail")
-        return super().__new__(cls, data.decode("ascii").split(sep.decode("ascii"))[1:])
+        # Keep both the check pattern and temporary decoding buffer within
+        # one page, even for a nearly complete 128K fork.
+        template = (sep + b"0"*64) * PAGE
+        delimiter = sep.decode("ascii")
+        values = []
+        for pos in range(0, len(data), len(template)):
+            page = data[pos:pos+len(template)]
+            if page.translate(HEX_TABLE) != template[:len(page)]:
+                raise ValueError("not a canonical tail")
+            if sep:
+                values.extend(page.decode("ascii").split(delimiter)[1:])
+            elif len(page) == PACKED_PAGE.size:
+                # Fixed-size unpack avoids constructing a distinct format
+                # or slicing the original string in Python for each hash.
+                values.extend(map(bytes.decode, PACKED_PAGE.unpack(page)))
+            else:
+                partial = page.decode("ascii")
+                values.extend(partial[i:i+64] for i in range(0, len(partial), 64))
+        return super().__new__(cls, values)
 
 
 def canonical_tail(raw, end, width, remaining):
-    """Recognize only repeated canonical JSON string literals of 64 hex digits.
+    """Recognize only canonical JSON arrays or a packed string of 64-digit hashes.
 
-    A single translation checks every digit, quote and separator. Escapes,
+    A translation per page checks every digit, quote and separator. Escapes,
     mixed spacing and any other syntax go through the general JSON decoder.
-    The closing quote and array terminator are left for that decoder.
+    The closing quote and any array terminator are left for that decoder.
     """
     # The canonical alphabet contains no ']'. A single-byte search avoids
     # testing every quote in a large suffix for an end-of-array delimiter.
-    stop = raw.find(b']', end) - 1
-    if stop < end + PAGE*width or raw[stop] != 34:
+    if width == 64:
+        stop = raw.find(b'"', end)
+        sep = b""
+    else:
+        stop = raw.find(b']', end) - 1
+        sep = b'", "' if width == 68 else b'","'
+    if stop < end + PAGE*width or raw[stop:stop+1] != b'"':
         return None
     length, rem = divmod(stop-end, width)
     if rem or length > remaining:
         return None
-    sep = b'", "' if width == 68 else b'","'
     try:
         return stop, LiteralTail(raw[end:stop], sep)
     except ValueError:
@@ -212,7 +236,7 @@ def decode(raw, sequences):
     if name == "hashes" and raw[end:end+1] != b'"':
         return parse(raw)
     literal_tail = None
-    if name == "hashes" and len(raw)-end >= PAGE*width:
+    if len(raw)-end >= PAGE*width:
         literals = canonical_tail(raw, end, width, MAX_HASHES-count)
         if literals is not None:
             end, literal_tail = literals
@@ -233,7 +257,12 @@ def decode(raw, sequences):
         suffix = event.pop(name)
         if not isinstance(suffix, str) or len(suffix) % 64:
             raise ValueError("invalid hex suffix")
-        tail = [suffix[i:i+64] for i in range(0, len(suffix), 64)]
+        if literal_tail is not None:
+            if suffix:
+                return parse(raw)
+            tail = literal_tail
+        else:
+            tail = [suffix[i:i+64] for i in range(0, len(suffix), 64)]
     if len(tail)+count > MAX_HASHES:
         raise ValueError("too many hashes")
     event["hashes"] = Prefix(prior, count, tail)

@@ -281,6 +281,27 @@ else:
         mark.write_bytes(original)
         self.call("uninstall")
 
+    def test_unrecognized_inventory_or_ambiguous_state_stops_teardown(self):
+        self.call("install", "--native", "off", "--log", LOG)
+        mark = self.root / ".kv-shadow.json"
+        original = mark.read_bytes()
+        for field in ("operator_notes", "state", "tracks_outputs", "private_runtime", "arena"):
+            d = json.loads(original)
+            if field == "state":
+                d["state"]["run"][0] = float(d["state"]["run"][0])
+            elif field in ("private_runtime", "tracks_outputs"):
+                d[field] = int(d[field])
+            else:
+                d[field] = "external note"
+            changed = json.dumps(d).encode()
+            mark.write_bytes(changed)
+            with self.subTest(field=field):
+                self.call("uninstall", "--dry-run", fail=True)
+                self.call("unstall", installed=True, fail=True)
+                self.assertEqual(mark.read_bytes(), changed)
+        mark.write_bytes(original)
+        self.call("uninstall")
+
     def test_interpreter_probe_rejects_noop_and_falls_back_offline(self):
         stub = self.home / "python-stub"
         stub.write_text("#!/bin/sh\necho unavailable\nexit 0\n")
@@ -323,6 +344,27 @@ else:
         self.env["KV_SHADOW_RUNTIME_ARCHIVE"] = str(archive)
         self.assertIn("checksum", self.call("install", fail=True)["error"])
         self.assertEqual(list(self.home.iterdir()), [archive])
+
+    def test_bootstrap_checksum_tool_failure_is_json_and_does_not_bypass_a_mismatch(self):
+        archive = self.home / "invalid.tgz"
+        archive.write_bytes(b"invalid")
+        self.env.update(KV_SHADOW_RUNTIME_ARCHIVE=str(archive),
+                        PATH=str(self.home) + ":" + self.env["PATH"])
+        first, second = self.home / "sha256sum", self.home / "shasum"
+        for tool in (first, second):
+            tool.write_text("#!/bin/sh\nexit 127\n")
+            tool.chmod(0o700)
+        self.assertIn("SHA-256", self.call("install", fail=True)["error"])
+        second.write_text("#!/bin/sh\necho fallback > \"$HOME/called\"\necho invalid\n")
+        self.assertIn("checksum mismatch", self.call("install", fail=True)["error"])
+        marker = self.home / "called"
+        self.assertTrue(marker.is_file())
+        marker.unlink()
+        first.write_text("#!/bin/sh\necho invalid\n")
+        self.assertIn("checksum mismatch", self.call("install", fail=True)["error"])
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.root.exists())
+        self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
 
     def test_bootstrap_relative_tmpdir_cleanup(self):
         archive = self.home / "invalid.tgz"
@@ -511,6 +553,18 @@ else:
                 dst.parent.mkdir(exist_ok=True, parents=True)
                 dst.write_bytes(archive.extractfile(entry).read())
         verify_release(folder)
+        # A standalone archive can also execute foreground commands without
+        # installation. Refuse those if its release inventory has drifted.
+        import manage
+        with patch.object(manage, "BASE", folder), patch.object(sys, "path", list(sys.path)):
+            with manage.foreground():
+                pass
+            entry = folder / "kvshadow/readback.py"
+            original = entry.read_bytes()
+            entry.write_bytes(original + b"# local edit")
+            with self.assertRaisesRegex(ValueError, "checksum"), manage.foreground():
+                self.fail("corrupt release reached foreground action")
+            entry.write_bytes(original)
         for rel in ("kvshadow/nvme/plugin.py", "kvshadow/hardware.py",
                     "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
                     "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md",

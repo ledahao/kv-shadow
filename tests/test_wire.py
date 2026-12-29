@@ -84,6 +84,27 @@ class WireTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.unpack(bad)
 
+    def test_packed_fork_tail_and_invalid_json(self):
+        for length in (511, 512, 513, 1025):
+            tail = [hashlib.sha256(f"packed-{i}".encode()).hexdigest() for i in range(length)]
+            keys = self.keys[:713] + tail
+            raw = json.dumps(dict(hashes_hex="".join(keys), scope=self.scope, op="predict")).encode()
+            vector = decode(raw, self.index)["hashes"]
+            self.assertEqual(vector.count, 713)
+            self.assertEqual(isinstance(vector.tail, LiteralTail), length >= 512)
+            self.assertEqual(self.unpack(raw), keys)
+            key = tail[347].encode()
+            escaped = raw.replace(key, b"\\u00"+key[:1].hex().encode()+key[1:])
+            self.assertEqual(self.unpack(escaped), keys)
+            for bad in (key.upper(), keys[0].encode(), tail[0].encode(), key[1:],
+                        b'"'+key[1:], b"\\x"+key[2:], b"\x00"+key[1:]):
+                with self.assertRaises(ValueError):
+                    self.unpack(raw.replace(key, bad))
+            for bad in (raw[:-1]+b',"hashes":[]}', raw[:-1]+b',"hashes_hex":""}',
+                        raw[:-1]+b',"scope":"bad"}', raw+b'}'):
+                with self.assertRaises(ValueError):
+                    self.unpack(bad)
+
     def test_independent_field_and_array_delimiters(self):
         raw = json.dumps(dict(op="predict", hashes=self.keys, scope=self.scope)).encode()
         raw = raw.replace(b'"hashes": [', b'"hashes" :[\t').replace(b'"scope": ', b'"scope":')

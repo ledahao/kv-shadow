@@ -33,8 +33,10 @@ class AgentHints(SecondaryTierManager):
         try:
             spec = self._offloading_spec
             layout = Layout.from_spec(spec)
+            if type(protocol) is not int:
+                raise ValueError("hint protocol")
             if protocol == 1:
-                if (layout.unit != block_tokens or len(layout.groups) != 1 or
+                if (type(block_tokens) is not int or layout.unit != block_tokens or len(layout.groups) != 1 or
                         layout.groups[0].id != 0 or layout.groups[0].window or
                         layout.alignment != layout.unit):
                     raise ValueError("legacy hint layout")

@@ -73,6 +73,86 @@ class Agent(unittest.TestCase):
                 sink.handle_timeout()
                 self.assertEqual(initial, sink.summary.stat())
 
+    def test_inflight_drain_feedback_must_still_own_listener_and_summary(self):
+        from unittest.mock import patch
+        for target in ("listener", "summary"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                    sink.forecast.issue("x"*32, 32, 16, time.monotonic())
+                    sink.drain_at = time.monotonic()
+                    self.assertTrue(sink.draining(None))
+                    path = sink.summary if target == "summary" else Path(sink.server_address)
+
+                    def detach(*args):
+                        data = frame(*args)
+                        path.unlink()
+                        path.write_bytes(b"operator")
+                        return data
+
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(2)
+                        client.connect(sink.server_address)
+                        reply = dict(ticket="x"*32, count=32, cached=16)
+                        client.sendall(json.dumps(reply).encode()+b"\n")
+                        with patch("kvshadow.agent_sink.frame", side_effect=detach):
+                            sink.handle_request()
+                        self.assertEqual(client.recv(1), b"")
+                    self.assertTrue(sink.failed and sink.stopping)
+                    self.assertEqual(sink.forecast.stats["scored"], 0)
+                    self.assertEqual(len(sink.forecast.pending), 1)
+                    if target == "listener":
+                        summary = json.loads(sink.summary.read_bytes())
+                        self.assertEqual((summary["state"], summary["pending"]), ("failed", 1))
+                self.assertEqual(path.read_bytes(), b"operator")
+                with Writer(root):
+                    pass
+
+    def test_tokenizer_response_after_detach_cannot_issue_ticket(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                def detach(*args):
+                    Path(sink.server_address).unlink()
+                    return [1, 2, 3]
+
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(sink.server_address)
+                    event = dict(ticket="x"*32, scope="a"*64, model="m", count=3,
+                                 request=dict(model="m"))
+                    client.sendall(json.dumps(event).encode()+b"\n")
+                    with patch("kvshadow.agent_sink.tokenize", side_effect=detach):
+                        sink.handle_request()
+                self.assertTrue(sink.failed and sink.stopping)
+                self.assertFalse(sink.forecast.scopes)
+                self.assertFalse(sink.forecast.pending)
+
+    def test_writer_never_publishes_or_unlinks_a_replaced_staging_file(self):
+        from unittest.mock import patch
+        for exists in (False, True):
+            with self.subTest(exists=exists), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                with Writer(root) as writer:
+                    target = root / "summary.json"
+                    old = writer.replace(target.name, b"initial", expected=None) if exists else None
+                    check = writer.check
+
+                    def swap():
+                        check()
+                        for stage in root.glob(".kv-*"):
+                            stage.rename(root / "old")
+                            stage.write_bytes(b"operator")
+
+                    with patch.object(writer, "check", side_effect=swap):
+                        with self.assertRaisesRegex(ValueError, "staging"):
+                            writer.replace(target.name, b"owned", expected=old)
+                    self.assertEqual(target.exists(), exists)
+                    if exists:
+                        self.assertEqual(target.read_bytes(), b"initial")
+                    self.assertEqual([p.read_bytes() for p in root.glob(".kv-*")], [b"operator"])
+
     def test_summary_creation_race_and_missing_file(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
             root = Path(folder).resolve()

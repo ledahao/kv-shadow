@@ -176,6 +176,8 @@ class Handler(socketserver.StreamRequestHandler):
             event = parse(frame(self.connection, 3 << 20, min(.5, remaining)))
             if not isinstance(event, dict):
                 raise ValueError("invalid message")
+            if not srv.can_accept():
+                return
             if "cached" in event:
                 if srv.remaining() <= 0:
                     return
@@ -193,6 +195,8 @@ class Handler(socketserver.StreamRequestHandler):
                     srv.stopping = True
                     srv.failed = True
                     raise
+                if not srv.can_accept():
+                    return
                 srv.forecast.accept(event, ids)
         except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, EOFError):
             srv.forecast.stats["skipped"] += 1
@@ -234,6 +238,19 @@ class Sink(LocalServer):
         self.failed = self.stopping = True
         self.save_summary()
         super().listener_lost()
+
+    def can_accept(self):
+        # A connected stream outlives an unlink. Recheck ownership after
+        # blocking reads and tokenization, before mutating the forecast.
+        try:
+            self.check_summary()
+            if self.owns_listener():
+                return True
+            self.failed = self.stopping = True
+            self.save_summary()
+        except (OSError, ValueError):
+            self.failed = self.stopping = True
+        return False
 
     def handle_timeout(self):
         # Detect a missing or replaced report even without incoming traffic.

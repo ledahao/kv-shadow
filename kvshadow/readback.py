@@ -26,6 +26,26 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
+def verify_fixture(spec):
+    """Compare the effective engine spec with the independent test contract."""
+    # The engine may normalize or mutate its input config. Comparing only
+    # the plugin's layout.json with the same spec cannot detect that drift.
+    parallel = spec.config.parallel
+    expected = dict(rank=0, world_size=8, local_world_size=8, tp_size=8, pp_size=1,
+                    pcp_size=1, dcp_size=1, data_parallel_size=1)
+    for name, value in expected.items():
+        actual = getattr(parallel, name)
+        check(type(actual) is int and actual == value, "unexpected fixture parallelism")
+    layout = Layout.from_spec(spec)
+    check(layout.unit == 256 and spec.blocks_per_chunk == 1 and
+          layout.export() == [dict(id=i, tokens=256, window=2 if i == 0 else None)
+                              for i in range(5)], "unexpected fixture groups")
+    check(type(spec.kv_bytes_per_chunk) is int and spec.kv_bytes_per_chunk == 4096
+          and type(spec.num_chunks) is int and 5 <= spec.num_chunks <= 1024,
+          "unexpected fixture allocation")
+    return parallel.tp_size
+
+
 def verify_hook(hook, profile, spec, generation):
     """Reject stale layout metadata or a different hint extension on sys.path."""
     from kvshadow_hint.agent_tier import AgentHints
@@ -93,6 +113,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
     primary = manager.primary_tier
     step = ScheduleEndContext(*[[] for _ in ScheduleEndContext._fields])
     hook = manager.secondary_tiers[-1]
+    verify_fixture(hook._offloading_spec)
     verify_hook(hook, profile, spec, generation)
     check(len(profile["groups"]) == len(keys), "missing offload groups")
     client = Channel(agent)
@@ -221,9 +242,8 @@ def verify(expected=None, *, scratch="/tmp", source=None):
             model=c.OffloadingModelConfig(name="test", dtype="float16", max_model_len=131072),
             cache=c.OffloadingCacheConfig(tokens_per_hash=256, blocks_per_chunk=1), parallel=parallel)
         spec = TieringOffloadingSpec(cfg)
+        verify_fixture(spec)
         width = spec.kv_bytes_per_chunk
-        check(type(width) is int and width == 4096 and type(spec.num_chunks) is int
-              and 5 <= spec.num_chunks <= 1024, "unexpected fixture allocation")
         # One prefix at the same token boundary must produce independent KV
         # keys across groups. Distinct input hashes would hide a lost group ID.
         prefix = hashlib.sha256(b"kv-shadow/shared-prefix").hexdigest()
@@ -237,10 +257,11 @@ def verify(expected=None, *, scratch="/tmp", source=None):
         manager = factory(None) if "offloading_parent" in inspect.signature(factory).parameters else factory()
         try:
             result = readback(manager, agent, keys, chunks, payload, spec, options["generation"])
+            tp = verify_fixture(spec)
         finally:
             manager.shutdown()
         check(not list(agent.iterdir()), "hint files left behind")
     check(info == imported_tree(source), "offload source changed")
     return dict(schema="kv-shadow.readback.v1", source="synthetic", version=vllm.__version__,
-                python=sys.version.split()[0], tp_metadata=8, gpu_inference=False,
+                python=sys.version.split()[0], tp_metadata=tp, gpu_inference=False,
                 plugin_in_target_process=True, nvme_measured=False, **info, **result)

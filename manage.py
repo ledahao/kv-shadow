@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.11"
+VERSION = "1.3.12"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -95,6 +95,31 @@ def metadata(root):
             and all(type(v) is int for v in d["identity"])
             and type(d["uid"]) is int and d["uid"] == os.getuid(),
             "installation identity mismatch")
+    # Keep the v1 envelope closed. Older releases omit engine_check,
+    # tracks_outputs or cache_files. A foreign note must survive teardown.
+    required = {"schema", "prefix", "version", "uid", "source", "config", "identity",
+                "private_runtime", "native", "created_dirs", "state", "files"}
+    optional = {"engine_check", "tracks_outputs"}
+    state = {"run"}
+    if d["config"]["disk_mib"]:
+        required.add("arena")
+        optional.add("cache_files")
+        state.add("cache")
+    require(required <= d.keys() <= required | optional
+            and type(d["private_runtime"]) is bool and d.get("tracks_outputs", True) is True
+            and isinstance(d["state"], dict) and d["state"].keys() == state,
+            "unexpected installation metadata")
+    identities = list(d["state"].values())
+    if "arena" in required:
+        identities.append(d["arena"])
+        if "cache_files" in d:
+            require(isinstance(d["cache_files"], dict)
+                    and d["cache_files"].keys() == {"index.sqlite", "io.jsonl"},
+                    "unexpected cache inventory")
+            identities.extend(d["cache_files"].values())
+    require(all(isinstance(item, list) and len(item) == 2
+                and all(type(x) is int for x in item) for item in identities),
+            "invalid installation file identity")
     return d
 
 
@@ -883,6 +908,8 @@ def foreground():
     else:
         require((BASE / "tools/package_release.py").is_file() or (BASE / "SHA256SUMS").is_file(),
                 "missing installation metadata")
+        if os.path.lexists(BASE / "SHA256SUMS"):
+            verify_release(BASE)
         yield
 
 
