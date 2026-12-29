@@ -7,13 +7,12 @@ import hashlib
 import inspect
 import json
 import sys
-import tempfile
 import threading
 import time
 from numbers import Integral
 from pathlib import Path
 
-from kvshadow.engine import imported_tree
+from kvshadow.engine import imported_tree, run_check
 from kvshadow.hardware import require_tier
 from kvshadow.hints import Channel
 from kvshadow.layout import Layout
@@ -216,7 +215,13 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         client.close()
 
 
-def verify(expected=None, *, scratch="/tmp", source=None):
+def verify(expected=None, *, source=None):
+    """Source entry point uses the same supervisor as the packaged CLI."""
+    return run_check(Path(__file__).resolve().parents[1], sys.executable, source, expected, "readback")
+
+
+def phase(expected, *, scratch, source, write):
+    """Run one side in a fresh target interpreter. Share only the file tier."""
     require_tier()
     import vllm
     from vllm.v1.kv_offload import base, config as c
@@ -224,43 +229,51 @@ def verify(expected=None, *, scratch="/tmp", source=None):
 
     info = imported_tree(source)
     check(info["source_sha256"] == expected, "offload source mismatch")
-    with tempfile.TemporaryDirectory(prefix="kvcheck-", dir=scratch) as tmp:
-        directory = Path(tmp).resolve()
-        agent = directory / "agent"
+    directory = Path(scratch).resolve() / "fixture"
+    agent = directory / "agent"
+    if write:
+        directory.mkdir(mode=0o700)
         agent.mkdir(mode=0o700)
-        options = dict(backend="fs", agent_dir=str(agent), generation="a"*64,
-                       cache_root=str(directory/"cache"), cpu_mib=4)
-        extra = connector(options)["kv_connector_extra_config"]
-        groups = tuple(c.OffloadingGroupConfig(tokens_per_block=256, layer_names=(f"layer.{i}",),
-                                               group_id=i, sliding_window_size_in_chunks=2 if i == 0 else None)
-                       for i in range(5))
-        parallel = c.OffloadingParallelConfig(rank=0, world_size=8, local_world_size=8, tp_size=8,
-            pp_size=1, pcp_size=1, dcp_size=1, data_parallel_index=0, data_parallel_size=1,
-            data_parallel_rank_local=0, is_parallelism_agnostic=False)
-        cfg = c.OffloadingConfig(groups=groups, worker_kv_bytes_per_block=512,
-            enable_kv_cache_events=True, extra_config=extra, engine_id=directory.name,
-            model=c.OffloadingModelConfig(name="test", dtype="float16", max_model_len=131072),
-            cache=c.OffloadingCacheConfig(tokens_per_hash=256, blocks_per_chunk=1), parallel=parallel)
-        spec = TieringOffloadingSpec(cfg)
-        verify_fixture(spec)
-        width = spec.kv_bytes_per_chunk
-        # One prefix at the same token boundary must produce independent KV
-        # keys across groups. Distinct input hashes would hide a lost group ID.
-        prefix = hashlib.sha256(b"kv-shadow/shared-prefix").hexdigest()
-        chunks = [[i, prefix] for i in range(len(groups))]
-        keys = [base.make_offload_key(bytes.fromhex(h), gid) for gid, h in chunks]
-        check(len(set(keys)) == len(groups), "aliased offload group keys")
-        payload = [hashlib.shake_256(f"kv-shadow/group/{i}".encode()).digest(width)
-                   for i in range(len(groups))]
+    else:
+        check(agent.resolve(strict=True) == agent and not list(agent.iterdir()),
+              "unexpected hint state before read")
+    options = dict(backend="fs", agent_dir=str(agent), generation="a"*64,
+                   cache_root=str(directory/"cache"), cpu_mib=4)
+    extra = connector(options)["kv_connector_extra_config"]
+    groups = tuple(c.OffloadingGroupConfig(tokens_per_block=256, layer_names=(f"layer.{i}",),
+                                           group_id=i, sliding_window_size_in_chunks=2 if i == 0 else None)
+                   for i in range(5))
+    parallel = c.OffloadingParallelConfig(rank=0, world_size=8, local_world_size=8, tp_size=8,
+        pp_size=1, pcp_size=1, dcp_size=1, data_parallel_index=0, data_parallel_size=1,
+        data_parallel_rank_local=0, is_parallelism_agnostic=False)
+    cfg = c.OffloadingConfig(groups=groups, worker_kv_bytes_per_block=512,
+        enable_kv_cache_events=True, extra_config=extra, engine_id=directory.parent.name,
+        model=c.OffloadingModelConfig(name="test", dtype="float16", max_model_len=131072),
+        cache=c.OffloadingCacheConfig(tokens_per_hash=256, blocks_per_chunk=1), parallel=parallel)
+    spec = TieringOffloadingSpec(cfg)
+    verify_fixture(spec)
+    width = spec.kv_bytes_per_chunk
+    # One prefix at the same token boundary must produce independent KV
+    # keys across groups. Distinct input hashes would hide a lost group ID.
+    prefix = hashlib.sha256(b"kv-shadow/shared-prefix").hexdigest()
+    chunks = [[i, prefix] for i in range(len(groups))]
+    keys = [base.make_offload_key(bytes.fromhex(h), gid) for gid, h in chunks]
+    check(len(set(keys)) == len(groups), "aliased offload group keys")
+    payload = [hashlib.shake_256(f"kv-shadow/group/{i}".encode()).digest(width)
+               for i in range(len(groups))]
+    if write:
         seed(spec, extra["secondary_tiers"][0], keys, payload)
-        factory = spec.get_manager
-        manager = factory(None) if "offloading_parent" in inspect.signature(factory).parameters else factory()
-        try:
-            result = readback(manager, agent, keys, chunks, payload, spec, options["generation"])
-            tp = verify_fixture(spec)
-        finally:
-            manager.shutdown()
-        check(not list(agent.iterdir()), "hint files left behind")
+        check(info == imported_tree(source), "offload source changed during seed")
+        return dict(schema="kv-shadow.seed.v1", version=vllm.__version__,
+                    python=sys.version.split()[0], **info)
+    factory = spec.get_manager
+    manager = factory(None) if "offloading_parent" in inspect.signature(factory).parameters else factory()
+    try:
+        result = readback(manager, agent, keys, chunks, payload, spec, options["generation"])
+        tp = verify_fixture(spec)
+    finally:
+        manager.shutdown()
+    check(not list(agent.iterdir()), "hint files left behind")
     check(info == imported_tree(source), "offload source changed")
     return dict(schema="kv-shadow.readback.v1", source="synthetic", version=vllm.__version__,
                 python=sys.version.split()[0], tp_metadata=tp, gpu_inference=False,

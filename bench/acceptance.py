@@ -19,9 +19,9 @@ CASES = {
     **{"refresh_" + mode: ["--profile", "mixed10", "--batch", "128", "--refresh", mode]
        for mode in ("dense", "strided", "all")},
     **{f"suffix_{n}": ["--profile", "mixed10", "--batch", "128", "--suffix-tokens", str(n)]
-       for n in (65, 4104, 32769, 49153)},
+       for n in (65, 4104, 32769, 49153, 65537, 98305, 131072)},
     **{f"compact_suffix_{n}": ["--profile", "mixed10", "--batch", "128", "--compact",
-                              "--suffix-tokens", str(n)] for n in (32769, 49153)},
+                              "--suffix-tokens", str(n)] for n in (32769, 49153, 65537, 98305, 131072)},
     **{"fork_" + style.replace("-", "_"): [
         "--profile", "mixed10", "--batch", "128", "--fork", "--scope-last", "--json-style", style]
        for style in ("tight-arrays", "tight-fields", "space-colon")},

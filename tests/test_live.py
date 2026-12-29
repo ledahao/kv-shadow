@@ -136,6 +136,28 @@ class Live(unittest.TestCase):
         ok = interval(start, sample(30, (11, 11), (12, 12)), 20, "CNY")
         self.assertEqual(ok["cost"]["effective_tokens"], 39)
 
+    def test_billing_reconciles_finish_reasons_inside_each_replica(self):
+        def sample(n, prompt="stop", generation="stop", extra=False):
+            rows = [f'vllm:prefix_cache_queries_total{{model_name="m"}} {10*n}',
+                    f'vllm:request_success_total{{model_name="m",finished_reason="stop"}} {n}']
+            for kind, reason in (("prompt", prompt), ("generation", generation)):
+                label = f',finished_reason="{reason}"' if reason else ""
+                for suffix in ("sum", "count"):
+                    name = f"vllm:request_{kind}_tokens_{suffix}"
+                    rows.append(f'{name}{{model_name="m"{label}}} {n}')
+                    if extra:
+                        rows.append(f'{name}{{model_name="m"}} 0')
+            return dict(parse("\n".join(rows)), at=n*20)
+
+        for args in ((), (None, None), ("private", "private"), ("length", "stop"),
+                     (None, "stop"), ("stop", "stop", True)):
+            with self.subTest(args=args):
+                a, b = sample(1, *args), sample(2, *args)
+                self.assertNotIn("private", json.dumps(b))
+                result = interval(a, b, 20, "CNY")
+                self.assertEqual("cost" in result, args in ((), (None, None)))
+                self.assertEqual(result["counts"]["request_prompt_tokens_sum"], 1)
+
     def test_series_bounds_and_private_labels(self):
         common = 'vllm:prefix_cache_queries_total{model_name="m",engine="sensitive-value"} 9'
         self.assertNotIn("sensitive-value", json.dumps(parse(common)))
@@ -144,6 +166,25 @@ class Live(unittest.TestCase):
         for bad in ('model_name="m",model_name="n"', 'model_name="m",bad'):
             with self.assertRaises(ValueError):
                 parse(f'vllm:prefix_cache_queries_total{{{bad}}} 9')
+
+    def test_labelled_cost_cannot_shift_successes_between_reasons(self):
+        def sample(n, mismatch=False):
+            rows = [f'vllm:prefix_cache_queries_total{{model_name="m"}} {10*n}']
+            for reason, success in (("stop", 2), ("length", 1)):
+                labels = f'model_name="m",finished_reason="{reason}"'
+                rows.append(f'vllm:request_success_total{{{labels}}} {success*n}')
+                counted = (3-success if mismatch else success)*n
+                for kind in ("prompt", "generation"):
+                    for suffix in ("sum", "count"):
+                        rows.append(f"vllm:request_{kind}_tokens_{suffix}{{{labels}}} {counted}")
+            return dict(parse("\n".join(rows)), at=n*20)
+
+        a, b = sample(0), sample(1)
+        self.assertEqual(interval(a, b)["cost"]["effective_tokens"], 6)
+        self.assertNotIn("cost", interval(a, sample(1, True)))
+        for row in a["series"].values():
+            row[1] = row[1][-64:]
+        self.assertIsNone(interval(a, b))
 
     def test_old_baseline_rewarms_and_serialized_samples_round_trip(self):
         raw = r'vllm:prefix_cache_queries_total{model_name="m",engine="a,b=\"x\""} 5 1234'

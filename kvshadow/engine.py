@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -90,10 +91,11 @@ def child(folder, source, expected, backend, fd):
     """Use a separate descriptor because libraries can print during imports."""
     os.set_inheritable(fd, False)
     require_tier()
-    if backend == "readback":
-        from .readback import verify
+    if backend in ("seed", "readback"):
+        from .readback import phase
 
-        result = verify(expected, scratch=Path(os.environ["TMPDIR"]), source=source)
+        result = phase(expected, scratch=Path(os.environ["TMPDIR"]), source=source,
+                       write=backend == "seed")
     else:
         info = imported_tree(source)
         if expected and expected != info["source_sha256"]:
@@ -114,11 +116,13 @@ def validate(result, expected, backend, hints):
             or not re.fullmatch("[a-f0-9]{64}", result["source_sha256"])
             or expected is not None and result["source_sha256"] != expected):
         raise ValueError("invalid engine identity")
-    if backend == "readback":
-        fields = dict(schema="kv-shadow.readback.v1", source="synthetic", tp_metadata=8,
-                      gpu_inference=False, plugin_in_target_process=True, nvme_measured=False,
-                      api="claim", groups=5, restored_bytes=20480, initially_empty=True,
-                      byte_exact=True, miss_rejected=True, pending_to_ready=True, pending_work=False)
+    if backend in ("seed", "readback"):
+        fields = dict(schema="kv-shadow.seed.v1")
+        if backend == "readback":
+            fields = dict(schema="kv-shadow.readback.v1", source="synthetic", tp_metadata=8,
+                          gpu_inference=False, plugin_in_target_process=True, nvme_measured=False,
+                          api="claim", groups=5, restored_bytes=20480, initially_empty=True,
+                          byte_exact=True, miss_rejected=True, pending_to_ready=True, pending_work=False)
         if any(not isinstance(result.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", result[k])
                for k in ("python", "version")):
             raise ValueError("invalid engine version")
@@ -133,8 +137,25 @@ def validate(result, expected, backend, hints):
     return fields
 
 
+def check_files(tmp):
+    """Require regular files under the exact, private generation directory."""
+    root = Path(tmp).resolve() / "fixture" / "cache" / ("a"*64)
+    if root.resolve(strict=True) != root:
+        raise ValueError("redirected file tier")
+    total = 0
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise ValueError("unexpected cache link")
+        if path.is_file():
+            total += path.stat().st_size
+    if total < 20480:
+        raise ValueError("missing file-tier data")
+
+
 def run_check(folder, interpreter, source, expected, backend, hints=False):
     require_tier()
+    if backend == "seed":
+        raise ValueError("seed is an internal readback phase")
     if backend == "readback" or expected is not None:
         if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
             raise ValueError("expected offload SHA-256 required")
@@ -156,25 +177,37 @@ if actual != Path(folder).resolve() / "kvshadow/engine.py":
     raise RuntimeError("wrong engine check module")
 child(folder, source, expected, backend, int(fd))
 """
-    rx, tx = os.pipe()
+
+    def invoke(mode):
+        rx, tx = os.pipe()
+        try:
+            os.set_blocking(rx, False)
+            os.set_blocking(tx, False)
+            subprocess.run([interpreter, "-I", "-B", "-c", code, str(folder), str(source or ""),
+                            expected or "", mode, str(tx)], pass_fds=(tx,), check=True,
+                           timeout=max(0, deadline - time.monotonic()), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+            return validate(parse(os.read(rx, 1025)), expected, mode, hints)
+        finally:
+            os.close(rx)
+            os.close(tx)
+
     try:
-        os.set_blocking(rx, False)
-        os.set_blocking(tx, False)
         # Keep the directory under the supervisor's lifetime even if the
         # engine times out or exits before its own cleanup can run.
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
         staging = (tempfile.TemporaryDirectory(dir="/tmp", prefix="kvr-")
                    if backend == "readback" else nullcontext())
         with staging as tmp:
+            deadline = time.monotonic() + 90
             if tmp:
                 env["TMPDIR"] = tmp
-            subprocess.run([interpreter, "-I", "-B", "-c", code, str(folder), str(source or ""),
-                            expected or "", backend, str(tx)], pass_fds=(tx,), timeout=90, check=True,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, env=env)
-            return validate(parse(os.read(rx, 1025)), expected, backend, hints)
-    except (OSError, TypeError, ValueError, RecursionError, subprocess.SubprocessError):
+                written = invoke("seed")
+                check_files(tmp)
+            result = invoke(backend)
+            if tmp and any(written[k] != result[k] for k in
+                           ("version", "python", "source_files", "source_sha256")):
+                raise ValueError("writer and reader differ")
+            return result
+    except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise ValueError("vLLM check failed, verify dependencies, offload source and API") from None
-    finally:
-        os.close(rx)
-        os.close(tx)

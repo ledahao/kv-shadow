@@ -208,6 +208,35 @@ else:
         self.assertTrue(log.is_symlink() and original_log.exists())
         self.assertFalse(self.root.exists())
 
+    def test_redirected_spill_parent_cannot_supply_storage_evidence(self):
+        folder = self.home / "disk"
+        folder.mkdir()
+        spill = folder / "spill"
+        spill.write_bytes(b"owned by the engine")
+        log = self.home / "rank.log"
+        log.write_bytes(LOG.read_bytes())
+        result = self.call("install", "--hardware", "gb10", "--log", log, "--spill-file", spill)
+        report = Path(result["cold_report"])
+        self.call("sample")
+        self.assertEqual(json.loads(report.read_text())["file_state"], "observed")
+        saved = folder.rename(self.home / "saved")
+        other = self.home / "other"
+        other.mkdir()
+        (other / "spill").write_bytes(b"foreign")
+        folder.symlink_to(other)
+        self.call("sample")
+        data = json.loads(report.read_text())
+        self.assertEqual(data["file_state"], "unavailable")
+        for key in ("allocated_bytes", "logical_bytes", "nvme_verified"):
+            self.assertIsNone(data[key])
+        (other / "spill").unlink()
+        (other / "spill").symlink_to(log)
+        self.call("sample", fail=True)
+        self.call("uninstall")
+        self.assertEqual((saved / "spill").read_bytes(), b"owned by the engine")
+        self.assertEqual(log.read_bytes(), LOG.read_bytes())
+        self.assertTrue(folder.is_symlink() and spill.is_symlink())
+
     def test_vllm_metrics_only(self):
         seen = []
 

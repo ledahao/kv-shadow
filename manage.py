@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.12"
+VERSION = "1.3.13"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -752,7 +752,7 @@ def collect_sample(root, d, out):
         if "cold.json" in output_names(c):
             if c.get("spill_file"):
                 spill = Path(c["spill_file"])
-                if not spill.is_symlink() and spill.is_file():
+                if spill.is_file():
                     require(not spill.samefile(log), "spill file cannot be the input log")
         run_module(root, py, "p0", ["--log", c["log"], "--meter", "--state-dir", run,
                                     "--out", out, *price], out)

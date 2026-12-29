@@ -120,6 +120,48 @@ class WireTests(unittest.TestCase):
             with self.assertRaises((ValueError, TypeError)):
                 self.unpack(invalid)
 
+    def test_entire_vector_changed_and_partial_key_collisions(self):
+        for field, sep in (("hashes_hex", None), ("hashes", None), ("hashes", (",", ":"))):
+            def encode(keys):
+                data = "".join(keys) if field == "hashes_hex" else keys
+                return json.dumps(dict(op="predict", scope=self.scope, **{field: data}),
+                                  separators=sep).encode()
+
+            for split in (0, 1, 511, 512, 513, 1024):
+                # Force the exact fallback within the tail and across the
+                # split. No two full keys match until the negative cases.
+                tail = [self.keys[0][:12] + f"{i:052x}" for i in range(1025)]
+                tail[512] = self.keys[split+1]
+                keys = self.keys[:split] + tail
+                raw = encode(keys)
+                view = decode(raw, self.index)["hashes"]
+                self.assertEqual(view.count, split)
+                self.assertIsInstance(view.tail, LiteralTail)
+                self.assertEqual(view[4::7], keys[4::7])
+                self.assertEqual(view[-1], keys[-1])
+                self.assertEqual(self.unpack(raw), keys)
+                for duplicate in (keys[0], tail[511], tail[512]):
+                    with self.assertRaises(ValueError):
+                        self.unpack(encode(keys[:-1]+[duplicate]))
+                for bad in (raw.replace(keys[0].encode(), b"g"*64),
+                            raw.replace(keys[-1].encode(), b"0"*63),
+                            raw[:-1]+b',"scope":"bad"}'):
+                    with self.assertRaises(ValueError):
+                        self.unpack(bad)
+
+    def test_disjoint_vector_retains_no_prefix_proof(self):
+        hashes = [hashlib.sha256(f"new{i}".encode()).hexdigest() for i in range(2048)]
+        for split in (0, 512, 1025):
+            keys = self.keys[:split]+hashes[split:]
+            raw = json.dumps(dict(op="predict", scope=self.scope, hashes=keys)).encode()
+            event = decode(raw, self.index)
+            view = prediction_keys(event, 8, 131073, self.seq, self.now, segmented=True)
+            self.assertEqual(view.count, split)
+            self.assertEqual(view[:], keys)
+            for k in (keys[0], keys[split], keys[split+512]):
+                with self.assertRaises(ValueError):
+                    self.unpack(raw.replace(keys[-1].encode(), k.encode()))
+
     def test_segmented_view_matches_list_at_stride_boundaries(self):
         rng = random.Random(128)
         for cut in (512, 1024, 1537, 2048):

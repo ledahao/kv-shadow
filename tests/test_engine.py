@@ -156,13 +156,21 @@ class OffloadingSpecFactory:
         self.assertEqual(ok["restored_bytes"], 20480)
         self.assertFalse(ok["nvme_measured"] or ok["gpu_inference"] or ok["pending_work"])
         self.assertEqual(ok["source_sha256"], expected)
+        # The standalone benchmark must follow the same two-phase path,
+        # including explicit root binding under isolated Python.
+        standalone = subprocess.run([sys.executable, "-B", "-m", "bench.native_readback",
+                                     "--expect-sha256", expected, "--vllm-root", self.engine],
+                                    cwd=SOURCE, env=self.env, capture_output=True, check=True,
+                                    timeout=20)
+        self.assertEqual(dict(ok=True, action="readback", **json.loads(standalone.stdout)), ok)
         self.cli(*args, "f"*64, fail=True)
         for fault in ("CORRUPT", "IGNORE_GROUP", "BAD_SLOT", "NEGATIVE_SLOT", "MISSING_FIFTH",
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
-                      "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD"):
+                      "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "RAM_ONLY", "SHARED_SPEC",
+                      "SHARED_PROCESS", "WRONG_ROOT", "LINKED_FILE", "SHORT_FILE", "VERSION_DRIFT"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -235,6 +243,7 @@ class ParentManager:
         return NS(job=None, pending_keys=keys, missing_keys=[], rejected_keys=[])
 """,
     "tiering/factory.py": """
+import json
 import os
 from types import SimpleNamespace as NS
 class SecondaryTierFactory:
@@ -244,8 +253,18 @@ class SecondaryTierFactory:
             def on_new_request(self, req): pass
             def on_request_finished(self, req): pass
             def submit_store(self, job):
-                spec.file.write_bytes(ctx.kv_view.cast("B")[:len(job.keys)*4096])
+                from . import spec as module
                 spec.keys = job.keys
+                module.in_process = job.keys
+                spec.ram = bytes(ctx.kv_view.cast("B")[:len(job.keys)*4096])
+                if os.getenv("KV_TEST_RAM_ONLY"): return
+                spec.file.parent.mkdir(parents=True, exist_ok=True)
+                spec.file.write_bytes(spec.ram[:1] if os.getenv("KV_TEST_SHORT_FILE") else spec.ram)
+                if os.getenv("KV_TEST_LINKED_FILE"):
+                    other = spec.file.rename(spec.file.parent.parent / "other")
+                    spec.file.symlink_to(other)
+                if not (os.getenv("KV_TEST_SHARED_SPEC") or os.getenv("KV_TEST_SHARED_PROCESS")):
+                    spec.file.with_suffix(".keys").write_text(json.dumps([k.hex() for k in job.keys]))
             def get_finished_jobs(self):
                 return [NS(job_id=True if os.getenv("KV_TEST_BOOL_ID") else 1,
                            success="false" if os.getenv("KV_TEST_FALSE_ACK") else True)]
@@ -254,6 +273,7 @@ class SecondaryTierFactory:
 """,
     "tiering/manager.py": "from types import SimpleNamespace as TieringTransferJob\n",
     "tiering/spec.py": """
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -273,7 +293,8 @@ class TieringOffloadingSpec:
         if os.getenv("KV_TEST_WRONG_TP"): cfg.parallel.tp_size = 1
         if os.getenv("KV_TEST_FLOAT_TP"): cfg.parallel.tp_size = 8.0
         self.tier = cfg.extra_config["secondary_tiers"][-1]
-        self.file = Path(self.tier["directory"]).parent / "fixture.blocks"
+        root = Path(cfg.extra_config["secondary_tiers"][0]["root_dir"])
+        self.file = (root.parent if os.getenv("KV_TEST_WRONG_ROOT") else root) / "fixture.blocks"
     def get_manager(self, offloading_parent):
         return Manager(self)
 
@@ -285,6 +306,13 @@ class Manager(ParentManager):
 
     def __init__(self, spec):
         self.spec = spec
+        if os.getenv("KV_TEST_VERSION_DRIFT"):
+            import vllm
+            vllm.__version__ = "0.0.other"
+        if os.getenv("KV_TEST_SHARED_PROCESS"):
+            spec.keys = in_process
+        elif not (os.getenv("KV_TEST_SHARED_SPEC") or os.getenv("KV_TEST_RAM_ONLY")):
+            spec.keys = list(map(bytes.fromhex, json.loads(spec.file.with_suffix(".keys").read_text())))
         args = dict(spec.tier)
         del args["type"],args["module_path"]
         self.hook = AgentHints(spec=spec, **args)
@@ -316,7 +344,7 @@ class Manager(ParentManager):
     def on_schedule_end(self, step):
         if os.getenv("KV_TEST_MUTATE_WORLD"): self.spec.config.parallel.world_size = 1
         if self.landing:
-            data = self.spec.file.read_bytes()
+            data = self.spec.ram if os.getenv("KV_TEST_RAM_ONLY") else self.spec.file.read_bytes()
             if os.getenv("KV_TEST_CORRUPT"): data = data[::-1]
             if os.getenv("KV_TEST_NEGATIVE_SLOT"): data += bytes(4096)
             self.view = memoryview(data)

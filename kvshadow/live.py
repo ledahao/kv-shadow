@@ -21,6 +21,8 @@ KEYS = {"prefix_cache_queries_total", "prefix_cache_hits_total",
 TRACKED = KEYS | {"prompt_tokens_cached_by_source_total", "request_success_total"}
 BILLING = {"ok", "other", "request_prompt_tokens_count", "request_generation_tokens_count",
            "request_prompt_tokens_sum", "request_generation_tokens_sum"}
+TOKEN_COUNTS = BILLING - {"ok", "other"}
+REASONS = {None: "a", "stop": "s", "length": "l"}
 LABEL = re.compile(r'\s*([a-zA-Z_]\w*)\s*=\s*"((?:[^"\\]|\\["\\n])*)"\s*(?:,|$)')
 MAX_SERIES = 2048
 
@@ -86,11 +88,12 @@ def parse(text):
         identifier = fingerprint([metric[1], labels])
         if identifier in series or len(series) >= MAX_SERIES:
             raise ValueError("duplicate or excessive metric series")
-        # Reconcile finish reasons against token histograms on the same replica.
-        # Exclude only the reason dimension from that join, never from reset checks.
+        # Keep a bounded partition code alongside the opaque replica ID.
+        # Never store a private or arbitrary finished_reason label.
+        partition = ""
         if key in BILLING:
-            labels.pop("finished_reason", None)
-        series[identifier] = [n, fingerprint(labels), key]
+            partition = REASONS.get(labels.pop("finished_reason", None), "x")
+        series[identifier] = [n, partition + fingerprint(labels), key]
         data[key] = data.get(key, 0) + n
     if len(models) != 1 or "prefix_cache_queries_total" not in data:
         raise ValueError("expected one model")
@@ -105,6 +108,16 @@ def accounted(d):
             and "request_prompt_tokens_sum" in d)
 
 
+def reconciled(parts):
+    # vLLM may report aggregate token histograms and partition successes
+    # by reason. Otherwise reconcile each active reason independently.
+    aggregate = parts.get("a", {})
+    if TOKEN_COUNTS.intersection(aggregate):
+        return not any(TOKEN_COUNTS.intersection(row) for reason, row in parts.items()
+                       if reason != "a")
+    return all(accounted(row) for row in parts.values() if any(row.values()))
+
+
 def interval(a, b, rate=None, currency=None):
     seconds = b["at"] - a["at"]
     x, y = a["counters"], b["counters"]
@@ -114,6 +127,7 @@ def interval(a, b, rate=None, currency=None):
             or any(y[k] < x[k] for k in x if not k.endswith("_seconds_sum"))):
         return None
     groups = {}
+    billing = {}
     totals = {}
     for identifier, (value, replica, key) in current.items():
         previous, old_replica, old_key = prior[identifier]
@@ -127,8 +141,15 @@ def interval(a, b, rate=None, currency=None):
             previous, value = int(previous), int(value)
             old, new = totals.get(key, (0, 0))
             totals[key] = old + previous, new + value
+        delta = value - previous
+        if key in BILLING:
+            if len(replica) != 65 or replica[0] not in "aslx":
+                return None  # Rewarm a baseline without reason partitions.
+            reason, replica = replica[0], replica[1:]
+            part = billing.setdefault(replica, {}).setdefault(reason, {})
+            part[key] = part.get(key, 0) + delta
         group = groups.setdefault(replica, {})
-        group[key] = group.get(key, 0) + (value - previous)
+        group[key] = group.get(key, 0) + delta
     # Difference per series first, including latency sums. Preserve exact
     # integers for token billing, hit ratios and source-attributed reads.
     d = {k: (math.fsum if k.endswith("_seconds_sum") else sum)(
@@ -149,7 +170,8 @@ def interval(a, b, rate=None, currency=None):
             for g in groups.values()):
         result["prefix_hit_pct"] = ratio(d["prefix_cache_hits_total"], d["prefix_cache_queries_total"])
     if consistent and accounted(d) and all(
-            accounted(g) for g in groups.values() if any(g.get(k) for k in BILLING)):
+            accounted(groups[replica]) and reconciled(parts)
+            for replica, parts in billing.items() if any(groups[replica].get(k) for k in BILLING)):
         result["cost"] = economics(seconds, d["request_prompt_tokens_sum"],
                                    d["request_generation_tokens_sum"], rate, currency)
     return result

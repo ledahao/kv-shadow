@@ -13,7 +13,10 @@ import time
 from dataclasses import dataclass, field
 
 PAGE = 512
-PACKED_PAGE = struct.Struct("64s" * PAGE)
+# Different leading bytes prove inequality. Equal leading bytes always
+# require a second, full-key check. No short keys enter the index.
+FORMATS = {b"": "12s52x", b'","': "3x12s52x", b'", "': "4x12s52x"}
+PAGES = {sep: struct.Struct(fmt * PAGE) for sep, fmt in FORMATS.items()}
 MAX_LINE = 2 << 20
 MAX_HASHES = 16384
 HEX_TABLE = bytes.maketrans(b"0123456789abcdef", b"0"*16)
@@ -77,7 +80,7 @@ class Prefix:
     """Internal parser result. Never accepted as a client-provided mapping."""
     sequence: Sequence
     count: int
-    tail: list | tuple
+    tail: "list | LiteralTail"
 
     def __len__(self):
         return self.count + len(self.tail)
@@ -121,39 +124,75 @@ def parse(raw):
     return json.loads(raw, object_pairs_hook=flat_object, parse_constant=finite, parse_float=finite)
 
 
-class LiteralTail(tuple):
-    """Immutable tail checked against the exact byte grammar below."""
+@dataclass(frozen=True, slots=True, init=False)
+class LiteralTail:
+    """Validate all digits, but decode only keys visited by the index."""
+    raw: bytes = field(repr=False)
+    start: int
+    length: int
+    sep: bytes
 
-    __slots__ = ()
-
-    def __new__(cls, data, sep):
-        if sep not in (b'", "', b'","', b"") or not isinstance(data, bytes):
-            raise ValueError("invalid literal format")
-        length, rem = divmod(len(data), 64 + len(sep))
-        if rem or length > MAX_HASHES:
-            raise ValueError("not a canonical tail")
-        # Keep both the check pattern and temporary decoding buffer within
-        # one page, even for a nearly complete 128K fork.
-        template = (sep + b"0"*64) * PAGE
-        delimiter = sep.decode("ascii")
-        values = []
-        for pos in range(0, len(data), len(template)):
-            page = data[pos:pos+len(template)]
+    def __init__(self, raw, start, stop, sep, first):
+        # The first hash in an array has no leading delimiter. Every
+        # subsequent hash, including the first one on a new page, does.
+        width = 64 + len(sep)
+        begin = start if first else start + len(sep)
+        length, rem = divmod(stop-begin+len(sep), width)
+        if rem or not 0 < length <= MAX_HASHES:
+            raise ValueError("invalid literal length")
+        template = (b"0"*64 + sep) * PAGE
+        if raw[start:begin] != (b"" if first else sep):
+            raise ValueError("invalid separator")
+        for pos in range(begin, stop, len(template)):
+            page = raw[pos:min(pos+len(template), stop)]
             if page.translate(HEX_TABLE) != template[:len(page)]:
                 raise ValueError("not a canonical tail")
-            if sep:
-                values.extend(page.decode("ascii").split(delimiter)[1:])
-            elif len(page) == PACKED_PAGE.size:
-                # Fixed-size unpack avoids constructing a distinct format
-                # or slicing the original string in Python for each hash.
-                values.extend(map(bytes.decode, PACKED_PAGE.unpack(page)))
-            else:
-                partial = page.decode("ascii")
-                values.extend(partial[i:i+64] for i in range(0, len(partial), 64))
-        return super().__new__(cls, values)
+        object.__setattr__(self, "raw", raw)
+        object.__setattr__(self, "start", begin)
+        object.__setattr__(self, "length", length)
+        object.__setattr__(self, "sep", sep)
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            return [self[i] for i in range(*key.indices(self.length))]
+        if key < 0:
+            key += self.length
+        if not 0 <= key < self.length:
+            raise IndexError(key)
+        pos = self.start + key*(64+len(self.sep))
+        return self.raw[pos:pos+64].decode("ascii")
+
+    def unique(self, sequence, count):
+        if self.length*4 >= count and self._distinct_starts(sequence, count):
+            return True
+        # Resolve any ambiguity exactly. The old, discarded part of the
+        # branch can reappear, so compare only with the retained prefix.
+        distinct = set(self)
+        return len(distinct) == self.length and (
+            sequence.seen.isdisjoint(distinct) or distinct.isdisjoint(sequence.hashes[:count]))
+
+    def _distinct_starts(self, sequence, count):
+        distinct = {self.raw[self.start:self.start+12]}
+        cursor = self.start+64
+        for pos in range(1, self.length, PAGE):
+            size = min(PAGE, self.length-pos)
+            fmt = PAGES[self.sep] if size == PAGE else struct.Struct(FORMATS[self.sep] * size)
+            distinct.update(fmt.unpack_from(self.raw, cursor))
+            cursor += fmt.size
+        if len(distinct) != len(self):
+            return False
+        for pos in range(0, count, PAGE):
+            size = min(PAGE, count-pos)
+            fmt = PAGES[b""] if size == PAGE else struct.Struct(FORMATS[b""] * size)
+            if not distinct.isdisjoint(fmt.unpack_from(sequence.hex, pos*64)):
+                return False
+        return True
 
 
-def canonical_tail(raw, end, width, remaining):
+def canonical_tail(raw, end, width, count):
     """Recognize only canonical JSON arrays or a packed string of 64-digit hashes.
 
     A translation per page checks every digit, quote and separator. Escapes,
@@ -170,11 +209,11 @@ def canonical_tail(raw, end, width, remaining):
         sep = b'", "' if width == 68 else b'","'
     if stop < end + PAGE*width or raw[stop:stop+1] != b'"':
         return None
-    length, rem = divmod(stop-end, width)
-    if rem or length > remaining:
+    length, rem = divmod(stop-end + (0 if count else len(sep)), width)
+    if rem or length + count > MAX_HASHES:
         return None
     try:
-        return stop, LiteralTail(raw[end:stop], sep)
+        return stop, LiteralTail(raw, end, stop, sep, not count)
     except ValueError:
         return None
 
@@ -230,16 +269,16 @@ def decode(raw, sequences):
                     stop = mid
             break
         count = stop
-    if not count:
-        return parse(raw)
-    end = begin + count*width - (width-64)
-    if name == "hashes" and raw[end:end+1] != b'"':
+    end = begin + (count*width - (width-64) if count else 0)
+    if count and name == "hashes" and raw[end:end+1] != b'"':
         return parse(raw)
     literal_tail = None
     if len(raw)-end >= PAGE*width:
-        literals = canonical_tail(raw, end, width, MAX_HASHES-count)
+        literals = canonical_tail(raw, end, width, count)
         if literals is not None:
             end, literal_tail = literals
+    if not count and literal_tail is None:
+        return parse(raw)
     # Keep the closing quote and every following byte. In particular, a
     # trailing comma or an extra element cannot disappear during decoding.
     event = parse(raw[:begin] + raw[end:])

@@ -38,8 +38,7 @@ def blocks(keys):
 
 
 def validate_tail(run, seen, pos, tail):
-    if type(tail) is not LiteralTail:
-        blocks(tail)
+    blocks(tail)
     check(len(set(tail)) == len(tail))
     # A fork may include some hashes from the discarded suffix.
     if not seen.isdisjoint(tail):
@@ -78,14 +77,16 @@ def prediction_keys(event, size, count, prior, now, *, segmented=False):
         keys = event["hashes"]
         if isinstance(keys, Prefix):
             check(keys.sequence is prior and prior.fresh(now)
-                  and 0 < keys.count <= len(prior.hashes)
+                  and 0 <= keys.count <= len(prior.hashes)
+                  and (keys.count or type(keys.tail) is LiteralTail)
                   and (keys.count + len(keys.tail))*size < count)
             if keys.count == len(prior.hashes) and not keys.tail:
                 return prior.hashes
-            if segmented:
+            if type(keys.tail) is LiteralTail:
+                check(keys.tail.unique(prior, keys.count))
+            else:
                 validate_tail(prior.hashes, prior.seen, keys.count, keys.tail)
-                return keys
-            return checked_tail(prior.hashes, prior.seen, keys.count, keys.tail)
+            return keys if segmented else keys[:]
         check(isinstance(keys, list) and len(keys) * size < count)
         return validated_prefix(keys, prior, now)
 
@@ -343,7 +344,7 @@ class Control:
 
         def lookup(group, boundary):
             step = group.tokens // self.size
-            if not group.window and verified and sequence:
+            if not group.window and (verified or isinstance(keys, Prefix)) and sequence:
                 slot = slots.get((name, medium, group.id))
                 if slot:
                     ns = slot[0]

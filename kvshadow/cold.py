@@ -11,15 +11,19 @@ from statistics import median
 
 from .nexus import publish, read
 
-SPILL = re.compile(r"state: session \d+ spilled to disk \(([\d.]+) MiB; ([\d.]+) of ([\d.]+) GiB")
+NUMBER = r"[0-9]{1,20}(?:\.[0-9]{1,12})?"
+SPILL = re.compile(rf"state: session \d+ spilled to disk \(({NUMBER}) MiB; ({NUMBER}) of ({NUMBER}) GiB")
 RESTORE = re.compile(
-    r"serve: session (\w+) back from disk: ([\d.]+) MiB, (\d+) positions, in ([\d.]+) ms"
+    rf"serve: session (\w+) back from disk: ({NUMBER}) MiB, (\d{{1,20}}) positions, in ({NUMBER}) ms\b"
 )
-START = re.compile(r"serve: req (\d+) restart: (.*?); reused (\d+) \((\w+)\)")
+START = re.compile(r"serve: req (\d+) restart: (.*?); reused (\d{1,20}) \((\w+)\)")
 END = re.compile(
-    r"serve: req (\d+) session (\w+): prompt (\d+), reused (\d+) \((\w+)\), prefill ([\d.]+) ms .*?, (length|stop|cancelled);"
+    r"serve: req (\d+) session (\w+): prompt (\d{1,20}), reused (\d{1,20}) "
+    rf"\((\w+)\), prefill ({NUMBER}) ms .*?, (length|stop|cancelled);"
 )
 FORK = re.compile(r"a fork of (\w+):")
+COMMON = re.compile(r"\bcommon prefix (\d{1,12}) ids\b")
+MARKER = re.compile(r"kv-agent: restore req=(0|[1-9]\d{0,19}) phase=(start|warm|resume)")
 
 
 def collect(lines):
@@ -36,30 +40,54 @@ def collect(lines):
     pairs = []
     cancelled = 0
     rates = {}
+    epoch = 0
     for line_no, s in enumerate(lines):
-        if m := re.match(r"session store's disk tier: (\d+(?:\.\d+)?) GiB\b", s):
+        corrupt = s is not None and "blocks read back from the disk differ" in s
+        if (s is None or corrupt or s.startswith(("session store:", "session store's disk tier:"))
+                or s.startswith("model: ") and "session slots" in s):
+            # Request/session IDs can be recycled. Keep observed I/O, but
+            # never join flights or price a read across a gap or restart.
+            epoch += 1
+            starts.clear()
+            pending.clear()
+            reads.clear()
+            candidate = marker = None
+            if s is None:
+                continue
+            if corrupt:
+                errors += 1
+                continue
+        if m := re.match(rf"session store's disk tier: ({NUMBER}) GiB\b", s):
             capacity = float(m[1])
         if "dropped from the disk tier to make room" in s:
             evicted += 1
-        if "blocks read back from the disk differ" in s:
-            errors += 1
         if m := SPILL.match(s):
             writes += 1
             written += float(m[1])
             used = float(m[2])
             peak = max(peak, used)
             capacity = float(m[3])
-        if m := re.match(r"kv-agent: restore req=(\d+) phase=(start|warm|resume)", s):
-            marker = (m[1], m[2])
+        # The optional engine patch prints the marker immediately before
+        # the disk record. Never downgrade an invalid tag to an untagged hit.
+        tag, marker = marker, None
+        if s.startswith("kv-agent: restore"):
+            candidate = None
+            m = MARKER.fullmatch(s.rstrip("\r\n"))
+            marker = m.groups() if m and (m[1] == "0") == (m[2] == "warm") else False
+            continue
         if m := RESTORE.match(s):
             lat.append(float(m[4]))
             loaded += float(m[2])
-            candidate = (m[1], int(m[3]), float(m[4]), marker)
-            if marker and marker[1] == "warm":
+            candidate = None
+            if tag is False:
+                continue
+            if tag and tag[1] == "warm":
                 warm += 1
-            elif marker is None or marker[1] == "resume":
-                reads.setdefault(m[1], []).append((line_no, int(m[3]), marker, float(m[4])))
-            marker = None
+                continue
+            if tag is None or tag[1] == "start":
+                candidate = (m[1], int(m[3]), float(m[4]), tag)
+            if tag is None or tag[1] == "resume":
+                reads.setdefault(m[1], []).append((line_no, int(m[3]), tag, float(m[4])))
             continue
         if s.startswith("serve:") and not START.match(s):
             candidate = None
@@ -69,18 +97,21 @@ def collect(lines):
             if candidate and candidate[3] in (None, (m[1], "start")):
                 fork = FORK.match(m[2])
                 if (fork and fork[1] == candidate[0]) or m[2].startswith("its own history:"):
-                    pending[m[1]] = (*candidate[:3], bool(fork), int(m[3]), m[4])
                     if candidate[3] is None:
                         reads[candidate[0]].pop()
+                    common = COMMON.search(m[2])
+                    if ("common prefix" not in m[2] or
+                            common and m[2].count("common prefix") == 1 and int(m[3]) <= int(common[1])):
+                        pending[m[1]] = (*candidate[:3], bool(fork), int(m[3]), m[4])
             candidate = None
         if m := END.match(s):
             n, q, ms = int(m[3]), int(m[4]), float(m[6])
-            group = n.bit_length()
+            group = epoch, n.bit_length()
             prev = pending.pop(m[1], None)
             # A session has at most one flight. A resume has no second restart.
             begin = starts.pop(m[1], line_no)
-            output = re.search(r" (\d+) tokens in ", s)
-            slices = re.search(r"(\d+) slices, paused .*?resumes ([\d.]+) ms", s)
+            output = re.search(r" (\d{1,20}) tokens in ", s)
+            slices = re.search(rf"(\d{{1,20}}) slices, paused .*?resumes ({NUMBER}) ms", s)
             seen = reads.pop(m[2], [])
             matching = [
                 (tag, duration)
@@ -103,6 +134,8 @@ def collect(lines):
             if m[7] == "cancelled":
                 if prev and (prev[3] or prev[0] == m[2]):
                     cancelled += 1
+                continue
+            if not output or not int(output[1]) or q > n:
                 continue
             if not prev and n and m[5] == "cold" and not q and ms > 0:
                 rates.setdefault(group, []).append(ms / n)
@@ -162,8 +195,7 @@ def scan_window(log, limit):
                 if not raw:
                     break
                 if raw.endswith(b"\n"):
-                    if not skip:
-                        yield raw.decode(errors="replace")
+                    yield None if skip else raw.decode(errors="replace")
                     skip = False
                 else:
                     skip = True
@@ -204,11 +236,12 @@ def observe(log, spill_file, out):
     if spill_file:
         data["file_state"] = "unavailable"
         try:
-            st = Path(spill_file).lstat()
-            if stat.S_ISREG(st.st_mode):
+            path = Path(spill_file)
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode) and path.resolve(strict=True) == path.absolute():
                 data.update(file_state="observed", logical_bytes=st.st_size,
                             allocated_bytes=st.st_blocks * 512, nvme_verified=local_nvme(st.st_dev))
-        except OSError:
+        except (OSError, RuntimeError):
             pass
     publish(out, data)
     return data
