@@ -79,6 +79,9 @@ class Listeners(unittest.TestCase):
 
     def test_feedback_only_drain_then_release_and_uninstall(self):
         proc = self.start(*self.sink, "--drain-seconds", "6")
+        initial = json.loads(self.aggregate.read_bytes())
+        self.assertEqual((initial["state"], initial["pending"]), ("running", 0))
+        self.assertIsNone(initial["recall_pct"])
         self.send(self.request)
         self.assertEqual(json.loads(self.aggregate.read_bytes())["pending"], 1)
         self.assertIn("drain", self.call(self.tool, "uninstall", "--dry-run", fail=True)["error"])

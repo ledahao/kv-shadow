@@ -185,6 +185,9 @@ class Benefit(unittest.TestCase):
         del proof["consumed_ticket"]
         self.assertEqual(report(case)["arms"]["candidate"]["unresolved"], 1)
         proof.update(tokens=0, consumed_tokens=0, warm_offset=256)
+        with self.assertRaises(ValueError):
+            report(case)
+        proof["warm_offset"] = 224
         self.assertEqual(report(case)["arms"]["candidate"]["consumption_pct"], 0)
         del proof["warm_tokens"]
         with self.assertRaises(ValueError):
@@ -228,6 +231,28 @@ class Benefit(unittest.TestCase):
                 case[name]["requests"][0]["cached_tokens"] = 256
             with self.assertRaises(ValueError):
                 report(case)
+
+    def test_implicit_hit_cannot_include_final_token(self):
+        for fields in (dict(tokens=512), dict(tokens=480, warm_offset=32, warm_tokens=480)):
+            case = dict(three_arm_evidence(), source="isolated")
+            for name in ("candidate", "baseline"):
+                case[name]["requests"][0]["cached_tokens"] = 512
+            case["candidate"]["requests"][0]["prefetch"].update(fields)
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                report(case)
+
+    def test_receipt_only_layout_cannot_establish_paired_prefetch(self):
+        case = dict(three_arm_evidence(), source="isolated")
+        proof = case["candidate"]["requests"][0]["prefetch"]
+        proof.update(layout_id="7"*64, matched_tokens=480)
+        result = report(case)
+        self.assertEqual(result["arms"]["candidate"]["consumed"], 1)
+        comp = result["comparisons"]["demand_to_candidate"]
+        self.assertFalse(comp["prefetch_attributable"])
+        self.assertEqual(comp["cost_saving_pct"], 10)
+        for name in ("baseline", "candidate", "recompute"):
+            case[name]["layout_id"] = proof["layout_id"]
+        self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
 
     def test_shortened_tool_result_keeps_cost_without_credit(self):
         case = dict(three_arm_evidence(), source="isolated")

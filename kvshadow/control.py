@@ -75,6 +75,10 @@ def validated_prefix(keys, prior, now):
 def prediction_keys(event, size, count, prior, now, *, segmented=False):
     if "hashes_hex" not in event:
         keys = event["hashes"]
+        if type(keys) is LiteralTail:
+            # No sequence in this scope. There is no residency proof.
+            check(prior is None and len(keys)*size < count and keys.unique(None, 0))
+            return keys if segmented else keys[:]
         if isinstance(keys, Prefix):
             check(keys.sequence is prior and prior.fresh(now)
                   and 0 <= keys.count <= len(prior.hashes)
@@ -110,6 +114,14 @@ def prediction_keys(event, size, count, prior, now, *, segmented=False):
     if pos:
         return checked_tail(run, seen, pos//64, tail)
     return validated_prefix(tail, None, now)
+
+
+class ControlIndex(Index):
+    """Process-local keys compare the full identity without serializing it."""
+    namespace = staticmethod(Index.identity)
+
+    def __init__(self):
+        super().__init__(None, limit=65536, ttl=90)
 
 
 class Control:
@@ -156,7 +168,7 @@ class Control:
                 number(src.get(field, 0), 10**12)
         self.cost_gate = config.get("min_gain_ms", 5)
         number(self.cost_gate)
-        self.index = Index(None, limit=65536, ttl=90)
+        self.index = ControlIndex()
         self.syntax = OrderedDict()
         self.projections = OrderedDict()
         self.dispatch = dispatch and not restricted()
@@ -335,6 +347,8 @@ class Control:
         layout = self.layouts.get(name)
         if not layout:
             return self.entry(name, medium, scope, "lookup", keys)
+        if not self.index.counts:
+            return 0
         end = len(keys)*self.size
         end -= end % layout.alignment
         segments = {}
@@ -567,6 +581,9 @@ class Control:
         # Old senders bind the replica through the control stream. Never
         # ignore a contradictory engine identity on an explicit receipt.
         src = self.sources[ticket["backend"]]
+        if ticket["submitted"]:
+            channel = self.channels.get(ticket["backend"])
+            check(channel is not None and channel.bound())
         for field, expected in (("storage_generation", src.get("generation", self.generation)),
                                 ("epoch", src["epoch"]), ("layout_id", src.get("layout_id"))):
             if field in event:
@@ -673,14 +690,14 @@ class Control:
         return self.feedback(event)
 
 
-def stream(args, source):
+def stream(args, source, *, scanner=None):
     ctl = Control(read(args.config), args.dispatch, args.nexus_dir)
     try:
         while raw := source.readline(MAX_LINE):
             event = None
             try:
                 check(raw.endswith(b"\n"))
-                event = decode(raw, ctl.syntax)
+                event = decode(raw, ctl.syntax, scanner=scanner)
                 check(event is not None)
                 result = ctl.handle(event)
                 print(json.dumps(result, allow_nan=False), flush=True)

@@ -1,3 +1,5 @@
+import hashlib
+import json
 import unittest
 from unittest.mock import patch
 
@@ -6,6 +8,25 @@ from tools.bench_catalog import request
 
 
 class Catalog(unittest.TestCase):
+    def test_transient_identity_isolated_like_v1_persisted_namespace(self):
+        from kvshadow.control import ControlIndex
+        idx = ControlIndex()
+        row = dict(request(1), hashes=["a"])
+        fields = ("engine", "tenant", "model_digest", "tokenizer", "layout", "dtype",
+                  "adapter", "replica", "epoch", "group", "block_size", "ranks")
+        ids = [row[k] for k in fields]
+        self.assertEqual(Index.namespace(row), hashlib.sha256(json.dumps(ids).encode()).digest())
+        self.assertEqual(idx.namespace(row), tuple(ids))
+        idx.apply(dict(row, op="store"))
+        self.assertEqual(idx.apply(row), 16)
+        for field in fields:
+            value = row[field]
+            other = value + ("x" if isinstance(value, str) else 1)
+            with self.subTest(field=field):
+                self.assertEqual(idx.apply(dict(row, **{field: other})), 0)
+        idx.reload()
+        self.assertFalse(idx.counts)
+
     def test_clear_after_refresh_discards_run_and_query_proof(self):
         idx = Index(None)
         x = dict(request(8), hashes=["a", "b", "c"])
@@ -130,6 +151,7 @@ class Catalog(unittest.TestCase):
 
     def test_long(self):
         i = Index(":memory:")
+        self.addCleanup(i.db.close)
         x = request(8)
         for rank in range(8):
             self.assertEqual(i.apply(x), 0)
@@ -146,6 +168,7 @@ class Catalog(unittest.TestCase):
 
     def test_ttl(self):
         i = Index(":memory:", 2)
+        self.addCleanup(i.db.close)
         x = dict(request(2), hashes=["a", "b"])
         with patch("kvshadow.catalog.time.time", return_value=10000):
             i.apply(dict(x, op="store"))

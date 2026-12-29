@@ -201,8 +201,13 @@ class WireTests(unittest.TestCase):
                     self.unpack(raw)
 
     def test_no_cross_scope_or_nested_substitution(self):
-        for event in [dict(op="predict", scope="e"*64, hashes=self.keys),
-                      dict(op="predict", scope=self.scope, nested=dict(hashes=self.keys)),
+        raw = json.dumps(dict(op="predict", scope="e"*64, hashes=self.keys)).encode()
+        msg = decode(raw, self.index)
+        self.assertIsInstance(msg["hashes"], LiteralTail)
+        self.assertEqual(prediction_keys(msg, 8, 131073, None, self.now), self.keys)
+        with self.assertRaises(ValueError):
+            prediction_keys(msg, 8, 131073, self.seq, self.now)
+        for event in [dict(op="predict", scope=self.scope, nested=dict(hashes=self.keys)),
                       dict(op="store", scope=self.scope, hashes=self.keys),
                       dict(op="predict", scope=self.scope, tag='"hashes": ["', hashes=self.keys)]:
             raw = json.dumps(event).encode()

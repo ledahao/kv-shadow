@@ -387,6 +387,29 @@ class ControlTests(unittest.TestCase):
         self.assertFalse(other.pending())
         self.assertTrue(other.path.is_socket())
 
+    def test_engine_rebind_after_ready_invalidates_positive_and_negative_feedback(self):
+        inbox = Inbox(self.agent, "b"*64, 16 << 20, 4096)
+        self.addCleanup(inbox.close)
+        ctl = self.open(True)
+        self.assertTrue(ctl.handle(dict(self.query, tool_remaining_ms=1500))["submitted"])
+        key = self.query["key"]
+        inbox.sock.sendto(json.dumps([key, time.monotonic(), True]).encode(),
+                          str(ctl.channels["west"].path))
+        self.assertEqual(ctl.handle(self.stats)["ready"], 1)
+        inbox.close()
+        other = Inbox(self.agent, "b"*64, 16 << 20, 4096)
+        self.addCleanup(other.close)
+        for fields in (dict(consumed_ticket=key, consumed_tokens=480),
+                       dict(consumed_tokens=0), dict(prefix_anchor="0"*64, prefix_changed=True)):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                ctl.handle(dict(self.feedback, request_mono=time.monotonic(), **fields))
+        stats = ctl.handle(self.stats)
+        self.assertEqual(stats["pending"], 1)
+        self.assertIsNone(stats["consumption_pct"])
+        self.assertFalse(stats["backend_feedback"]["west"])
+        ctl.handle(dict(self.batch[-1], op="reset"))
+        self.assertEqual(ctl.handle(self.stats)["pending"], 0)
+
     def test_hint_channel_rejects_shared_ack_path_and_keeps_links(self):
         from kvshadow.hints import Channel
 

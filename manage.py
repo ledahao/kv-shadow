@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.13"
+VERSION = "1.3.14"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -53,7 +53,7 @@ def payload(base):
     files = [base / f for f in ENTRY]
     files.append(base / "kvshadow_hint/__init__.py")
     files.extend(base / "kvshadow" / (m + ".py") for m in MODULES)
-    files.extend(base / "kvshadow" / f for f in ("prefix.cc", "nvme/reader.c"))
+    files.extend(base / "kvshadow" / f for f in ("prefix.cc", "nvme/reader.c", "wire_scan.c"))
     files.extend(base / "examples" / f for f in ("synthetic.txt", "workspace.txt"))
     for p in sorted(files):
         require(p.is_file() and p.resolve() == p, f"invalid package file {p.name}")
@@ -266,14 +266,30 @@ def save_receipts(root, d, before, owner, files):
     check_receipts(root, d, before, owner)
     if files != before:
         with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as f:
+            stage = Path(f.name)
+            saved = os.fstat(f.fileno())
+
+            def owned(path):
+                current = path.lstat()
+                return (os.path.samestat(saved, current) and current.st_nlink == 1
+                        and current.st_ctime_ns == saved.st_ctime_ns and current.st_size == saved.st_size)
+
             try:
                 json.dump(dict(instance=d["identity"], files=files), f, sort_keys=True)
                 f.flush()
+                saved = os.fstat(f.fileno())
                 os.fsync(f.fileno())
                 check_receipts(root, d, before, owner)
-                os.replace(f.name, root / RECEIPTS)
+                require(owned(stage), "changed receipt staging file")
+                os.replace(stage, root / RECEIPTS)
+                stage = None
+                saved = os.fstat(f.fileno())
+                require(owned(root / RECEIPTS), "changed receipt publication")
             finally:
-                Path(f.name).unlink(missing_ok=True)
+                if stage is not None:
+                    with contextlib.suppress(FileNotFoundError):
+                        if owned(stage):
+                            stage.unlink()
 
 
 def check_state(root, d):
@@ -365,6 +381,7 @@ def config(args):
         require(not Path(spill).samefile(log), "spill file cannot be the input log")
     if restricted(hardware):
         require(args.native != "required", "native NVMe observation does not build tier libraries")
+        require(args.wire_scan != "required", "native NVMe observation skips optional compilation")
     ns = None
     if backend != "observe" or args.manifest or args.cpu_mib:
         from kvshadow.nvme.shadow_resources import namespace
@@ -400,6 +417,7 @@ def config(args):
                 "--vllm-root requires an absolute source root and native --vllm-python")
     return dict(port=args.port, log=log, interval=args.interval, systemd=args.systemd,
                 hardware=hardware, kv_policy=policy, spill_file=spill,
+                wire_scan="off" if restricted(hardware) else args.wire_scan,
                 asset=asset, native="off" if args.native == "auto" and backend != "arena" else args.native,
                 backend=backend, cache_root=cache_root, agent_dir=agent_dir,
                 vllm_sha256=args.vllm_sha256,
@@ -423,6 +441,28 @@ def reserve_check(parent, c, private):
         require(ram is not None and c["cpu_mib"] << 20 <= ram // 2,
                 "CPU staging exceeds half of available RAM or headroom unknown")
     return dict(free_bytes=space.free, minimum_free_bytes=need + floor, resources=budget)
+
+
+def build_scanner(stage, mode):
+    """Build the optional controller-only C11 scanner. No engine or crypto ABI."""
+    if mode == "off":
+        return []
+    target = stage / "kvshadow/wire_scan.so"
+    try:
+        from kvshadow.wire import load_scanner
+        require(sys.platform in ("linux", "darwin") and shutil.which("cc"), "C11 compiler missing")
+        shared = "-dynamiclib" if sys.platform == "darwin" else "-shared"
+        subprocess.run(["cc", "-std=c11", "-O3", "-fPIC", shared,
+                        "kvshadow/wire_scan.c", "-o", str(target)], cwd=stage,
+                       check=True, timeout=30, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        load_scanner(target)
+        return ["wire_scan"]
+    except (OSError, AttributeError, ValueError, subprocess.SubprocessError) as exc:
+        target.unlink(missing_ok=True)
+        if mode == "required":
+            raise ValueError("cannot build wire scanner, need Linux or macOS with C11 cc") from exc
+        return []
 
 
 def build(stage, mode):
@@ -663,6 +703,32 @@ def report_stamp(path):
     return output_stamp(path)
 
 
+@contextlib.contextmanager
+def poll_stage(run, reports):
+    stage = Path(tempfile.mkdtemp(prefix=".kv-poll-", dir=run))
+    fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        def check():
+            require(os.path.samestat(os.fstat(fd), stage.lstat()) and not stage.is_mount(),
+                    "changed sample staging directory")
+
+        try:
+            check()
+            yield stage, check
+        finally:
+            check()
+            # Never recursively delete unexpected files in the staging area.
+            for name in os.listdir(fd):
+                if name in reports:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid():
+                        os.unlink(name, dir_fd=fd)
+            check()
+            stage.rmdir()
+    finally:
+        os.close(fd)
+
+
 def sample(root, d):
     require(d.get("tracks_outputs") and d["version"] == VERSION,
             "use the matching installed version to sample")
@@ -703,12 +769,12 @@ def sample(root, d):
                 f"{name} changed during sample")
 
     try:
-        with tempfile.TemporaryDirectory(prefix=".kv-poll-", dir=run) as tmp:
-            stage = Path(tmp)
+        with poll_stage(run, reports) as (stage, check_stage):
             try:
                 result = collect_sample(root, d, stage)
             finally:
                 record_database()
+            check_stage()
             require({p.name for p in stage.iterdir()} == reports, "incomplete sample")
             for name in reports:
                 unchanged(name)
@@ -720,6 +786,7 @@ def sample(root, d):
                 require(made is not None, "missing staged report")
                 check_receipts(root, d, before, owner)
                 unchanged(name)
+                check_stage()
                 if name in files:
                     src.replace(dest)
                 else:
@@ -828,6 +895,7 @@ def install(root, args):
             from kvshadow.hardware import MARKER
             (stage / "kvshadow" / MARKER.name).write_text(c["hardware"] + "\n")
         native = build(stage, c["native"])
+        native.extend(build_scanner(stage, c["wire_scan"]))
         if c["disk_mib"]:
             tier(stage, root, c)
         elif c["generation"]:
@@ -1007,6 +1075,8 @@ def parser():
             sub.add_argument("--interval", type=int, default=120)
             sub.add_argument("--systemd", action="store_true", help="user observation timer")
             sub.add_argument("--native", choices=["auto", "off", "required"], default="auto")
+            sub.add_argument("--wire-scan", choices=["auto", "off", "required"], default="off",
+                             help="optional C11 JSON vector validation for control only")
             sub.add_argument("--manifest", type=Path, help="opt-in vLLM tier identity")
             sub.add_argument("--backend", choices=["auto", "observe", "cpu", "fs", "gds", "arena"],
                              default="auto")
@@ -1102,9 +1172,14 @@ def listener(args):
 def run_foreground(args):
     if args.action == "control":
         from kvshadow.control import stream
+        from kvshadow.hardware import restricted
         if args.nexus_dir is not None:
             external_directory(args.nexus_dir)
-        stream(args, sys.stdin.buffer)
+        scanner = None
+        if os.path.lexists(BASE / MARK) and "wire_scan" in metadata(BASE)["native"] and not restricted():
+            from kvshadow.wire import load_scanner
+            scanner = load_scanner(BASE / "kvshadow/wire_scan.so")
+        stream(args, sys.stdin.buffer, scanner=scanner)
     elif args.action in ("route", "agent-sink"):
         listener(args)
     elif args.action == "readback":

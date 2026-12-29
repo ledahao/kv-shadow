@@ -1,14 +1,18 @@
 """Standard 128K first-decision test matrix. Emits a single JSON report."""
+import argparse
 import json
 import platform
 import subprocess
 import sys
+from pathlib import Path
 
 
 CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    "empty_index": ["--profile", "mixed10", "--new-scope"],
+    "empty_index_hex": ["--profile", "mixed10", "--new-scope", "--compact"],
     "fork_array": ["--profile", "mixed10", "--batch", "128", "--fork"],
     "fork_hex": ["--profile", "mixed10", "--batch", "128", "--fork", "--compact"],
     "fork_minified": ["--profile", "mixed10", "--batch", "128", "--fork", "--minify", "--scope-last"],
@@ -29,28 +33,37 @@ CASES = {
 GATE_MS = 5
 
 
-def measure():
+def measure(wire_scan=None):
     rows = []
+    extra = ["--wire-scan", str(wire_scan.resolve(strict=True))] if wire_scan else []
     for trial in range(1, 4):
         for case, options in CASES.items():
-            out = subprocess.run([sys.executable, "-B", "-m", "bench.control", *options],
+            out = subprocess.run([sys.executable, "-B", "-m", "bench.control", *options, *extra],
                                  capture_output=True, check=True, text=True, timeout=120)
             result = json.loads(out.stdout)
             fresh = result["fresh"]
             timing = fresh["with_json_ms"]
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
                   and result["input_tokens"] == 131072 and timing["n"] == 100
+                  and result["wire_scan"] == bool(wire_scan)
+                  and result["new_scope"] == ("--new-scope" in options)
+                  and (not result["new_scope"] or result["metadata_rows"] == result["matched_tokens"] == 0)
+                  and (not wire_scan or not (result["new_scope"] or result["suffix_tokens"] >= 4096)
+                       or fresh["native_scans"] == 100)
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"],
                              matched_tokens=result["matched_tokens"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,
                 python=platform.python_version(), os=platform.system(), machine=platform.machine(),
-                samples_per_trial=100, warmup=5, rows=rows, passed=all(r["passed"] for r in rows))
+                wire_scan=bool(wire_scan), samples_per_trial=100, warmup=5, rows=rows,
+                passed=all(r["passed"] for r in rows))
 
 
 if __name__ == "__main__":
-    report = measure()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wire-scan", type=Path, help="trusted locally built wire_scan.so")
+    report = measure(parser.parse_args().wire_scan)
     print(json.dumps(report, indent=2, allow_nan=False))
     if not report["passed"]:
         raise SystemExit(1)

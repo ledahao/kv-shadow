@@ -55,7 +55,7 @@ def receipt(arm, row, evidence, success, cached, request, end):
     # A tool result can replace the original prefix with a shorter prompt.
     # Its predicted interval belongs to the earlier control request, never
     # to the engine's consumed slice. Keep the window and bill that work.
-    limit = 131072 if changed else row["input_tokens"]
+    limit = 131072 if changed else min(131072, row["input_tokens"] - 1)
     layout = evidence.get("layout_id")
     if "layout_id" in evidence:
         validate(digest(layout))
@@ -67,14 +67,14 @@ def receipt(arm, row, evidence, success, cached, request, end):
     validate(pending is None or type(pending) is bool)
     validate(pending is not True or ready is not None)
     tokens = evidence.get("tokens")
-    validate(tokens is None or (type(tokens) is int and 0 <= tokens <= row["input_tokens"]))
+    validate(tokens is None or (type(tokens) is int and 0 <= tokens <= limit))
     if changed:
         validate(tokens in (None, 0))
     matched = evidence.get("matched_tokens")
     if "matched_tokens" in evidence:
         # Optional echo of the control decision. The engine still needs
         # the final token, and a warm slice fits inside the predicted hit.
-        validate(type(matched) is int and 0 < matched <= limit and (changed or matched < limit)
+        validate(type(matched) is int and 0 < matched <= limit
                  and (tokens is None or tokens <= matched))
     if "consumed_tokens" in evidence:
         validate(type(evidence["consumed_tokens"]) is type(tokens)
@@ -131,6 +131,7 @@ def measure(arm, data, currency, slo, tickets):
     prompts = outputs = consumed = dispatched = resolved = 0
     earliest_start = 0
     known = reused = covered = 0
+    receipt_layout = arm.get("layout_id")
     for row in series:
         key = row["pair"]
         validate(digest(key) and key not in indexed and digest(row["input_digest"]))
@@ -173,6 +174,9 @@ def measure(arm, data, currency, slo, tickets):
             tickets.add(evidence["ticket"])
             dispatched += 1
             used, known_result = receipt(arm, row, evidence, success, cached, request, seconds * 1000)
+            if "layout_id" in evidence:
+                validate(receipt_layout is None or evidence["layout_id"] == receipt_layout)
+                receipt_layout = evidence["layout_id"]
             consumed += used
             resolved += known_result
         # A serial arm must accommodate uninstrumented requests before,
@@ -295,4 +299,6 @@ def comparison(control, variant, a, b, left, right, paired, source):
                 if priced else None,
                 prefetch_attributable=paired and a["mode"] == "demand" and b["mode"] == "prefetch"
                 and b["consumed"] == b["requests"] and source != "synthetic"
+                and ("layout_id" in variant or all("layout_id" not in r["prefetch"]
+                                                    for r in right.values()))
                 and all(left[k].get("cached_tokens") == right[k]["cached_tokens"] for k in left))

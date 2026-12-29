@@ -108,6 +108,30 @@ class Agent(unittest.TestCase):
                 with Writer(root):
                     pass
 
+    def test_drain_during_validation_does_not_start_tokenization(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                validate = sink.forecast.validate_event
+
+                def stop(event):
+                    validate(event)
+                    sink.drain_at = time.monotonic()
+
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(sink.server_address)
+                    event = dict(ticket="x"*32, scope="a"*64, model="m", count=3,
+                                 request=dict(model="m"))
+                    client.sendall(json.dumps(event).encode()+b"\n")
+                    with patch.object(sink.forecast, "validate_event", side_effect=stop), \
+                            patch("kvshadow.agent_sink.tokenize") as tokenize:
+                        sink.handle_request()
+                        tokenize.assert_not_called()
+                self.assertEqual(sink.forecast.stats["rejected_during_drain"], 1)
+                self.assertFalse(sink.forecast.pending)
+
     def test_tokenizer_response_after_detach_cannot_issue_ticket(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

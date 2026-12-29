@@ -168,6 +168,7 @@ class OffloadingSpecFactory:
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
+                      "SECONDARY_GROUP_ONLY",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "RAM_ONLY", "SHARED_SPEC",
                       "SHARED_PROCESS", "WRONG_ROOT", "LINKED_FILE", "SHORT_FILE", "VERSION_DRIFT"):
@@ -319,10 +320,14 @@ class Manager(ParentManager):
         self.secondary_tiers = [self.hook]
         self.primary_tier = self
         self.landing = set()
+        self.retried = set()
         self.view = None
     def lookup(self, key, req):
         if os.getenv("KV_TEST_POST_MISS") and req.req_id == "after-miss": return L.MISS
         if os.getenv("KV_TEST_GROUP_ONLY") and self.view is not None and key[-1] == 2:
+            return L.HIT
+        if (os.getenv("KV_TEST_SECONDARY_GROUP_ONLY") and self.view is not None
+                and req.req_id.startswith("kvshadow-") and key[-1] == 2):
             return L.HIT
         if req.req_id == "kvshadow-"+"d"*64 and key[-1] == 0:
             if os.getenv("KV_TEST_EARLY_MISS"): return L.MISS
@@ -333,6 +338,9 @@ class Manager(ParentManager):
             return L.HIT
         if key not in self.spec.keys: return L.MISS
         if self.view is not None: return L.HIT
+        if req.req_id.startswith("kvshadow-") and key not in self.retried:
+            self.retried.add(key)
+            return L.RETRY
         return L.MISS if req.req_id == "before" else L.HIT_PENDING
     def prepare_load(self, keys, req):
         if os.getenv("KV_TEST_BAD_SLOT"): return NS(chunk_ids=[i+.5 for i in range(len(keys))])

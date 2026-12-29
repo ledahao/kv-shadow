@@ -24,6 +24,22 @@ SCOPE = re.compile(rb'"scope"[ \t\r\n]*:[ \t\r\n]*"([a-f0-9]{64})"')
 VECTOR = re.compile(rb'"(hashes_hex|hashes)"[ \t\r\n]*:[ \t\r\n]*(\[[ \t\r\n]*)?"')
 
 
+def load_scanner(path):
+    """Load only an explicitly selected, locally built scanner."""
+    import ctypes
+    scan = ctypes.CDLL(str(path)).kv_wire_scan_v1
+    scan.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t,
+                     ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t)
+    scan.restype = ctypes.c_int
+    for sep in FORMATS:
+        width = 64 + len(sep)
+        for second, expected in ((b"f"*64, 1), (b"a"*64, 0), (b"X"*64, -1)):
+            raw = b"!" + b"a"*64 + sep + second + b"!"
+            if any(scan(raw, len(raw), 1, len(raw)-1, width, n) != expected for n in (0, 1)):
+                raise ValueError("incompatible wire scanner")
+    return scan
+
+
 @dataclass
 class Sequence:
     stamp: int
@@ -131,22 +147,28 @@ class LiteralTail:
     start: int
     length: int
     sep: bytes
+    scanned: bool
 
-    def __init__(self, raw, start, stop, sep, first):
+    def __init__(self, raw, start, stop, sep, count, scanner=None):
         # The first hash in an array has no leading delimiter. Every
         # subsequent hash, including the first one on a new page, does.
         width = 64 + len(sep)
-        begin = start if first else start + len(sep)
+        begin = start if not count else start + len(sep)
         length, rem = divmod(stop-begin+len(sep), width)
         if rem or not 0 < length <= MAX_HASHES:
             raise ValueError("invalid literal length")
-        template = (b"0"*64 + sep) * PAGE
-        if raw[start:begin] != (b"" if first else sep):
+        if raw[start:begin] != (b"" if not count else sep):
             raise ValueError("invalid separator")
-        for pos in range(begin, stop, len(template)):
-            page = raw[pos:min(pos+len(template), stop)]
-            if page.translate(HEX_TABLE) != template[:len(page)]:
-                raise ValueError("not a canonical tail")
+        # Check every literal, including duplicates across the split.
+        first = begin - count*width
+        scanned = scanner is not None and scanner(raw, len(raw), first, stop, width, count) == 1
+        if not scanned:
+            template = (b"0"*64 + sep) * PAGE
+            for pos in range(begin, stop, len(template)):
+                page = raw[pos:min(pos+len(template), stop)]
+                if page.translate(HEX_TABLE) != template[:len(page)]:
+                    raise ValueError("not a canonical tail")
+        object.__setattr__(self, "scanned", scanned)
         object.__setattr__(self, "raw", raw)
         object.__setattr__(self, "start", begin)
         object.__setattr__(self, "length", length)
@@ -166,13 +188,13 @@ class LiteralTail:
         return self.raw[pos:pos+64].decode("ascii")
 
     def unique(self, sequence, count):
-        if self.length*4 >= count and self._distinct_starts(sequence, count):
+        if self.scanned or self.length*4 >= count and self._distinct_starts(sequence, count):
             return True
         # Resolve any ambiguity exactly. The old, discarded part of the
         # branch can reappear, so compare only with the retained prefix.
         distinct = set(self)
         return len(distinct) == self.length and (
-            sequence.seen.isdisjoint(distinct) or distinct.isdisjoint(sequence.hashes[:count]))
+            not count or sequence.seen.isdisjoint(distinct) or distinct.isdisjoint(sequence.hashes[:count]))
 
     def _distinct_starts(self, sequence, count):
         distinct = {self.raw[self.start:self.start+12]}
@@ -192,7 +214,7 @@ class LiteralTail:
         return True
 
 
-def canonical_tail(raw, end, width, count):
+def canonical_tail(raw, end, width, count, scanner):
     """Recognize only canonical JSON arrays or a packed string of 64-digit hashes.
 
     A translation per page checks every digit, quote and separator. Escapes,
@@ -207,22 +229,22 @@ def canonical_tail(raw, end, width, count):
     else:
         stop = raw.find(b']', end) - 1
         sep = b'", "' if width == 68 else b'","'
-    if stop < end + PAGE*width or raw[stop:stop+1] != b'"':
+    if stop < end or raw[stop:stop+1] != b'"':
         return None
     length, rem = divmod(stop-end + (0 if count else len(sep)), width)
-    if rem or length + count > MAX_HASHES:
+    if rem or length + count > MAX_HASHES or length < (PAGE//2 if scanner is not None else PAGE):
         return None
     try:
-        return stop, LiteralTail(raw, end, stop, sep, not count)
+        return stop, LiteralTail(raw, end, stop, sep, count, scanner)
     except ValueError:
         return None
 
 
-def decode(raw, sequences):
+def decode(raw, sequences, *, scanner=None):
     """Decode a UTF-8 JSON line, reusing canonical syntax if possible."""
     if len(raw) > MAX_LINE:
         raise ValueError("oversize JSON record")
-    if not isinstance(raw, bytes) or len(raw) < PAGE*64 or not sequences:
+    if not isinstance(raw, bytes) or len(raw) < PAGE*64:
         return parse(raw)
     # JSON objects are unordered. Probe either side of the long vector,
     # then recheck scope and shape against the decoded object.
@@ -233,7 +255,7 @@ def decode(raw, sequences):
         return parse(raw)
     scope = binding[1].decode("ascii")
     prior = sequences.get(scope)
-    if not prior or not prior.fresh(int(time.time()*1000)):
+    if prior and not prior.fresh(int(time.time()*1000)):
         return parse(raw)
     field = VECTOR.search(header)
     if not field or (field[1] == b"hashes") != bool(field[2]):
@@ -247,11 +269,15 @@ def decode(raw, sequences):
     begin = field.end()
     # Array separators do not depend on whitespace around object colons.
     # Probe the first delimiter, then check every byte of every reused page.
-    packed, width = prior.vector(name, raw.startswith(b'", "', begin+64))
+    spaced = raw.startswith(b'", "', begin+64)
+    if prior:
+        packed, width = prior.vector(name, spaced)
+    else:
+        packed, width = b"", 64 if name == "hashes_hex" else 68 if spaced else 67
     view = memoryview(packed)
     count = 0
     # Compare all bytes, including quotes and delimiters, in bounded pages.
-    while count < len(prior.hashes):
+    while prior and count < len(prior.hashes):
         stop = min(count+PAGE, len(prior.hashes))
         lo = count*width - (width-64 if count else 0)
         hi = stop*width - (width-64)
@@ -273,8 +299,9 @@ def decode(raw, sequences):
     if count and name == "hashes" and raw[end:end+1] != b'"':
         return parse(raw)
     literal_tail = None
-    if len(raw)-end >= PAGE*width:
-        literals = canonical_tail(raw, end, width, count)
+    minimum = PAGE//2 if scanner is not None else PAGE
+    if len(raw)-end >= minimum*width - (width-64):
+        literals = canonical_tail(raw, end, width, count, scanner)
         if literals is not None:
             end, literal_tail = literals
     if not count and literal_tail is None:
@@ -304,5 +331,5 @@ def decode(raw, sequences):
             tail = [suffix[i:i+64] for i in range(0, len(suffix), 64)]
     if len(tail)+count > MAX_HASHES:
         raise ValueError("too many hashes")
-    event["hashes"] = Prefix(prior, count, tail)
+    event["hashes"] = Prefix(prior, count, tail) if prior else tail
     return event

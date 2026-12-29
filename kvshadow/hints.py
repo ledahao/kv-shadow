@@ -71,18 +71,24 @@ class Channel:
         except OSError:
             return False
 
+    def bound(self):
+        """A ready acknowledgement does not outlive its endpoint pair."""
+        try:
+            return (self.peer is not None and self.sock.fileno() >= 0
+                    and self.same_socket(self.identity, self.path.lstat())
+                    and self.same_socket(self.peer, (self.path.parent / "prefetch.sock").lstat()))
+        except OSError:
+            return False
+
     def receipts(self):
         for _ in range(32):
             try:
                 data, address = self.sock.recvfrom(257)
             except BlockingIOError:
                 return
-            if (self.peer is not None and len(data) <= 256
-                    and address == str(self.path.parent / "prefetch.sock")):
+            if (len(data) <= 256 and address == str(self.path.parent / "prefetch.sock")
+                    and self.bound()):
                 try:
-                    if (not self.same_socket(self.identity, self.path.lstat())
-                            or not self.same_socket(self.peer, Path(address).lstat())):
-                        continue
                     ack = parse(data)
                 except (ValueError, RecursionError, OSError):
                     continue

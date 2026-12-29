@@ -175,9 +175,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         # that always returns slots 0..N-1 independently of the key.
         for group in reversed(range(len(keys))):
             probe(False, group)
-        # Confirm primary residency is keyed by the prefix as well as the
-        # group. The secondary negative probe below visits only its last
-        # group with a changed prefix and cannot establish this for the rest.
+        # Confirm primary residency is keyed by the prefix as well as the group.
         absent = [make_offload_key(bytes.fromhex("f"*64), gid) for gid, _ in chunks]
         check(len(set(absent)) == len(keys) and set(absent).isdisjoint(keys),
               "aliased absent prefix")
@@ -188,23 +186,29 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
                 check(primary.lookup(key, req) == LookupResult.MISS, "false primary prefix hit")
         finally:
             primary.on_request_finished(req)
-        # Four resident groups cannot compensate for a missing fifth group.
-        time.sleep(.26)
-        missing = dict(message, chunks=chunks[:-1] + [[chunks[-1][0], "f"*64]])
-        deadline = time.monotonic()+2
-        check(client.submit(profile["generation"], "d"*64, missing, deadline), "miss submit failed")
-        while time.monotonic() < deadline:
-            advance()
-            check(not list(client.receipts()), "false positive on missing key")
-            if hook.inbox.stats["miss"]:
-                break
-            time.sleep(.002)
-        else:
-            raise TimeoutError("miss not observed")
-        check(hook.inbox.hits_before_miss == len(keys) - 1, "unexpected negative probe boundary")
-        # A failed promotion must not discard or overwrite resident siblings.
-        probe(False, after_miss=True)
-        check(hook.inbox.stats["accepted"] == 2 and hook.inbox.stats["miss"] == 1
+        # Independently substitute each prefix on the secondary lookup
+        # path. A valid primary MISS alone cannot exclude a false file hit.
+        for attempt, group in enumerate(reversed(range(len(keys))), 1):
+            time.sleep(.26)  # honour the normal Inbox admission interval
+            altered = chunks.copy()
+            altered[group] = [chunks[group][0], "f"*64]
+            missing = dict(message, chunks=altered)
+            deadline = time.monotonic()+2
+            negative = "d"*64 if attempt == 1 else f"{attempt:064x}"
+            check(client.submit(profile["generation"], negative, missing, deadline), "miss submit failed")
+            while time.monotonic() < deadline:
+                advance()
+                check(not list(client.receipts()), "false positive on missing key")
+                if hook.inbox.stats["miss"] == attempt:
+                    break
+                time.sleep(.002)
+            else:
+                raise TimeoutError("miss not observed")
+            check(hook.inbox.hits_before_miss == group and not hook.inbox.claimed,
+                  "unexpected negative probe boundary or promotion")
+            # A failed promotion must not discard or overwrite resident siblings.
+            probe(False, after_miss=True)
+        check(hook.inbox.stats["accepted"] == 1 + len(keys) and hook.inbox.stats["miss"] == len(keys)
               and hook.inbox.stats["ready"] == 1 and hook.inbox.active is None
               and not hook.inbox.completed and not hook.has_pending_work()
               and not manager.has_pending_work(), "pending native work")

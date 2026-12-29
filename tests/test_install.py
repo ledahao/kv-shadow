@@ -71,11 +71,26 @@ class Lifecycle(unittest.TestCase):
                     self.assertIn("native NVMe only", error)
                     self.assertEqual(list(self.home.iterdir()), [])
         self.call("install", "--hardware", "gb10", "--native", "required", fail=True)
+        for flags in ((), ("--dry-run",)):
+            self.call("install", "--hardware", "gb10", "--wire-scan", "required", *flags, fail=True)
+        installed = self.call("install", "--hardware", "gb10", "--wire-scan", "auto")
+        self.assertEqual(installed["native"], [])
+        self.assertFalse((self.root / "kvshadow/wire_scan.so").exists())
+        self.call("uninstall", installed=True)
         manifest = self.home / "tier"
         manifest.write_text(json.dumps(dict(json.loads(TIER.read_text()), hardware_profile="4xGB10")))
         result = self.call("install", "--dry-run", "--manifest", manifest, *opts[2:], fail=True)
         self.assertIn("native NVMe only", result["error"])
         self.assertEqual(list(self.home.iterdir()), [manifest])
+
+    def test_wire_scan_compiler_missing(self):
+        import manage
+
+        with patch.object(manage.shutil, "which", return_value=None):
+            self.assertEqual(manage.build_scanner(self.home, "auto"), [])
+            with self.assertRaisesRegex(ValueError, "C11"):
+                manage.build_scanner(self.home, "required")
+        self.assertFalse(list(self.home.iterdir()))
 
     def test_native_protection_and_metering(self):
         for backend in ("fs", "gds", "cpu", "arena"):
@@ -331,6 +346,20 @@ else:
         mark.write_bytes(original)
         self.call("uninstall")
 
+    def test_absent_default_instance_without_python_has_canonical_nexus_reply(self):
+        home = self.home / 'quote" and \\ path'
+        home.mkdir()
+        for program in ("dirname", "sed"):
+            (self.home / program).symlink_to(shutil.which(program))
+        self.env["HOME"] = str(home)
+        for cmd in (("status",), ("uninstall",), ("unstall",), ("uninstall", "--dry-run"),
+                    ("unstall", "--dry-run")):
+            with self.subTest(cmd=cmd):
+                expected = self.call(*cmd)
+                with patch.dict(self.env, PATH=str(self.home), KV_SHADOW_PYTHON=""):
+                    self.assertEqual(self.call(*cmd), expected)
+        self.assertFalse(list(home.iterdir()))
+
     def test_interpreter_probe_rejects_noop_and_falls_back_offline(self):
         stub = self.home / "python-stub"
         stub.write_text("#!/bin/sh\necho unavailable\nexit 0\n")
@@ -503,6 +532,55 @@ else:
         self.assertFalse(list(run.glob(".kv-poll-*")))
         self.call("unstall")
 
+    def test_swapped_receipt_staging_file_is_neither_published_nor_removed(self):
+        import manage
+
+        self.call("install", "--native", "off", "--log", LOG)
+        d = manage.metadata(self.root)
+        original = self.root / manage.RECEIPTS
+        owner = manage.identity(original)
+        notes = []
+
+        def replace(fd):
+            staged = next(p for p in self.root.iterdir() if os.path.samestat(p.lstat(), os.fstat(fd)))
+            staged.unlink()
+            staged.write_text("operator")
+            notes.append(staged)
+
+        with patch.object(manage.os, "fsync", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "changed receipt staging"):
+                manage.save_receipts(self.root, d, {}, owner, {"shadow.db": [1, 2, 3, 4, 5]})
+        self.assertEqual(manage.identity(original), owner)
+        self.assertEqual(manage.read_receipts(self.root, d), {})
+        self.assertEqual(notes[0].read_text(), "operator")
+        self.call("uninstall", fail=True)
+        notes[0].unlink()
+        self.call("uninstall")
+
+    def test_replaced_poll_directory_is_not_published_or_recursively_deleted(self):
+        import manage
+
+        self.call("install", "--native", "off", "--log", LOG)
+        d = manage.metadata(self.root)
+        replacement = []
+
+        def swap(root, data, stage):
+            stage.rename(self.home / "original")
+            stage.mkdir()
+            replacement.append(stage)
+            for name in manage.output_names(data["config"]) - {"shadow.db"}:
+                (stage / name).write_text("operator")
+            return {}
+
+        with patch.object(manage, "collect_sample", side_effect=swap):
+            with self.assertRaisesRegex(ValueError, "changed sample staging"):
+                manage.sample(self.root, d)
+        self.assertFalse((self.root / "run/summary.md").exists())
+        self.call("uninstall", fail=True)
+        self.assertEqual((replacement[0] / "summary.md").read_text(), "operator")
+        replacement[0].rename(self.home / "operator")
+        self.call("uninstall")
+
     def test_replaced_receipts_stop_publication_even_with_identical_contents(self):
         import manage
 
@@ -597,7 +675,7 @@ else:
         for rel in ("kvshadow/nvme/plugin.py", "kvshadow/hardware.py",
                     "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
                     "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md",
-                    "kvshadow/engine.py", "kvshadow/readback.py",
+                    "kvshadow/engine.py", "kvshadow/readback.py", "kvshadow/wire_scan.c",
                     "bench/acceptance.py", "bench/control.py"):
             with self.subTest(rel=rel):
                 f = folder / rel
@@ -704,6 +782,7 @@ else:
                      ("uninstall", "--prefix", str(self.root), "--prefix", str(self.home)),
                      ("install", "--hardware", "gb10", "--hardware", "auto"),
                      ("install", "--backend", "cpu", "--backend=observe"),
+                     ("install", "--wire-scan=auto", "--wire-scan", "required"),
                      ("install", "--port", "9000", "--port=9002"),
                      ("install", "--cpu-mib=512", "--cpu-mib", "0"),
                      ("install", "--cache-root", "private-value", "--cache-root", str(self.home)),

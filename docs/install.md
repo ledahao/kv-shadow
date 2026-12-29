@@ -1,15 +1,15 @@
-# KV Shadow 1.3.13 安装与卸载
+# KV Shadow 1.3.14 安装与卸载
 
 从发布包或项目根目录执行。安装和卸载均由部署者发起，不需要管理员权限。每个实例占用一个新的私有目录，默认是 `$HOME/.kv-shadow`。不同模型或租户使用不同目录。请使用运行该实例的同一个用户操作。
 
 ## 快速开始
 
-发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.3.13.tar.gz.sha256`。
+发布包先用可信渠道提供的 SHA-256 核验。Linux 可以用以下命令，macOS 将第一行替换为 `shasum -a 256 -c kv-shadow-1.3.14.tar.gz.sha256`。
 
 ```sh
-sha256sum -c kv-shadow-1.3.13.tar.gz.sha256
-tar -xzf kv-shadow-1.3.13.tar.gz
-cd kv-shadow-1.3.13
+sha256sum -c kv-shadow-1.3.14.tar.gz.sha256
+tar -xzf kv-shadow-1.3.14.tar.gz
+cd kv-shadow-1.3.14
 ./kv-shadow install --dry-run
 ./install.sh
 "$HOME/.kv-shadow/kv-shadow" doctor
@@ -27,7 +27,7 @@ DGX Spark 和其他 GB10 设备使用 `native_nvme_only`。此处的零内存预
 
 - 在目标机执行时，默认检查设备树、DMI 和 `nvidia-smi` 返回的全部 GPU 名称。安装器也接受 `--hardware gb10`、环境变量 `KV_SHADOW_HARDWARE=gb10`、资产文件的 `hardware_profile` 或身份文件的 `hardware_profile`、`hardware`。任一来源命中即限制。设备隐藏或异地准备时显式指定 GB10。无法识别 GPU 的 Linux ARM64 节点标记为 `unknown_arm64`，同样只读。
 - 预演检查 `config.kv_policy`，安装、`doctor` 和 `status` 检查顶层 `kv_policy`。要求 `native_nvme_only`、`cpu_mib=0`、`disk_mib=0`，安装后 `connector=null`。两项为 KV Shadow 额外预算，和引擎原有的容量分开。实例保留限制标记。运行时禁止本包的 RAM LRU、异步写回队列、第二写入器和主动预热。
-- 禁用 `--manifest`、非零 `--cpu-mib`、非零 `--disk-mib`、`--vllm-python` 及 `--native required`，跳过可选编译。当前 vLLM 二级插件依赖 CPU 暂存，在 GB10 不生成挂载配置。已有引擎配置和老版本实例不因本包改变，不能把其他节点的 `kv-transfer.json` 移到 GB10 使用。
+- 禁用 `--manifest`、非零 `--cpu-mib`、非零 `--disk-mib`、`--vllm-python`、`--native required` 及 `--wire-scan required`，跳过可选编译。当前 vLLM 二级插件依赖 CPU 暂存，在 GB10 不生成挂载配置。已有引擎配置和老版本实例不因本包改变，不能把其他节点的 `kv-transfer.json` 移到 GB10 使用。
 
 使用目标机上已有的 Rank 0 日志。可选参数 `--spill-file` 只对指定的同 Rank 原生文件读取文件系统元数据，路径由部署者确认。不要将 spill 文件传给 `--log`。
 
@@ -134,8 +134,11 @@ cat "$HOME/kv-spark/run/summary.md"
 - 1.3.8 修复了相对 TMPDIR 在进入解包目录后指向错误位置的问题。下载、校验、解包和退出清理使用同一绝对路径，失败时保留用户提供的归档。断网预演仍需一个可用的本机解释器或校验通过的私有运行时。
 - 无可用解释器时，通过 curl 或 wget 获取 Astral Python Build Standalone 3.12.13，先校验内置 SHA-256 再用 tar 解包。摘要按 uv 0.11.7 元数据固定。下载渠道为 releases.astral.sh 和 GitHub 官方发行页。支持 Linux glibc 与 macOS 的 x86_64、arm64。需要 sha256sum 或 shasum。临时目录和目标文件系统应允许执行。不会执行远程安装脚本或调用系统包管理器。
 - 断网可设置 `KV_SHADOW_OFFLINE=1`。有合适 Python 时无需下载。也可给 `KV_SHADOW_RUNTIME_ARCHIVE` 设置对应平台的绝对归档路径，安装时强制使用此私有解释器。文件名为 `cpython-3.12.13+20260414-<target>-install_only_stripped.tar.gz`，target 取 `x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`、`x86_64-apple-darwin` 或 `aarch64-apple-darwin`。归档也可按该名称放到解压包的启动脚本旁。校验失败终止安装。
-- `--native` 只控制可选本地编译。默认 `--native auto` 仅在 Linux 的 arena 模式尝试使用 C++17、C11 编译器和 libcrypto.so.3 构建前缀索引与读取器。缺少可选依赖时自动使用 Python 实现，返回 native 数组列出实际构建项。可选 `--native off` 或 `--native required`，后者要求两项均成功。安装器不会接管系统编译工具链。原生校验以目标机器实际加载和存储自检为准。
+- 1.3.14 提供可选的 `--wire-scan off|auto|required`，默认 off。用于独显节点的 `control` 进程。在 Linux 或 macOS 本机使用 C11 的 `cc` 编译，不下载二进制、无需 vLLM 或 GPU 库。auto 在工具缺失或自检失败时使用纯 Python，required 失败则放弃本次安装。预演不编译。成功后 `doctor` 和 `status` 的 `native` 数组包含 `wire_scan`，程序和本地库均进入安装清单。GB10 及无法识别的 Linux ARM64 会将 auto 转为 off 并拒绝 required。配置变更请另用新目录。详见[128K 测量步骤](control.md#128k-首次决策)。
+- `--native` 只控制分层缓存的可选本地编译。默认 `--native auto` 仅在 Linux 的 arena 模式尝试使用 C++17、C11 编译器和 libcrypto.so.3 构建前缀索引与读取器。缺少可选依赖时自动使用 Python 实现，返回 native 数组列出实际构建项。可选 `--native off` 或 `--native required`，后者要求两项均成功。安装器不会接管系统编译工具链。原生校验以目标机器实际加载和存储自检为准。
 - `--dry-run` 检查参数、资源和已有目录，不写入目标、不编译、不分配缓存、不启动服务。若系统缺少 Python，入口仍可能在临时目录准备解释器。严格断网环境请提前设置离线选项。
+
+1.3.14 在发布采样报告及清理临时目录前核对目录身份，不再递归清理被替换的采样目录。输出归属清单写盘后会检查临时文件身份、链接数、变更时间与长度，遇到替换则停止并保留替代文件。异常退出时如发现外来文件或私有临时目录，请先移到安装目录外核对和备份，再重新采样或卸载。仍要求同一可信用户独占安装目录。
 
 ## 卸载与回退
 
@@ -168,7 +171,7 @@ cat "$HOME/kv-spark/run/summary.md"
 
 1.3.5 拒绝含重复字段、非有限数的安装清单和输出归属记录。文件损坏时采样和卸载会停止，先保留原目录并核对备份。
 
-1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.3.13，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
+1.0.0 按输出文件名判断归属，可能覆盖或删除手动放入 `run/` 的同名报告。尚未部署时应使用 1.3.14，已有 1.0.0 实例请先将手工文件和需要留存的结果移出安装目录，使用对应版本自带命令管理。新版不会认领旧实例遗留的报告。
 
 1.0.1 每次采集后原子更新 `.kv-shadow-outputs.json`，记录本实例生成的报告身份、时间戳、大小和 SHA-256。SQLite 采样库只记录文件身份、大小和时间戳，避免每次扫描全库。采集和卸载前会拒绝未经登记的同名文件、已编辑或被替换的报告，临时文件也不能冒充输出。请把需要保留的编辑稿移出该目录，再执行 `sample` 重建报告。回读期间不可修改或替换安装目录内容。突然中断导致记录未更新时，先备份并检查冲突文件。
 
@@ -191,6 +194,8 @@ SQLite 库就地增量更新，不逐次复制或计算全库摘要。数据库�
 卸载器先核对目录身份、清单、文件摘要、外来文件、别名和活动写锁。只移除安装器管理的运行时、程序、配置、采集文件、缓存文件、专属定时单元以及自己创建且仍为空的单元目录。不会删除安装包、外部业务日志、原始模型、旧部署、系统 Python 或他人的定时器。主机 journal 由操作系统保留。磁盘删除为文件系统释放，不含介质擦除。发现外部文件、文件损坏、挂载冲突或仍有读写者时会拒绝清理，请先恢复清单或移走非托管内容。强制断电或 SIGKILL 等异常中止可能留下暂存目录，检查归属后单独处理。
 
 ## Nexus 自动化调用约定
+
+1.3.14 统一了卸载后的返回格式。默认实例已不存在且系统没有 Python 时，发行目录下的 `status`、`uninstall`、`unstall` 和两种卸载预演仍返回解析后的绝对 `prefix`、`installed=false` 及 `changed=false`，不下载解释器。这条路径只用于默认目录，需可用的 POSIX sh、dirname、sed 和不含控制字符的绝对 HOME。显式指定其他目录时仍执行完整路径检查。
 
 1.3.4 要求使用完整长参数名。`--prefix`、`--hardware`、`--asset` 和 `--manifest` 不可重复。资产文件、身份清单、提示配置和控制面配置各限 256 KiB，拒绝重复 JSON 字段及非有限数。这样可避免同名硬件字段掩盖 GB10 限制。并行配置中的 tp、pp 和 dp 必须用整数。
 

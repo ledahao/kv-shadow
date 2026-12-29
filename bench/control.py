@@ -11,7 +11,7 @@ from examples.demo import events
 from kvshadow.control import Control
 from kvshadow.layout import Layout
 from kvshadow.metrics import summarize
-from kvshadow.wire import Prefix, decode
+from kvshadow.wire import LiteralTail, Prefix, decode, load_scanner
 
 
 def main():
@@ -24,6 +24,8 @@ def main():
                        help="vary object and array spacing independently")
     parser.add_argument("--scope-last", action="store_true", help="place scope after vector")
     parser.add_argument("--reference", action="store_true", help="standard JSON with ordinary lookup")
+    parser.add_argument("--wire-scan", type=Path, help="trusted locally built wire_scan.so")
+    parser.add_argument("--new-scope", action="store_true", help="unseen scope on every request")
     parser.add_argument("--gate-ms", type=float, help="fail unless fresh P95 including JSON is below this")
     branch = parser.add_mutually_exclusive_group()
     branch.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
@@ -34,6 +36,9 @@ def main():
                         help="repeat a native store batch at the 32K boundary of mixed10")
     parser.add_argument("--profile", choices=("classic", "mixed10", "hybrid5"), default="classic")
     args = parser.parse_args()
+    if args.wire_scan and args.reference:
+        parser.error("--wire-scan and --reference are mutually exclusive")
+    scanner = load_scanner(args.wire_scan.resolve(strict=True)) if args.wire_scan else None
     separators = {None: None, "tight-arrays": (",", ": "), "tight-fields": (", ", ":"),
                   "space-colon": (", ", " : ")}[args.json_style]
     if args.minify:
@@ -43,6 +48,8 @@ def main():
     if not 1 <= args.batch <= 16384:
         parser.error("batch must be 1..16384")
     profile = args.profile
+    if args.new_scope and (args.drop or args.refresh or args.fork or args.suffix_tokens is not None):
+        parser.error("--new-scope requires an empty index")
     if (args.drop or args.refresh) and profile != "mixed10":
         parser.error("--drop and --refresh require --profile mixed10")
     config = json.loads(Path("examples/control.json.in").read_text())
@@ -78,7 +85,9 @@ def main():
                          parent=hashes[i-1] if i else "", hashes=hashes[i:i+args.batch])
             control.handle(json.loads(json.dumps(event)))
     try:
-        for record in batch:
+        if args.new_scope:
+            split = expected = 0
+        for record in (() if args.new_scope else batch):
             if layout:
                 for group in layout.groups:
                     stride = group.tokens // unit
@@ -120,6 +129,7 @@ def main():
         for phase in ("fresh", "repeated"):
             compute, parsed = [], []
             accelerated = 0
+            scanned = 0
             for i in range(105):
                 now = int(time.time()*1000)
                 for record in (east, west):
@@ -131,29 +141,35 @@ def main():
                 wire = dict(hashes_hex="".join(query)) if args.compact else dict(hashes=query)
                 event = dict(q, stamp_ms=now, **wire, input_tokens=131072,
                              key=f"{len(metrics)*200+i:064x}")
+                if args.new_scope:
+                    event["scope"] = event["key"]
                 if args.scope_last:
                     event["scope"] = event.pop("scope")
                 raw = (json.dumps(event, separators=separators)+"\n").encode("utf-8")
                 start = time.perf_counter()
-                request = json.loads(raw) if args.reference else decode(raw, control.syntax)
+                request = json.loads(raw) if args.reference else decode(raw, control.syntax, scanner=scanner)
                 ready = time.perf_counter()
                 reply = control.handle(request)
                 end = time.perf_counter()
                 if reply["matched_tokens"] != expected or reply["backend"] != target:
                     raise RuntimeError("incorrect matching boundary or target")
                 if i >= 5:
-                    accelerated += int(isinstance(request.get("hashes"), Prefix))
+                    vector = request.get("hashes")
+                    accelerated += int(isinstance(vector, (Prefix, LiteralTail)))
+                    tail = vector.tail if isinstance(vector, Prefix) else vector
+                    scanned += int(isinstance(tail, LiteralTail) and tail.scanned)
                     compute.append((end-ready)*1000)
                     parsed.append((end-start)*1000)
             metrics[phase] = dict(decision_ms=summarize(compute), with_json_ms=summarize(parsed),
-                                  verified_vectors=accelerated)
+                                  verified_vectors=accelerated, native_scans=scanned)
         p95 = metrics["fresh"]["with_json_ms"]["p95"]
         print(json.dumps(dict(schema="kv-shadow.control-bench.v1", source="synthetic",
                               profile=profile, fork=bool(suffix), suffix_tokens=suffix,
                               drop=args.drop, refresh=args.refresh,
                               compact=args.compact,
                               minify=args.minify, json_style=args.json_style, scope_last=args.scope_last,
-                              reference=args.reference, input_tokens=131072,
+                              reference=args.reference, input_tokens=131072, new_scope=args.new_scope,
+                              wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,
                               metadata_rows=len(control.index.rows),

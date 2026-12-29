@@ -47,25 +47,18 @@ class Index:
             self.counts[ns] = self.counts.get(ns, 0) + 1
 
     @staticmethod
-    def namespace(x):
-        keys = [
-            "engine",
-            "tenant",
-            "model_digest",
-            "tokenizer",
-            "layout",
-            "dtype",
-            "adapter",
-            "replica",
-            "epoch",
-            "group",
-            "block_size",
-            "ranks",
-        ]
-        ids = [x[k] for k in keys]
+    def identity(x):
+        ids = (x["engine"], x["tenant"], x["model_digest"], x["tokenizer"],
+               x["layout"], x["dtype"], x["adapter"], x["replica"], x["epoch"],
+               x["group"], x["block_size"], x["ranks"])
         if not all(isinstance(i, str) and 0 < len(i) <= 256 for i in ids[:-2]):
             raise ValueError()
-        return hashlib.sha256(json.dumps(ids).encode()).digest()
+        return ids
+
+    @staticmethod
+    def namespace(x):
+        # Keep the persistent namespace byte-for-byte compatible with v1.
+        return hashlib.sha256(json.dumps(Index.identity(x)).encode()).digest()
 
     def window_hit(self, ns, hashes, step, stop, window, full, now):
         """Return the last complete window in a validated dense vector.

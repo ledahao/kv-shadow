@@ -189,15 +189,20 @@ class Handler(socketserver.StreamRequestHandler):
                 # to the external tokenizer. Keep outstanding feedback live.
                 srv.forecast.validate_event(event)
                 body = json.dumps(event["request"], ensure_ascii=False, separators=(",", ":")).encode()
-                try:
-                    ids = tokenize(srv.child, body)
-                except (OSError, EOFError, ValueError, RecursionError):
-                    srv.stopping = True
-                    srv.failed = True
-                    raise
-                if not srv.can_accept():
-                    return
-                srv.forecast.accept(event, ids)
+                # SIGTERM may arrive while validating or encoding a large
+                # request. Finish only tokenization that has already started.
+                if srv.drain_at is not None:
+                    srv.forecast.stats["rejected_during_drain"] += 1
+                else:
+                    try:
+                        ids = tokenize(srv.child, body)
+                    except (OSError, EOFError, ValueError, RecursionError):
+                        srv.stopping = True
+                        srv.failed = True
+                        raise
+                    if not srv.can_accept():
+                        return
+                    srv.forecast.accept(event, ids)
         except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, EOFError):
             srv.forecast.stats["skipped"] += 1
         try:
@@ -312,7 +317,10 @@ def serve(root, binary, tokenizer, digest, model, *, notify=None, drain_seconds=
                               stderr=subprocess.DEVNULL) as child:
             try:
                 with Sink(writer, child, digest, model, drain_seconds) as server:
-                    if child.poll() is not None:
+                    # Establish ownership of the aggregate before reporting
+                    # readiness, even if the first request never arrives.
+                    server.save_summary()
+                    if server.failed:
                         raise RuntimeError("tokenizer exited during startup")
                     server.run(notify)
                     if server.failed:
