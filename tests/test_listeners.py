@@ -157,6 +157,43 @@ class Listeners(unittest.TestCase):
             pass
         self.call(self.tool, "uninstall")
 
+    def test_eof_during_partial_write_keeps_old_feedback_and_drain_lock(self):
+        # A large second frame cannot fit in the pipe. Close stdout while
+        # keeping stdin open so the writer sees readable EOF, not EPIPE.
+        self.binary.write_text(
+            f"#!{sys.executable}\nimport os,pathlib,sys,time\n"
+            "sys.stdin.buffer.readline()\nprint([1,2,3],flush=True)\nsys.stdin.buffer.read(1)\n"
+            "root = pathlib.Path(__file__).parent\n(root/'waiting').touch()\n"
+            "while not (root/'release').exists(): time.sleep(.01)\n"
+            "os.close(1)\ntime.sleep(12)\n")
+        proc = self.start(*self.sink, "--drain-seconds", "6")
+        self.send(self.request)
+        event = dict(self.request, ticket="z"*32, request=dict(model="m", body="x"*(2 << 20)))
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(4)
+            client.connect(str(self.address))
+            client.sendall(json.dumps(event).encode()+b"\n")
+            deadline = time.monotonic()+4
+            while not (self.root/"waiting").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            proc.terminate()
+            (self.root/"release").touch()
+            self.assertEqual(client.recv(1), b"")
+        self.assertEqual(self.read(proc, "draining")["pending"], 1)
+        with self.assertRaisesRegex(ValueError, "writer"):
+            Writer(self.folder)
+        self.send(dict(ticket="y"*32, count=3, cached=1))
+        self.assertEqual(self.read(proc, "drained")["pending"], 0)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        data = json.loads(self.aggregate.read_bytes())
+        self.assertEqual((data["verified"], data["scored"], data["tokenizer_lost_during_drain"],
+                          data["skipped"]), (1, 1, 1, 1))
+        self.assertFalse(self.address.exists())
+        with Writer(self.folder):
+            pass
+        self.call(self.tool, "uninstall")
+
     def test_invalid_or_duplicate_forecasts_never_reach_tokenizer(self):
         # Fail hard if another request reaches the shared tokenizer.
         self.binary.write_text(f"#!{sys.executable}\nimport sys\n"

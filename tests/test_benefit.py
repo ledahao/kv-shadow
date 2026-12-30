@@ -192,6 +192,32 @@ class Benefit(unittest.TestCase):
                 case["candidate"][key] = case[key]
                 report(case)
 
+    def test_window_terms_cannot_be_overridden_by_a_request_or_ticket(self):
+        for factory in (evidence, three_arm_evidence):
+            data = dict(factory(), source="isolated")
+            for name in ("baseline", "candidate", "recompute"):
+                if name not in data:
+                    continue
+                arm = data[name]
+                row = arm["requests"][0]
+                for record in ([row, row["prefetch"]] if "prefetch" in row else [row]):
+                    for field, bad in (("currency", "USD"), ("concurrency", True),
+                                       ("mode", "adaptive"), ("elapsed_s", .01),
+                                       ("group_hour", 99), ("extra_cost", False)):
+                        record[field] = bad
+                        with self.subTest(arm=name, field=field), self.assertRaises(ValueError):
+                            report(data)
+                        record[field] = arm[field] if field in arm else data[field]
+            result = report(data)
+            delta = result.get("comparisons", {}).get("demand_to_candidate", result)
+            self.assertTrue(delta["prefetch_attributable"])
+            self.assertEqual(delta["cost_saving_pct"], 10)
+            if factory == three_arm_evidence:
+                self.assertFalse(result["candidate_beats_both"]["cost"])
+            del data["candidate"]["group_hour"]
+            with self.assertRaises(ValueError):
+                report(data)
+
     def test_three_arm_net_can_lose_despite_incremental_win(self):
         case = three_arm_evidence()
         result = report(case)

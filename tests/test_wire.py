@@ -14,10 +14,26 @@ from kvshadow.wire import MAX_LINE, LiteralTail, Prefix, Sequence, decode
 
 
 class WireTests(unittest.TestCase):
+    def test_acceptance_keeps_failed_trials_without_inventing_timings(self):
+        from bench import acceptance as bench
+        failures = [bench.subprocess.CalledProcessError(1, ["private"]),
+                    bench.subprocess.TimeoutExpired(["private"], 120)]
+        with patch.object(bench.subprocess, "run", side_effect=failures*6):
+            report = bench.measure(suite="interleaved")
+        self.assertFalse(report["passed"])
+        self.assertNotIn("private", json.dumps(report))
+        self.assertEqual(len(report["rows"]), 12)
+        self.assertEqual(report["rows"][0], dict(case="interleaved_array", trial=1, passed=False,
+                                               error="child_exit", exit_code=1))
+        self.assertEqual(report["rows"][-1], dict(case="interleaved_drop", trial=3, passed=False,
+                                                error="timeout", exit_code=None))
+
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (12, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (16, 4))
+        self.assertEqual(len(bench.SUITES["interleaved"]), 4)
+        self.assertLess(set(bench.SUITES["interleaved"]), set(bench.SUITES["reorder"]))
         self.assertLess(set(bench.SUITES["late-head"]), set(bench.SUITES["reorder"]))
         self.assertLess(set(bench.SUITES["reorder"]), set(bench.SUITES["full"]))
         for name, options in bench.CASES.items():
@@ -31,18 +47,21 @@ class WireTests(unittest.TestCase):
                           compact="--compact" in cmd, drop="interior" if drop else None,
                           suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
                           storage_branch=False, late_head=True, reverse_batches=False,
+                          interleave_groups="--interleave-groups" in cmd,
                           new_scope=False, expired=False, renew=None, other_scopes=0,
                           metadata_rows=51190, matched_tokens=114688 if drop else 126976 if fork else 131008,
                           peak_rss_mib=10)
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
-                    dict(profile="hybrid5"), dict(late_head=False), dict(reference=True)):
-            with self.subTest(bad=bad), patch.object(bench.subprocess, "run", side_effect=runner):
-                report = bench.measure(suite="late-head")
-                self.assertFalse(report["full_matrix"])
-                self.assertEqual(len(report["rows"]), 12)
-                self.assertEqual(report["passed"], not bad)
+        for suite in ("late-head", "interleaved"):
+            for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
+                        dict(profile="hybrid5"), dict(late_head=False), dict(reference=True),
+                        dict(interleave_groups=suite != "interleaved")):
+                with self.subTest(suite=suite, bad=bad), patch.object(bench.subprocess, "run", side_effect=runner):
+                    report = bench.measure(suite=suite)
+                    self.assertFalse(report["full_matrix"])
+                    self.assertEqual(len(report["rows"]), 12)
+                    self.assertEqual(report["passed"], not bad)
 
     def setUp(self):
         self.keys = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(2048)]
@@ -549,6 +568,47 @@ class WireTests(unittest.TestCase):
                     self.assertEqual(ctl.index.runs[ns][0], self.keys)
                     self.assertEqual(ctl.syntax[self.scope].hashes, self.keys)
                     self.assertFalse(ctl.index.tails)
+
+    def test_interleaved_groups_join_only_their_own_live_rows(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=0, tokens=16), dict(id=1, tokens=8)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        _, _, *ranks, _, _, _ = events()
+        for lost in (None, 0, 1):
+            ctl = Control(cfg)
+            self.addCleanup(ctl.close)
+            def store(i):
+                for gid, start in ((0, i+1), (1, i)):
+                    for rank in ranks:
+                        ctl.handle(dict(rank, group=gid, layout_id=layout.signature, stamp_ms=int(time.time()*1000),
+                                        hashes=self.keys[start:i+2], parent=self.keys[i-1] if i else ""))
+            for i in range(2, len(self.keys), 2):
+                store(i)
+            self.assertEqual(len(ctl.index.latest), 2)
+            self.assertEqual(len(ctl.index.tails), 24)
+            if lost is not None:
+                ctl.handle(dict(ranks[-1], group=lost, layout_id=layout.signature, op="drop",
+                                hashes=self.keys[1493:1494], stamp_ms=int(time.time()*1000)))
+            store(0)
+            self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys),
+                             (1492 if lost is not None else 2048)*8)
+            if lost is None:
+                self.assertFalse(ctl.index.latest or ctl.index.tails)
+                self.assertEqual(ctl.syntax[self.scope].hashes, self.keys)
+            ctl.reset(0)
+            self.assertFalse(ctl.index.latest or ctl.index.tails)
+
+    def test_pending_tips_are_evicted_with_their_only_hint(self):
+        from kvshadow.control import ControlIndex
+        index = ControlIndex()
+        for pos in range(1200):
+            ns = ("group", pos)
+            index.rows[ns, "b"] = ("a", 1)
+            index.join_batches(ns, dict(parent="a", hashes=["b"], ranks=1), 1000)
+        self.assertEqual(len(index.latest), 1024)
+        self.assertEqual(set(index.latest.values()), set(index.tails))
+        self.assertNotIn(("group", 0), index.latest)
 
     def test_competing_tier_keeps_longer_live_vector_until_another_run_is_proven(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())

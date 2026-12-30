@@ -726,6 +726,42 @@ else:
         self.call("sample")
         self.call("uninstall")
 
+    def test_collection_cannot_publish_after_program_or_marker_change(self):
+        import manage
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
+        self.call("sample")
+        d = manage.metadata(self.root)
+        original = manage.collect_sample
+        feed = self.root / "run/feed.json"
+        for name in ("kvshadow/p0.py", "kvshadow/.native-nvme-only", manage.MARK):
+            changed = self.root / name
+            saved = changed.read_bytes()
+            before = manage.output_stamp(feed)
+
+            def replace(*args):
+                result = original(*args)
+                replacement = self.home / "replacement"
+                replacement.write_bytes(saved if name == manage.MARK else b"operator edit")
+                replacement.replace(changed)
+                return result
+
+            with self.subTest(name=name), patch.object(manage, "collect_sample", side_effect=replace):
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    manage.sample(self.root, d)
+                self.assertEqual(manage.output_stamp(feed), before)
+                self.assertEqual(changed.read_bytes(), saved if name == manage.MARK else b"operator edit")
+                self.assertFalse(list((self.root/"run").glob(".kv-poll-*")))
+            changed.write_bytes(saved)
+            if name != manage.MARK:
+                self.call("sample")
+        # The marker swap stopped publication of the database receipt too.
+        # Preserve the changed database, do not adopt it at teardown.
+        self.call("uninstall", fail=True)
+        (self.root/"run/shadow.db").rename(self.home/"saved.db")
+        self.call("uninstall")
+        self.assertTrue((self.home/"saved.db").is_file())
+
     def test_inflight_edits_survive_collection_and_uninstall(self):
         import manage
 
@@ -997,6 +1033,12 @@ else:
     def test_invalid_arguments_return_json_without_echoing_values(self):
         for argv in (("install", "--port", "private-value"), ("uninstall", "--private-value"),
                      ("uninstall", "--pre", str(self.root)), ("uninstall", "--dry"),
+                     ("install", "--dry-run", "--dry-run"),
+                     ("unstall", "--dry-run", "--dry-run"),
+                     ("install", "--cache-decode", "--cache-decode"),
+                     ("install", "--systemd", "--systemd"),
+                     ("install", "--gds-verified", "--gds-verified"),
+                     ("control", "private-value", "--dispatch", "--dispatch"),
                      ("uninstall", "--prefix", str(self.root), "--prefix", str(self.home)),
                      ("install", "--hardware", "gb10", "--hardware", "auto"),
                      ("install", "--backend", "cpu", "--backend=observe"),
@@ -1040,6 +1082,24 @@ else:
             result = self.call("install", "--log", LOG, flag, path, fail=True)
             self.assertIn("duplicate", result["error"])
             self.assertFalse(self.root.exists())
+
+    def test_control_demo_waits_for_installed_instance_and_rejects_fallback(self):
+        self.call("install", "--hardware", "gb10")
+        tool = self.home / "slow-tool"
+        demo = [sys.executable, "-B", REPO/"examples/demo.py", "control-check", tool]
+        tool.write_text(f"#!{sys.executable}\nimport os,sys,time\ntime.sleep(2.1)\n"
+                        "os.execv(os.path.expanduser('~/.kv-shadow/kv-shadow'),sys.argv)\n")
+        tool.chmod(0o700)
+        result = subprocess.run(demo, env=self.env, capture_output=True, timeout=20, check=True)
+        self.assertEqual(json.loads(result.stdout), dict(ok=True, source="synthetic", action="control-check",
+                         backend="west", matched_tokens=480, submitted=False, feedback=1, pending=0))
+        tool.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\n"
+                        "print('{\"pending\":0,\"metadata_rows\":0}',flush=True)\n"
+                        "for line in sys.stdin: print('{\"action\":\"fallback\"}')\n")
+        result = subprocess.run(demo, env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), dict(ok=False, source="synthetic", action="control-check"))
+        self.call("uninstall")
 
     def test_drain_control_before_removal(self):
         self.call("install", "--native", "off", "--log", LOG)

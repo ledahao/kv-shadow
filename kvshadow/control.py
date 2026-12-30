@@ -127,6 +127,15 @@ class ControlIndex(Index):
     def reload(self):
         super().reload()
         self.tails = OrderedDict()
+        # One pointer per namespace with outstanding hints, bounded by
+        # tails itself. Interleaved groups never displace each other's tip.
+        self.latest = {}
+
+    def pop_tail(self, key):
+        batch = self.tails.pop(key, None)
+        if batch and self.latest.get(key[0]) == key:
+            del self.latest[key[0]]
+        return batch
 
     def join_batches(self, ns, row, now):
         """Join out-of-order store batches without retaining a second vector.
@@ -152,27 +161,26 @@ class ControlIndex(Index):
                 if size < 128 and (suffix := self.tails.get((ns, last))):
                     end, length, at = suffix
                     if size + length <= 128 and at <= now < at + self.ttl:
-                        del self.tails[ns, last]
+                        self.pop_tail((ns, last))
                         last, size, stamp = end, size + length, at
                 # The first batch can arrive last while the rest arrive
-                # in order. Check just the most recent endpoint, without
-                # scanning the queue or keeping a second index of ends.
-                if size < 128 and self.tails:
-                    previous = next(reversed(self.tails))
-                    if previous[0] == ns:
-                        end, length, at = self.tails[previous]
-                        if end == parent and size + length <= 128 and at <= now < at + self.ttl:
-                            del self.tails[previous]
-                            key, size, stamp = previous, size + length, min(stamp, at)
+                # in order. Check the most recent endpoint of this group
+                # even when other groups reported the same token range.
+                if size < 128 and (previous := self.latest.get(ns)):
+                    end, length, at = self.tails[previous]
+                    if end == parent and size + length <= 128 and at <= now < at + self.ttl:
+                        self.pop_tail(previous)
+                        key, size, stamp = previous, size + length, min(stamp, at)
                 self.tails[key] = last, size, stamp
+                self.latest[ns] = key
                 self.tails.move_to_end(key)
                 if len(self.tails) > 1024:
-                    self.tails.popitem(last=False)
+                    self.pop_tail(next(iter(self.tails)))
             return
         run, low, high = info
         if not high <= now < low + self.ttl:
             return
-        while batch := self.tails.pop((ns, run[-1]), None):
+        while batch := self.pop_tail((ns, run[-1])):
             key, size, stamp = batch
             if len(run) + size > 16384 or not stamp <= now < stamp + self.ttl:
                 break

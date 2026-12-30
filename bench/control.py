@@ -37,6 +37,8 @@ def main():
                        help="deliver each group's store batches from tail to head")
     order.add_argument("--late-head", action="store_true",
                        help="deliver all ranks per batch, with the first batch delayed until last")
+    parser.add_argument("--interleave-groups", action="store_true",
+                        help="with --late-head, alternate groups over aligned ranges of --batch dense blocks")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -74,6 +76,8 @@ def main():
         parser.error("branch and reordered batches require a live mixed10 fixture")
     if args.late_head and args.batch >= 2047:
         parser.error("--late-head requires at least two batches in every group")
+    if args.interleave_groups and (not args.late_head or args.batch % 8):
+        parser.error("--interleave-groups requires --late-head and a multiple of 8 dense blocks")
     if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
                               or args.new_scope or args.refresh or args.renew or args.expired):
         parser.error("use 1..128 other scopes with a live mixed10 fixture")
@@ -131,20 +135,32 @@ def main():
             else:
                 store(record, keys)
 
+    def ranges():
+        if args.interleave_groups:
+            streams = [(g, g.tokens // unit, keys[g.tokens//unit-1::g.tokens//unit])
+                       for g in layout.groups]
+            for start in [*range(args.batch, len(keys), args.batch), 0]:
+                for group, stride, hashes in streams:
+                    if start // stride < len(hashes):
+                        yield group, hashes, start // stride, args.batch // stride
+        else:
+            for group in layout.groups:
+                stride = group.tokens // unit
+                hashes = keys[stride-1::stride]
+                positions = range(0, len(hashes), args.batch)
+                for i in [*positions[1:], 0] if args.late_head else positions:
+                    yield group, hashes, i, args.batch
+
     def replay_batches():
-        for group in layout.groups:
-            stride = group.tokens // unit
-            hashes = keys[stride-1::stride]
-            positions = range(0, len(hashes), args.batch)
-            for i in [*positions[1:], 0] if args.late_head else positions:
-                for rank, record in enumerate(batch):
-                    if (args.renew == "missing-batch" and group.id == 9 and rank == 3
-                            and i <= 8192 < i + args.batch):
-                        continue
-                    event = dict(record, stamp_ms=int(time.time()*1000), layout_id=layout.signature,
-                                 group=group.id, parent=hashes[i-1] if i else "",
-                                 hashes=hashes[i:i+args.batch])
-                    control.handle(json.loads(json.dumps(event)))
+        for group, hashes, i, width in ranges():
+            for rank, record in enumerate(batch):
+                if (args.renew == "missing-batch" and group.id == 9 and rank == 3
+                        and i <= 8192 < i + width):
+                    continue
+                event = dict(record, stamp_ms=int(time.time()*1000), layout_id=layout.signature,
+                             group=group.id, parent=hashes[i-1] if i else "",
+                             hashes=hashes[i:i+width])
+                control.handle(json.loads(json.dumps(event)))
     try:
         if args.new_scope:
             split = expected = 0
@@ -268,7 +284,7 @@ def main():
                               expired=args.expired, renew=args.renew, other_scopes=args.other_scopes,
                               gpu_branch=args.gpu_branch, legacy_peer=args.legacy_peer,
                               storage_branch=args.storage_branch, reverse_batches=args.reverse_batches,
-                              late_head=args.late_head,
+                              late_head=args.late_head, interleave_groups=args.interleave_groups,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

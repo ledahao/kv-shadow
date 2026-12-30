@@ -170,6 +170,10 @@ def tokenize(child, body, timeout=5, drain_remaining=None):
                 # Replies have no request ID. A frame before the terminating
                 # newline cannot belong to this request, even if writable too.
                 if any(key.fd == source for key, _ in events):
+                    # EOF also appears as readable. Classify it the same
+                    # way as a closed pipe after a complete request.
+                    if not os.read(source, 1):
+                        raise BrokenPipeError("tokenizer closed")
                     raise EOFError("unsolicited tokenizer output")
                 pending = pending[os.write(target, pending):]
                 if not pending:

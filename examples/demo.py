@@ -1,5 +1,8 @@
 """Deterministic synthetic contract examples. Never reads a prompt or engine file."""
 import json
+import os
+import select
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -46,8 +49,54 @@ def three_arm_evidence():
     return data
 
 
+def control_check(tool):
+    """Wait for the controller before timestamping this synthetic trace."""
+    config = Path(__file__).resolve().with_name("control.json.in")
+    with subprocess.Popen([tool, "control", config], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        try:
+            proc.stdin.write(b'{"op":"stats"}\n')
+            proc.stdin.flush()
+            deadline = time.monotonic() + 30
+            ack = bytearray()
+            while not ack.endswith(b"\n"):
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([proc.stdout], [], [], left)[0]:
+                    raise TimeoutError("control startup timed out")
+                block = os.read(proc.stdout.fileno(), 4096)
+                if not block or len(ack) + len(block) > 16384:
+                    raise ValueError("invalid stats frame")
+                ack.extend(block)
+            ready = json.loads(ack)
+            if ready.get("pending") != 0 or ready.get("metadata_rows") != 0:
+                raise ValueError("expected an empty controller")
+            raw = b"".join(json.dumps(row).encode()+b"\n" for row in events())
+            out, _ = proc.communicate(raw, timeout=15)
+            rows = [json.loads(line) for line in out.splitlines()]
+            if (proc.returncode or len(rows) != 13
+                    or not all(r.get("ok") is True for r in rows[:10])
+                    or rows[-3].get("backend") != "west" or rows[-3].get("action") != "demand"
+                    or rows[-3].get("matched_tokens") != 480 or rows[-3].get("submitted") is not False
+                    or rows[-2].get("ok") is not True or rows[-1].get("feedback") != 1
+                    or rows[-1].get("pending") != 0):
+                raise ValueError("synthetic control check failed")
+            return dict(ok=True, source="synthetic", action="control-check", matched_tokens=480,
+                        backend="west", submitted=False, feedback=1, pending=0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] == ["benefit"]:
+    if sys.argv[1:2] == ["control-check"]:
+        try:
+            if len(sys.argv) > 3:
+                raise ValueError("unexpected arguments")
+            print(json.dumps(control_check(sys.argv[2] if len(sys.argv) == 3 else "./kv-shadow")))
+        except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired):
+            print(json.dumps(dict(ok=False, source="synthetic", action="control-check")))
+            sys.exit(1)
+    elif sys.argv[1:] == ["benefit"]:
         print(json.dumps(evidence()))
     elif sys.argv[1:] == ["three-arm"]:
         print(json.dumps(three_arm_evidence()))

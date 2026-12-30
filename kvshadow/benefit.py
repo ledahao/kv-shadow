@@ -41,6 +41,13 @@ def verify_echoes(record, owner, fields):
             validate(type(record[field]) is type(value) and record[field] == value)
 
 
+def verify_window(record, arm, data):
+    # The request and its ticket may repeat window fields, never override
+    # the run that is being priced. Receipt source denotes the engine.
+    verify_echoes(record, data, ("currency", "concurrency"))
+    verify_echoes(record, arm, ("mode", "elapsed_s", "group_hour", "extra_cost"))
+
+
 def receipt(arm, row, evidence, success, cached, request, end):
     """Return (consumed, resolved). Missing evidence is unknown."""
     verify_echoes(evidence, arm, ("generation", "group", "workload", "storage_generation", "epoch"))
@@ -158,6 +165,7 @@ def measure(arm, data, currency, slo, tickets):
     known = reused = covered = 0
     receipt_layout = arm.get("layout_id")
     for row in series:
+        verify_window(row, arm, data)
         verify_echoes(row, arm, ("generation", "group", "workload", "layout_id", "storage_generation",
                                  "epoch"))
         if "epoch" in row:
@@ -203,6 +211,7 @@ def measure(arm, data, currency, slo, tickets):
         evidence = row.get("prefetch")
         if evidence is not None:
             validate(isinstance(evidence, dict))
+            verify_window(evidence, arm, data)
         else:
             # Demand, recompute and adaptive skips must not conceal a
             # dispatch. Explicit neutral values are valid, never evidence.

@@ -433,6 +433,13 @@ class Agent(unittest.TestCase):
                     Sink(owner, None, "r", "m")
             self.assertEqual(summary.read_bytes(), b"edited by operator")
 
+    def test_closed_tokenizer_before_write_is_not_an_unsolicited_reply(self):
+        with subprocess.Popen([sys.executable, "-c", "pass"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as child:
+            child.wait(timeout=4)
+            with self.assertRaises(BrokenPipeError):
+                tokenize(child, b"{}", drain_remaining=lambda: 1)
+
     def test_unsolicited_tokenizer_frame_cannot_seed_next_request(self):
         script = ("import sys; print('[7]', flush=True); sys.stdin.readline(); "
                   "sys.stdin.readline()")

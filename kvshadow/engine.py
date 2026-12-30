@@ -125,7 +125,7 @@ def validate(result, expected, backend, hints):
             fields = dict(schema="kv-shadow.readback.v1", source="synthetic", tp_metadata=8,
                           gpu_inference=False, plugin_in_target_process=True, nvme_measured=False,
                           api="claim", groups=5, restored_bytes=20480, continuation_bytes=20480,
-                          initially_empty=True,
+                          window_bytes=20480, window_chunks=14, initially_empty=True,
                           byte_exact=True, miss_rejected=True, pending_to_ready=True, pending_work=False)
         if any(not isinstance(result.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", result[k])
                for k in ("python", "version")):
@@ -201,7 +201,7 @@ def check_files(tmp):
         manifest[path.relative_to(root)] = (st.st_dev, st.st_ino, st.st_size,
                                             st.st_mtime_ns, st.st_ctime_ns)
         total += st.st_size
-    if total < 40960:
+    if total < 61440:
         raise ValueError("missing file-tier data")
     return manifest
 

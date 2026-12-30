@@ -45,7 +45,7 @@ def verify_fixture(spec):
           layout.export() == [dict(id=i, tokens=256, window=2 if i == 0 else None)
                               for i in range(5)], "unexpected fixture groups")
     check(type(spec.kv_bytes_per_chunk) is int and spec.kv_bytes_per_chunk == 4096
-          and type(spec.num_chunks) is int and 10 <= spec.num_chunks <= 1024,
+          and type(spec.num_chunks) is int and 15 <= spec.num_chunks <= 1024,
           "unexpected fixture allocation")
     return parallel.tp_size
 
@@ -120,7 +120,7 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
     verify_fixture(hook._offloading_spec)
     verify_hook(hook, profile, spec, generation)
     groups = len(profile["groups"])
-    check(len(all_keys) == len(payload) == len(all_chunks) == 2 * groups, "missing offload groups")
+    check(len(all_keys) == len(payload) == len(all_chunks) == 3 * groups, "missing offload groups")
     keys, chunks = all_keys[:groups], all_chunks[:groups]
     client = Channel(agent)
 
@@ -191,7 +191,7 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
             raise TimeoutError("cold miss not observed")
         check(not hook.inbox.claimed and hook.inbox.miss_index == len(keys)-1,
               "premature miss or partial promotion")
-        probe("after-cold-miss", empty=True)
+        probe("after-cold-miss", range(len(all_keys)), empty=True)
         settled()
         time.sleep(.26)
         ticket = "b"*64
@@ -286,33 +286,71 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
         # blocks. Matching only the group ID or reloading the hot half
         # must not satisfy this independent check of the second claim.
         second = range(groups, 2 * groups)
-        probe("continuation-before", second, empty=True)
+        third = range(2 * groups, 3 * groups)
+        probe("continuation-before", range(groups, len(all_keys)), empty=True)
         layout = Layout.from_spec(spec)
         warm, mixed = layout.slice([chunks[0][1], all_chunks[groups][1]], 0, 512, hook.inbox.limit)
         order = [i for group in range(groups) for i in (group, group + groups)]
         check(warm == 512 and mixed == [all_chunks[i] for i in order], "wrong continuation layout")
-        time.sleep(.26)
-        deadline = time.monotonic()+2
-        ticket = "a"*64
-        check(client.submit(generation, ticket, dict(message, chunks=mixed), deadline),
-              "continuation submit failed")
-        while time.monotonic() < deadline:
-            advance()
-            replies = list(client.receipts())
-            if replies:
-                check(len(replies) == 1 and replies[0][0] == ticket and replies[0][2] is True
-                      and hook.inbox.claimed == set(all_keys[groups:]), "wrong continuation claim")
-                break
-            time.sleep(.002)
-        else:
-            raise TimeoutError("no continuation receipt")
+
+        def extend(ticket, plan, new):
+            time.sleep(.26)
+            deadline = time.monotonic()+2
+            check(client.submit(generation, ticket, dict(message, chunks=plan), deadline),
+                  "continuation submit failed")
+            while time.monotonic() < deadline:
+                advance()
+                replies = list(client.receipts())
+                if replies:
+                    check(len(replies) == 1 and replies[0][0] == ticket and replies[0][2] is True
+                          and hook.inbox.claimed == {all_keys[i] for i in new}, "wrong continuation claim")
+                    break
+                time.sleep(.002)
+            else:
+                raise TimeoutError("no continuation receipt")
+
+        extend("a"*64, mixed, second)
         probe("continuation", order)
         probe("continuation-reversed", order[::-1])
         probe("continuation-old")
         probe("continuation-new", second)
         settled()
+        # Group zero now excludes its oldest block. Full-history groups
+        # still need three blocks apiece, even with a shared prefix hash.
+        vector = [all_chunks[i][1] for i in (0, groups, 2 * groups)]
+        warm, shifted = layout.slice(vector, 0, 768, hook.inbox.limit)
+        active = [g + block*groups for g in range(groups) for block in range(3) if g or block]
+        check(warm == 768 and shifted == [all_chunks[i] for i in active], "wrong sliding window")
+        probe("window-before", third, empty=True)
+        # A missing last chunk must not launch partial promotions.
+        time.sleep(.26)
+        deadline = time.monotonic()+2
+        incomplete = shifted[:-1] + [[groups-1, "f"*64]]
+        check(client.submit(generation, "7"*64, dict(message, chunks=incomplete), deadline),
+              "window miss submit failed")
+        misses = hook.inbox.stats["miss"]
+        while time.monotonic() < deadline:
+            advance()
+            check(not list(client.receipts()), "false ready on partial window")
+            if hook.inbox.stats["miss"] == misses + 1:
+                break
+            time.sleep(.002)
+        else:
+            raise TimeoutError("window miss not observed")
+        check(not hook.inbox.claimed and hook.inbox.miss_index == len(active)-1,
+              "premature window miss or partial promotion")
+        probe("window-retained", order)
+        probe("window-missing", third, empty=True)
+        settled()
+        extend("8"*64, shifted, third)
+        probe("window", active)
+        probe("window-reversed", active[::-1])
+        probe("window-new", third)
+        probe("window-all", range(len(all_keys)))
+        settled()
         return dict(api=profile["api"], groups=groups, restored_bytes=sum(map(len, payload[:groups])),
-                    continuation_bytes=sum(map(len, payload[groups:])),
+                    continuation_bytes=sum(map(len, payload[groups:2*groups])),
+                    window_bytes=sum(map(len, payload[2*groups:])), window_chunks=len(active),
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
     finally:
@@ -366,9 +404,10 @@ def phase(expected, *, scratch, source, write, fixture_id):
     # any previous probe cannot stand in for this round's file-tier load.
     prefix = hashlib.sha256(f"kv-shadow/shared-prefix/{fixture_id}".encode()).hexdigest()
     next_prefix = hashlib.sha256(bytes.fromhex(prefix) + b"/next").hexdigest()
-    chunks = [[i, h] for h in (prefix, next_prefix) for i in range(len(groups))]
+    third_prefix = hashlib.sha256(bytes.fromhex(next_prefix) + b"/next").hexdigest()
+    chunks = [[i, h] for h in (prefix, next_prefix, third_prefix) for i in range(len(groups))]
     keys = [base.make_offload_key(bytes.fromhex(h), gid) for gid, h in chunks]
-    check(len(set(keys)) == 2 * len(groups), "aliased offload group keys")
+    check(len(set(keys)) == len(chunks), "aliased offload group keys")
     payload = [hashlib.shake_256(f"kv-shadow/group/{fixture_id}/{i}".encode()).digest(width)
                for i in range(len(keys))]
     if write:

@@ -180,6 +180,17 @@ class OffloadingSpecFactory:
         self.assertTrue(ok["byte_exact"] and ok["pending_to_ready"] and ok["miss_rejected"])
         self.assertEqual(ok["restored_bytes"], 20480)
         self.assertEqual(ok["continuation_bytes"], 20480)
+        self.assertEqual((ok["window_bytes"], ok["window_chunks"]), (20480, 14))
+        fields = {k: v for k, v in ok.items() if k not in ("ok", "action")}
+        for field in ("window_bytes", "window_chunks"):
+            for bad in (None, False, float(ok[field]), ok[field]-1):
+                result = dict(fields)
+                if bad is None:
+                    del result[field]
+                else:
+                    result[field] = bad
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    validate(result, expected, "readback", False)
         self.assertFalse(ok["nvme_measured"] or ok["gpu_inference"] or ok["pending_work"])
         self.assertEqual(ok["source_sha256"], expected)
         # Use a synthetic reference bound to the fixture, never claim its
@@ -220,6 +231,7 @@ class OffloadingSpecFactory:
                       "ORPHAN_REQ", "ORPHAN_JOB", "COLD_LEAK", "COLD_EARLY_MISS",
                       "TRUNCATED_OFFLOAD_KEY", "TRUNCATED_PRIMARY", "TRUNCATED_SECONDARY",
                       "EAGER_NEXT", "ALIAS_NEXT", "OVERWRITE_OLD", "DROP_NEXT",
+                      "WINDOW_MISS", "WINDOW_LEAK", "WINDOW_ALIAS", "WINDOW_OLD",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -406,6 +418,12 @@ class Manager(ParentManager):
         self.retried = set()
         self.view = None
     def lookup(self, key, req):
+        if os.getenv("KV_TEST_WINDOW_MISS") and req.req_id == "kvshadow-"+"7"*64 and key[-1] == 2:
+            return L.MISS
+        if os.getenv("KV_TEST_WINDOW_LEAK") and req.req_id == "window-missing" and key[-1] == 1:
+            return L.HIT
+        if os.getenv("KV_TEST_WINDOW_OLD") and req.req_id == "window-all" and key == self.spec.keys[0]:
+            return L.MISS
         if (self.view is not None and key not in self.spec.keys
                 and any(other[:-2] == key[:-2] and other[-1] == key[-1] for other in self.spec.keys)
                 and os.getenv("KV_TEST_TRUNCATED_" +
@@ -445,6 +463,8 @@ class Manager(ParentManager):
             return L.RETRY
         return L.MISS if req.req_id in ("before", "after-cold-miss") else L.HIT_PENDING
     def prepare_load(self, keys, req):
+        if os.getenv("KV_TEST_WINDOW_ALIAS") and len(keys) == 14:
+            return NS(chunk_ids=[self.spec.keys.index(k) % 10 for k in keys])
         if os.getenv("KV_TEST_ALIAS_NEXT"):
             return NS(chunk_ids=[self.spec.keys.index(k) % 5 for k in keys])
         if os.getenv("KV_TEST_BAD_SLOT"): return NS(chunk_ids=[i+.5 for i in range(len(keys))])
@@ -464,7 +484,7 @@ class Manager(ParentManager):
             if os.getenv("KV_TEST_EAGER_NEXT"):
                 self.resident.update(self.spec.keys)
             if os.getenv("KV_TEST_DROP_NEXT"):
-                self.resident.discard(self.spec.keys[-1])
+                self.resident.discard(self.spec.keys[9])
             data = self.spec.ram if os.getenv("KV_TEST_RAM_ONLY") else self.spec.file.read_bytes()
             if os.getenv("KV_TEST_OVERWRITE_OLD") and len(self.resident) > 5:
                 data = data[5*4096:] * 2

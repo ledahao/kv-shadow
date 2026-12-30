@@ -1,0 +1,268 @@
+{
+  "schema": "kv-shadow.interleaved-comparison.v1",
+  "source": "synthetic",
+  "full_matrix": false,
+  "baseline_revision": "52c61a3fa9efbf00bca0a1016c296bf9e2379697",
+  "baseline_version": "1.3.22",
+  "baseline_fixture": "Only bench.control was adapted. Its batch=1 represented one aligned 64-token range, equivalent to 1.3.23 --batch 8 --late-head --interleave-groups. All ranks per group per range, range 0 last. No C11 scanner.",
+  "baseline": {
+    "array": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": false,
+      "suffix_tokens": 0,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 131008,
+      "batch": 1,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 73.9877,
+          "p95": 81.6895
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 75.1418,
+          "p95": 83.8942
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 75.9376,
+          "p95": 84.4549
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 77.7108,
+          "p95": 86.2092
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 126.0
+    },
+    "fork": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 1,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 80.1327,
+          "p95": 91.8341
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 81.4941,
+          "p95": 93.4479
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 80.5922,
+          "p95": 102.4912
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 82.0067,
+          "p95": 104.6525
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 131.2
+    }
+  },
+  "candidate_version": "1.3.23",
+  "candidate_first_smoke": {
+    "schema": "kv-shadow.control-bench.v1",
+    "source": "synthetic",
+    "profile": "mixed10",
+    "fork": false,
+    "suffix_tokens": 0,
+    "drop": null,
+    "refresh": null,
+    "compact": false,
+    "minify": false,
+    "json_style": null,
+    "scope_last": false,
+    "reference": false,
+    "input_tokens": 131072,
+    "new_scope": false,
+    "expired": false,
+    "renew": null,
+    "other_scopes": 0,
+    "gpu_branch": false,
+    "legacy_peer": false,
+    "storage_branch": false,
+    "reverse_batches": false,
+    "late_head": true,
+    "interleave_groups": true,
+    "wire_scan": false,
+    "wire_bytes": 1114389,
+    "gate_ms": 5.0,
+    "matched_tokens": 131008,
+    "batch": 8,
+    "metadata_rows": 51190,
+    "fresh": {
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2398,
+        "p95": 0.4145
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.6229,
+        "p95": 1.5094
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    "repeated": {
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2308,
+        "p95": 0.3861
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.5447,
+        "p95": 1.2538
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    "peak_rss_mib": 128.5
+  },
+  "measurement": "Synthetic macOS x86_64 CPython 3.12.13. process_time_ns for ingest including JSON serialization, parsing, validation and attachment, excluding queries. After each group count pending segments, latest tips and sys.getsizeof(latest) only. May overlap local tests.",
+  "ingestion_order": [
+    "prior",
+    "now",
+    "now",
+    "prior",
+    "prior",
+    "now"
+  ],
+  "ingestion": {
+    "prior": [
+      {
+        "events": 163832,
+        "rows": 51190,
+        "peak_tails": 1024,
+        "peak_latest": 0,
+        "peak_dict_bytes": 0,
+        "pending": 1024,
+        "dense_keys": 8,
+        "cpu_seconds": 15.85151
+      },
+      {
+        "events": 163832,
+        "rows": 51190,
+        "peak_tails": 1024,
+        "peak_latest": 0,
+        "peak_dict_bytes": 0,
+        "pending": 1024,
+        "dense_keys": 8,
+        "cpu_seconds": 29.09948
+      },
+      {
+        "events": 163832,
+        "rows": 51190,
+        "peak_tails": 1024,
+        "peak_latest": 0,
+        "peak_dict_bytes": 0,
+        "pending": 1024,
+        "dense_keys": 8,
+        "cpu_seconds": 36.16956
+      }
+    ],
+    "now": [
+      {
+        "events": 163832,
+        "rows": 51190,
+        "peak_tails": 368,
+        "peak_latest": 9,
+        "peak_dict_bytes": 632,
+        "pending": 0,
+        "dense_keys": 16383,
+        "cpu_seconds": 16.14378
+      },
+      {
+        "events": 163832,
+        "rows": 51190,
+        "peak_tails": 368,
+        "peak_latest": 9,
+        "peak_dict_bytes": 632,
+        "pending": 0,
+        "dense_keys": 16383,
+        "cpu_seconds": 19.35931
+      },
+      {
+        "events": 163832,
+        "rows": 51190,
+        "peak_tails": 368,
+        "peak_latest": 9,
+        "peak_dict_bytes": 632,
+        "pending": 0,
+        "dense_keys": 16383,
+        "cpu_seconds": 33.53743
+      }
+    ]
+  },
+  "interrupted_runs": [
+    "Before error capture, one C11 reorder suite lost its report after a child exited. No timings available.",
+    "A separate first ingestion-only probe failed the timestamp check before returning any measurement."
+  ]
+}

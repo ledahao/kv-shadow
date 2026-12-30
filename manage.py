@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.22"
+VERSION = "1.3.23"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -797,6 +797,14 @@ def sample(root, d):
     require(d.get("tracks_outputs") and d["version"] == VERSION,
             "use the matching installed version to sample")
     run = root / "run"
+    marker = file_stamp(root / MARK)
+
+    def same_installation():
+        require(not root.is_symlink() and identity(root) == d["identity"]
+                and file_stamp(root / MARK) == marker, "installation changed during sample")
+
+    same_installation()
+    require(metadata(root) == d, "installation changed before sample")
     names = output_names(d["config"])
     owner = identity(root / RECEIPTS)
     before = read_receipts(root, d)
@@ -839,6 +847,10 @@ def sample(root, d):
             finally:
                 record_database()
             check_stage()
+            # A collector may be blocked on metrics or SQLite. Do not
+            # publish after a change of program, policy or installation.
+            same_installation()
+            check_inventory(root, d, skip_runtime=d["private_runtime"])
             require({p.name for p in stage.iterdir()} == reports, "incomplete sample")
             for name in reports:
                 unchanged(name)
@@ -848,6 +860,7 @@ def sample(root, d):
                 src, dest = stage / name, run / name
                 made = report_stamp(src)
                 require(made is not None, "missing staged report")
+                same_installation()
                 check_receipts(root, d, before, owner)
                 unchanged(name)
                 check_stage()
@@ -867,6 +880,7 @@ def sample(root, d):
     finally:
         require(not run.is_symlink() and identity(run) == d["state"]["run"],
                 "run directory changed during sample")
+        same_installation()
         save_receipts(root, d, before, owner, files)
 
 
@@ -1152,6 +1166,7 @@ class CliParser(argparse.ArgumentParser):
         # Register the default store action for every parser, including
         # options added through a mutually exclusive argument group.
         self.register("action", None, UniqueOption)
+        self.register("action", "store_true", UniqueFlag)
 
     def error(self, message):
         # Never echo untrusted option values into the agent's logs.
@@ -1167,6 +1182,14 @@ class UniqueOption(argparse.Action):
                 parser.error("duplicate option")
             setattr(namespace, seen, True)
         setattr(namespace, self.dest, values)
+
+
+class UniqueFlag(UniqueOption):
+    def __init__(self, option_strings, dest, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=False, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, True, option_string)
 
 
 def parser():

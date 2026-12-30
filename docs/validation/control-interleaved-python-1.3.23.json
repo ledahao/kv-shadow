@@ -1,0 +1,364 @@
+{
+  "schema": "kv-shadow.acceptance.v1",
+  "source": "synthetic",
+  "gate_ms": 5,
+  "python": "3.12.13",
+  "os": "Darwin",
+  "machine": "x86_64",
+  "suite": "interleaved",
+  "full_matrix": false,
+  "wire_scan": false,
+  "samples_per_trial": 100,
+  "warmup": 5,
+  "rows": [
+    {
+      "case": "interleaved_array",
+      "trial": 1,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 131008,
+      "metadata_rows": 51190,
+      "rss_mib": 125.4,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2295,
+        "p95": 0.3392
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.544,
+        "p95": 1.0948
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_hex",
+      "trial": 1,
+      "passed": true,
+      "bytes": 1048863,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 131008,
+      "metadata_rows": 51190,
+      "rss_mib": 134.0,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.219,
+        "p95": 0.3149
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.5041,
+        "p95": 1.0719
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_fork",
+      "trial": 1,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 126976,
+      "metadata_rows": 51190,
+      "rss_mib": 127.7,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.3803,
+        "p95": 0.5304
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.9202,
+        "p95": 1.7243
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_drop",
+      "trial": 1,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 114688,
+      "metadata_rows": 51190,
+      "rss_mib": 123.7,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2266,
+        "p95": 0.3284
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.5433,
+        "p95": 1.1863
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_array",
+      "trial": 2,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 131008,
+      "metadata_rows": 51190,
+      "rss_mib": 119.6,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2208,
+        "p95": 0.349
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.5002,
+        "p95": 1.1695
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_hex",
+      "trial": 2,
+      "passed": true,
+      "bytes": 1048863,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 131008,
+      "metadata_rows": 51190,
+      "rss_mib": 132.7,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2227,
+        "p95": 0.3307
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.4987,
+        "p95": 1.17
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_fork",
+      "trial": 2,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 126976,
+      "metadata_rows": 51190,
+      "rss_mib": 126.1,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.5524,
+        "p95": 1.337
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 1.4912,
+        "p95": 3.3277
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_drop",
+      "trial": 2,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 114688,
+      "metadata_rows": 51190,
+      "rss_mib": 137.6,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2515,
+        "p95": 0.5039
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.6525,
+        "p95": 1.5883
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_array",
+      "trial": 3,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 131008,
+      "metadata_rows": 51190,
+      "rss_mib": 124.0,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2208,
+        "p95": 0.3274
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.4961,
+        "p95": 1.2222
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_hex",
+      "trial": 3,
+      "passed": true,
+      "bytes": 1048863,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 131008,
+      "metadata_rows": 51190,
+      "rss_mib": 136.0,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.1735,
+        "p95": 0.208
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.3753,
+        "p95": 0.4917
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_fork",
+      "trial": 3,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 126976,
+      "metadata_rows": 51190,
+      "rss_mib": 131.0,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.2971,
+        "p95": 0.3411
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.639,
+        "p95": 1.0151
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    },
+    {
+      "case": "interleaved_drop",
+      "trial": 3,
+      "passed": true,
+      "bytes": 1114389,
+      "batch": 8,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "matched_tokens": 114688,
+      "metadata_rows": 51190,
+      "rss_mib": 123.7,
+      "decision_ms": {
+        "n": 100,
+        "median": 0.1732,
+        "p95": 0.2001
+      },
+      "with_json_ms": {
+        "n": 100,
+        "median": 0.3793,
+        "p95": 0.464
+      },
+      "verified_vectors": 100,
+      "native_scans": 0
+    }
+  ],
+  "passed": true
+}
