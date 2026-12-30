@@ -11,6 +11,9 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    **{f"reverse_small_{case}": ["--profile", "mixed10", "--batch", "8", "--reverse-batches", *opts]
+       for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
+                          ("drop", ["--drop", "interior"]))},
     **{f"{mode}_{case}": ["--profile", "mixed10", "--batch", "128",
                           "--"+mode.replace("_", "-"), *opts]
        for mode in ("reverse_batches", "storage_branch")
@@ -76,6 +79,7 @@ def measure(wire_scan=None):
                   and result["gpu_branch"] == ("--gpu-branch" in options)
                   and result["legacy_peer"] == ("--legacy-peer" in options)
                   and result["storage_branch"] == branch and result["reverse_batches"] == reverse
+                  and ("--batch" not in options or result["batch"] == int(options[options.index("--batch")+1]))
                   and (not (reverse or branch) or (result["metadata_rows"] == 51190 + 16*branch
                        and result["matched_tokens"] == (114688 if "--drop" in options else
                                                          126976 if "--fork" in options else 131008)))
@@ -97,7 +101,7 @@ def measure(wire_scan=None):
                                              or result["suffix_tokens"] >= 4096)
                        or fresh["native_scans"] == 100)
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
-            rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"],
+            rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"], batch=result["batch"],
                              other_scopes=others, gpu_branch=result["gpu_branch"], legacy_peer=result["legacy_peer"],
                              storage_branch=branch, reverse_batches=reverse,
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],

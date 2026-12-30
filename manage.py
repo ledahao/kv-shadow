@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.20"
+VERSION = "1.3.21"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -683,10 +683,14 @@ def lifecycle_stamp(root, d):
     return file_stamp(root / MARK), (file_stamp(root / RECEIPTS) if d.get("tracks_outputs") else None)
 
 
-def verify_timer_install(root, d, original):
+def verify_instance(root, d, original, phase):
     require(metadata(root) == d and lifecycle_stamp(root, d) == original,
-            "installation changed during timer setup or rollback")
+            f"installation changed during {phase}")
     validate(root, d)
+
+
+def verify_timer_install(root, d, original):
+    verify_instance(root, d, original, "timer setup or rollback")
 
 
 def disable(root, d, original):
@@ -920,6 +924,7 @@ def install(root, args):
     private = bool(args.bootstrap_runtime)
     if os.path.lexists(root):
         d = metadata(root)
+        original = lifecycle_stamp(root, d)
         validate(root, d)
         require(d["source"] == src and d["config"] == c,
                 "different release or configuration, use a separate prefix")
@@ -928,6 +933,8 @@ def install(root, args):
         if c["systemd"]:
             check_timer(root, True)
             ctl("is-active", timer_paths(root)[1][0].name)
+        if not args.dry_run or c["systemd"]:
+            verify_instance(root, d, original, "repeat install")
         return dict(**status(root, d), changed=False)
     if c["systemd"]:
         check_timer(root, False)
@@ -1248,6 +1255,7 @@ def main(args):
         if args.action == "sample":
             return root, sample(root, d)
         if args.action == "doctor":
+            original = lifecycle_stamp(root, d)
             if d["config"]["generation"]:
                 from kvshadow.hardware import require_tier
                 require_tier()
@@ -1256,6 +1264,7 @@ def main(args):
             if d["config"]["systemd"]:
                 check_timer(root, True)
                 ctl("is-active", timer_paths(root)[1][0].name)
+            verify_instance(root, d, original, "doctor")
         return root, status(root, d)
 
 

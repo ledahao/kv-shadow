@@ -425,6 +425,52 @@ class Agent(unittest.TestCase):
             finally:
                 child.terminate()
 
+    def test_short_drain_interrupts_stalled_tokenizer_and_releases_writer(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            binary = root / "blocked"
+            binary.write_text(f"#!{sys.executable}\n"
+                              "import pathlib, sys, time\n"
+                              "sys.stdin.readline()\n"
+                              "pathlib.Path(__file__).with_name('busy').touch()\n"
+                              "time.sleep(20)\n")
+            binary.chmod(0o700)
+            tokenizer = root / "vocab"
+            tokenizer.write_bytes(b"fixture")
+            digest = hashlib.sha256(b"fixture").hexdigest()
+            cmd = [sys.executable, "-B", "manage.py", "agent-sink", root, "--binary", binary,
+                   "--tokenizer", tokenizer, "--sha256", digest, "--model", "m", "--drain-seconds", "1"]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                    self.assertEqual(json.loads(proc.stdout.readline())["state"], "ready")
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(2)
+                        client.connect(str(root / "publish.sock"))
+                        event = dict(model="m", request=dict(model="m"), scope="a"*64,
+                                     count=3, ticket="x"*32)
+                        client.sendall(json.dumps(event).encode() + b"\n")
+                        end = time.monotonic() + 3
+                        while not (root / "busy").exists() and time.monotonic() < end:
+                            time.sleep(.01)
+                        self.assertTrue((root / "busy").exists())
+                        start = time.monotonic()
+                        proc.terminate()
+                        out, err = proc.communicate(timeout=8)
+                        self.assertLess(time.monotonic() - start, 3)
+                    self.assertEqual(proc.returncode, 0, err)
+                    self.assertEqual([json.loads(line)["state"] for line in out.splitlines()],
+                                     ["draining", "drained"])
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            summary = json.loads((root / "summary.json").read_bytes())
+            self.assertEqual((summary["late_during_drain"], summary["skipped"], summary["pending"]),
+                             (1, 1, 0))
+            self.assertNotIn("verified", summary)
+            with Writer(root):
+                self.assertFalse((root / "publish.sock").exists())
+
     def test_v6_sigterm_finishes_current_request_and_releases_owner(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
             root = Path(folder).resolve()

@@ -387,6 +387,27 @@ else:
         self.assertTrue(bad_link.is_symlink())
         self.assertFalse(path.exists())
 
+    def test_doctor_and_repeat_install_cannot_report_success_after_a_probe_edit(self):
+        import manage
+
+        self.call("install", "--native", "off")
+        file = self.root / "kvshadow" / "p0.py"
+        saved = file.read_bytes()
+        self.addCleanup(os.umask, os.umask(0o077))
+        for command, check in ((["doctor"], "self_test"),
+                               (["install", "--native", "off"], "verify_engine")):
+            file.write_bytes(saved)
+            with (self.subTest(command=command),
+                  patch.object(manage, check, side_effect=lambda *_: file.write_bytes(b"operator")),
+                  patch.object(sys, "path", list(sys.path))):
+                args = manage.parser().parse_args([*command, "--prefix", str(self.root)])
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    manage.main(args)
+                self.assertEqual(file.read_bytes(), b"operator")
+                self.call("uninstall", fail=True)
+        file.write_bytes(saved)
+        self.call("uninstall")
+
     def test_install_self_test_checks_actual_nexus_measurements(self):
         import manage
 

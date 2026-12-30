@@ -236,15 +236,23 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             raise TimeoutError("no resident receipt")
         probe("after-hot")
         settled()
-        # Confirm primary residency is keyed by the prefix as well as the group.
-        absent = [make_offload_key(bytes.fromhex("f"*64), gid) for gid, _ in chunks]
-        check(len(set(absent)) == len(keys) and set(absent).isdisjoint(keys),
-              "aliased absent prefix")
+        # A completely unrelated key cannot expose a prefix shortened by
+        # an adapter. Vary each byte independently at the same group ID.
+        # Keep the final-byte variants for the file-tier probes below.
+        absent = set()
+        altered_prefixes = []
         req = ReqContext(req_id="absent-primary")
         primary.on_new_request(req)
         try:
-            for key in absent:
-                check(primary.lookup(key, req) == LookupResult.MISS, "false primary prefix hit")
+            for gid, prefix in chunks:
+                raw = bytes.fromhex(prefix)
+                for pos in range(len(raw)):
+                    changed = raw[:pos] + bytes([raw[pos] ^ 1]) + raw[pos+1:]
+                    key = make_offload_key(changed, gid)
+                    check(key not in keys and key not in absent, "aliased absent prefix")
+                    absent.add(key)
+                    check(primary.lookup(key, req) == LookupResult.MISS, "false primary prefix hit")
+                altered_prefixes.append(changed.hex())
         finally:
             primary.on_request_finished(req)
         # Independently substitute each prefix on the secondary lookup
@@ -252,7 +260,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         for attempt, group in enumerate(reversed(range(len(keys))), 1):
             time.sleep(.26)  # honour the normal Inbox admission interval
             altered = chunks.copy()
-            altered[group] = [chunks[group][0], "f"*64]
+            altered[group] = [chunks[group][0], altered_prefixes[group]]
             missing = dict(message, chunks=altered)
             deadline = time.monotonic()+2
             negative = "d"*64 if attempt == 1 else f"{attempt:064x}"

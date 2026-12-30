@@ -9,6 +9,43 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_engine_row_cannot_disagree_with_its_prefetch_receipt(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            for field, value in (("consumed_ticket", "8"*64), ("consumed_tokens", 0),
+                                 ("consumed", False), ("pending_to_ready", False),
+                                 ("prefix_changed", True), ("submitted", False), ("ready", False)):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    row[field] = value
+                    report(case)
+                del row[field]
+            row.update(consumed_ticket=proof["ticket"], consumed_tokens=480, consumed=True,
+                       ready=True, submitted=True, pending_to_ready=True, prefix_changed=False)
+            result = report(case)
+            self.assertTrue(result.get("comparisons", {}).get(
+                "demand_to_candidate", result)["prefetch_attributable"])
+            del proof["consumed_ticket"]
+            row.update(consumed_ticket=None, consumed=False, consumed_tokens=0)
+            proof["tokens"] = 0
+            self.assertEqual(report(case)["arms"]["candidate"]["resolution_pct"], 100)
+            proof["consumed"] = None
+            with self.assertRaises(ValueError):
+                report(case)
+            row["consumed"] = None
+            self.assertEqual(report(case)["arms"]["candidate"]["unresolved"], 1)
+
+    def test_ready_outside_tool_deadline_is_not_valid_prefetch_evidence(self):
+        case = dict(three_arm_evidence(), source="isolated")
+        proof = case["candidate"]["requests"][0]["prefetch"]
+        for deadline in (49, 80, True, None, 3051):
+            with self.subTest(deadline=deadline), self.assertRaises(ValueError):
+                proof["deadline_ms"] = deadline
+                report(case)
+        proof["deadline_ms"] = 110
+        self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+
     def test_pair_requires_consistent_request_scope_and_ticket(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

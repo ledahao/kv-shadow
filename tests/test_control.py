@@ -451,6 +451,28 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(client.path.is_socket() and alias.is_socket())
         self.assertFalse(inbox.pending())
 
+    def test_receipt_at_deadline_is_not_ready_and_echo_must_match(self):
+        inbox = Inbox(self.agent, "b"*64, 1 << 24, 4096)
+        self.addCleanup(inbox.close)
+        ctl = self.open(True)
+        self.assertTrue(ctl.handle(dict(self.query, tool_remaining_ms=500))["submitted"])
+        key = self.query["key"]
+        start = ctl.tickets[key]["start"]
+        deadline = ctl.tickets[key]["deadline"]
+        inbox.sock.sendto(json.dumps([key, deadline, True]).encode(),
+                          str(ctl.channels["west"].path))
+        with patch("time.monotonic", return_value=deadline + 1):
+            self.assertEqual(ctl.handle(self.stats).get("ready", 0), 0)
+            receipt = dict(self.feedback, request_mono=deadline + .1, consumed_tokens=0)
+            for invalid in (None, False, start, deadline + .1):
+                with self.assertRaises(ValueError):
+                    ctl.handle(dict(receipt, deadline_mono=invalid))
+            self.assertEqual(ctl.handle(self.stats)["pending"], 1)
+            result = ctl.handle(dict(receipt, deadline_mono=deadline))
+        self.assertEqual(result["deadline_mono"], deadline)
+        self.assertFalse(result["ready"])
+        self.assertIs(result["consumed"], False)
+
     def test_invalid_ready_and_negative_proofs_do_not_score(self):
         inbox = Inbox(self.agent, "b"*64, 1 << 24, 4096)
         self.addCleanup(inbox.close)

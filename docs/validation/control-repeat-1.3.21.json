@@ -1,0 +1,906 @@
+{
+  "schema": "kv-shadow.control-repeat.v1",
+  "source": "synthetic",
+  "rows": [
+    {
+      "case": "compact_suffix_32769",
+      "trial": 1,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": true,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1048863,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.249,
+          "p95": 0.4377
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7426,
+          "p95": 1.8888
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2498,
+          "p95": 0.4281
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7413,
+          "p95": 1.9215
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 129.4
+    },
+    {
+      "case": "suffix_32769",
+      "trial": 1,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2579,
+          "p95": 0.4482
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.8481,
+          "p95": 2.2079
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2738,
+          "p95": 0.4704
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 1.0372,
+          "p95": 2.2903
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 119.1
+    },
+    {
+      "case": "fork_tight_fields",
+      "trial": 1,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": "tight-fields",
+      "scope_last": true,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114380,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2451,
+          "p95": 0.2654
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.8218,
+          "p95": 1.4668
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2481,
+          "p95": 0.2702
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.8598,
+          "p95": 1.3769
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 116.6
+    },
+    {
+      "case": "compact_suffix_32769",
+      "trial": 2,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": true,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1048863,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2414,
+          "p95": 0.3438
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.711,
+          "p95": 1.8105
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2372,
+          "p95": 0.3335
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6843,
+          "p95": 1.4508
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 125.9
+    },
+    {
+      "case": "suffix_32769",
+      "trial": 2,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2148,
+          "p95": 0.284
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6815,
+          "p95": 1.2402
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2088,
+          "p95": 0.2922
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6572,
+          "p95": 1.2477
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 125.3
+    },
+    {
+      "case": "fork_tight_fields",
+      "trial": 2,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": "tight-fields",
+      "scope_last": true,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114380,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2438,
+          "p95": 0.3324
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7976,
+          "p95": 1.6761
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.238,
+          "p95": 0.3116
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7643,
+          "p95": 1.4883
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 114.7
+    },
+    {
+      "case": "compact_suffix_32769",
+      "trial": 3,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": true,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1048863,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2323,
+          "p95": 0.3433
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6824,
+          "p95": 1.4979
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2311,
+          "p95": 0.321
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6917,
+          "p95": 1.2611
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 128.6
+    },
+    {
+      "case": "suffix_32769",
+      "trial": 3,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2188,
+          "p95": 0.2881
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7115,
+          "p95": 1.3128
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.208,
+          "p95": 0.3137
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6407,
+          "p95": 1.4227
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 117.1
+    },
+    {
+      "case": "fork_tight_fields",
+      "trial": 3,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": "tight-fields",
+      "scope_last": true,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114380,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2368,
+          "p95": 0.3165
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7511,
+          "p95": 1.3787
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2358,
+          "p95": 0.3069
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7558,
+          "p95": 1.3411
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 116.0
+    },
+    {
+      "case": "compact_suffix_32769",
+      "trial": 4,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": true,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1048863,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2105,
+          "p95": 0.2865
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6276,
+          "p95": 1.1249
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2242,
+          "p95": 0.3021
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6599,
+          "p95": 1.3336
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 127.6
+    },
+    {
+      "case": "suffix_32769",
+      "trial": 4,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2062,
+          "p95": 0.2569
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6362,
+          "p95": 1.0762
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2112,
+          "p95": 0.2717
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6553,
+          "p95": 1.1496
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 119.4
+    },
+    {
+      "case": "fork_tight_fields",
+      "trial": 4,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": "tight-fields",
+      "scope_last": true,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114380,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.217,
+          "p95": 0.2764
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7083,
+          "p95": 1.0953
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2126,
+          "p95": 0.2637
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6585,
+          "p95": 1.2026
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 119.5
+    },
+    {
+      "case": "compact_suffix_32769",
+      "trial": 5,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": true,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1048863,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2203,
+          "p95": 0.2881
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6984,
+          "p95": 1.0552
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2106,
+          "p95": 0.2599
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6317,
+          "p95": 0.8834
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 124.8
+    },
+    {
+      "case": "suffix_32769",
+      "trial": 5,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 32769,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 98240,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.205,
+          "p95": 0.2599
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6467,
+          "p95": 1.0083
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2057,
+          "p95": 0.2757
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.6396,
+          "p95": 0.9562
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 121.0
+    },
+    {
+      "case": "fork_tight_fields",
+      "trial": 5,
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": "tight-fields",
+      "scope_last": true,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "wire_scan": true,
+      "wire_bytes": 1114380,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 128,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2252,
+          "p95": 0.2771
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7317,
+          "p95": 1.1605
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 0.2303,
+          "p95": 0.2815
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 0.7357,
+          "p95": 1.0623
+        },
+        "verified_vectors": 100,
+        "native_scans": 100
+      },
+      "peak_rss_mib": 123.8
+    }
+  ]
+}

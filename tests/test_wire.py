@@ -435,6 +435,40 @@ class WireTests(unittest.TestCase):
                 ctl.reset(0)
                 self.assertFalse(ctl.index.tails)
 
+    def test_small_reverse_batches_share_endpoints_but_never_bypass_rank_checks(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        _, _, *batch, _, _, _ = events()
+        for fault in (None, "drop", "expired", "reparent"):
+            with self.subTest(fault=fault), patch("time.time", return_value=10000) as clock:
+                ctl = Control(cfg)
+                self.addCleanup(ctl.close)
+
+                def store(i, rows=batch, op="store", parent=None):
+                    for row in rows:
+                        ctl.handle(dict(row, op=op, stamp_ms=int(clock.return_value*1000),
+                                        parent=parent if parent is not None else self.keys[i-1] if i else "",
+                                        hashes=self.keys[i:i+1]))
+
+                for i in range(len(self.keys)-1, 0, -1):
+                    if i == 1492 and fault == "expired":
+                        clock.return_value += 90
+                    store(i)
+                self.assertLessEqual(len(ctl.index.tails), 17)
+                if fault == "reparent":
+                    store(1493, batch[:1], parent="a"*64)
+                elif fault == "drop":
+                    store(1493, batch[:1], op="drop")
+                store(0)
+                ns, = ctl.index.counts
+                run = ctl.index.runs[ns][0]
+                end = 1493 if fault else len(self.keys)
+                self.assertLessEqual(len(run), end)
+                self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), end*16)
+                if not fault:
+                    self.assertEqual(run, self.keys)
+                    self.assertEqual(ctl.syntax[self.scope].hashes, self.keys)
+                    self.assertFalse(ctl.index.tails)
+
     def test_reorder_memory_bound_and_namespace_isolation(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         ctl = Control(cfg)

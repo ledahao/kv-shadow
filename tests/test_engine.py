@@ -217,6 +217,7 @@ class OffloadingSpecFactory:
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
                       "SECONDARY_GROUP_ONLY", "SORT_KEYS", "SUBSET_ONLY", "RECLAIM_HOT",
                       "ORPHAN_REQ", "ORPHAN_JOB", "COLD_LEAK", "COLD_EARLY_MISS",
+                      "TRUNCATED_OFFLOAD_KEY", "TRUNCATED_PRIMARY", "TRUNCATED_SECONDARY",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -278,6 +279,7 @@ LookupResult = NS(**{s:NS(name=s) for s in ("HIT","HIT_PENDING","MISS","RETRY")}
 ScheduleEndContext = namedtuple("ScheduleEndContext", "pending finished")
 def ReqContext(req_id): return NS(req_id=req_id)
 def make_offload_key(raw, group):
+    if os.getenv("KV_TEST_TRUNCATED_OFFLOAD_KEY"): raw = raw[:16]
     return raw if os.getenv("KV_TEST_IGNORE_GROUP") else raw + bytes([group])
 """,
     "config.py": """
@@ -401,6 +403,11 @@ class Manager(ParentManager):
         self.retried = set()
         self.view = None
     def lookup(self, key, req):
+        if (self.view is not None and key not in self.spec.keys
+                and any(other[:-2] == key[:-2] and other[-1] == key[-1] for other in self.spec.keys)
+                and os.getenv("KV_TEST_TRUNCATED_" +
+                              ("SECONDARY" if req.req_id.startswith("kvshadow-") else "PRIMARY"))):
+            return L.HIT
         if req.req_id == "kvshadow-"+"e"*64:
             if os.getenv("KV_TEST_COLD_EARLY_MISS") and key[-1] == 2: return L.MISS
             if key not in self.spec.keys and key not in self.retried:

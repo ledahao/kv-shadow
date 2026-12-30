@@ -144,7 +144,17 @@ class ControlIndex(Index):
                 return  # every row is already accounted for
             if parent and (entry := self.rows.get((ns, last))) and entry[1] == full:
                 key = ns, parent
-                self.tails[key] = last, len(hashes), now
+                size, stamp = len(hashes), now
+                # Tiny reverse-ordered stores would evict the far end of
+                # a 128K sequence before the head arrives. Coalesce adjacent
+                # hints only, keeping validation and damage from a stale
+                # interior row bounded to a single 128-block segment.
+                if size < 128 and (suffix := self.tails.get((ns, last))):
+                    end, length, at = suffix
+                    if size + length <= 128 and at <= now < at + self.ttl:
+                        del self.tails[ns, last]
+                        last, size, stamp = end, size + length, at
+                self.tails[key] = last, size, stamp
                 self.tails.move_to_end(key)
                 if len(self.tails) > 1024:
                     self.tails.popitem(last=False)
@@ -419,7 +429,7 @@ class Control:
             for key, at, pending in channel.receipts():
                 ticket = self.tickets.get(key)
                 if (ticket and name == ticket["backend"] and ticket["submitted"]
-                        and ticket["start"] <= at <= ticket["deadline"] and "ready" not in ticket):
+                        and ticket["start"] <= at < ticket["deadline"] and "ready" not in ticket):
                     ticket.update(ready=at, pending=pending)
                     self.stats["ready"] += 1
                     self.stats["pending_to_ready"] += int(pending)
@@ -701,6 +711,7 @@ class Control:
             if field in event:
                 check(type(event[field]) is type(expected) and event[field] == expected)
         for field, expected in (("ready_mono", ticket.get("ready")),
+                                ("deadline_mono", ticket["deadline"] if ticket["submitted"] else None),
                                 ("submit_mono", ticket["start"] if ticket["submitted"] else None)):
             if field in event:
                 check(event[field] is None if expected is None else
@@ -762,7 +773,8 @@ class Control:
             history["hit"] += int(cached >= ticket["hit"])
         return dict(ok=True, consumed=consumed, ready="ready" in ticket,
                     pending_to_ready=ticket.get("pending"), ready_mono=ticket.get("ready"),
-                    submit_mono=ticket["start"] if ticket["submitted"] else None)
+                    submit_mono=ticket["start"] if ticket["submitted"] else None,
+                    deadline_mono=ticket["deadline"] if ticket["submitted"] else None)
 
     def handle(self, event):
         check(not self.closed)

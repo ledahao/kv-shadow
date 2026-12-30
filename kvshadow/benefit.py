@@ -61,6 +61,12 @@ def receipt(arm, row, evidence, success, cached, request, end):
             validate(amount(t) <= end + .001)
     if submit is not None:
         validate((ready is None or submit <= ready) and (request is None or submit <= request))
+    if "deadline_ms" in evidence:
+        # Same monotonic origin as submit_ms. The tool can return before
+        # or after its estimate, but the engine never acknowledges at expiry.
+        deadline = amount(evidence["deadline_ms"])
+        validate(submit is not None and 0 < deadline - submit <= 3000
+                 and (ready is None or ready < deadline))
     if "ready" in evidence:
         validate(evidence["ready"] is (ready is not None))
     changed = evidence.get("prefix_changed", False)
@@ -195,6 +201,8 @@ def measure(arm, data, currency, slo, tickets):
                 covered += n
                 reused += cached
         evidence = row.get("prefetch")
+        if evidence is not None:
+            validate(isinstance(evidence, dict))
         if "ticket" in row:
             validate(evidence is not None and digest(row["ticket"])
                      and row["ticket"] == evidence["ticket"])
@@ -207,6 +215,15 @@ def measure(arm, data, currency, slo, tickets):
             tickets.add(evidence["ticket"])
             dispatched += 1
             used, known_result = receipt(arm, row, evidence, success, cached, request, seconds * 1000)
+            # Compare engine echoes against the independently resolved
+            # result. A request field cannot fill in absent ticket data.
+            verify_echoes(row, evidence, ("submitted", "consumed_ticket", "pending_to_ready",
+                                          "submit_ms", "ready_ms", "deadline_ms"))
+            observed = dict(consumed_tokens=evidence.get("tokens"),
+                            consumed=bool(used) if known_result else None,
+                            prefix_changed=evidence.get("prefix_changed", False),
+                            ready=evidence.get("ready_ms") is not None)
+            verify_echoes(row, observed, observed)
             submit = evidence.get("submit_ms")
             if submit is not None:
                 validate(submit >= last_submit)
