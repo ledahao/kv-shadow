@@ -43,7 +43,11 @@ def verify_echoes(record, owner, fields):
 
 def receipt(arm, row, evidence, success, cached, request, end):
     """Return (consumed, resolved). Missing evidence is unknown."""
-    verify_echoes(evidence, arm, ("generation", "group", "workload", "storage_generation"))
+    verify_echoes(evidence, arm, ("generation", "group", "workload", "storage_generation", "epoch"))
+    if "epoch" in evidence:
+        validate("epoch" in arm)
+    if "cache_source" in evidence:
+        validate(evidence["cache_source"] == "engine" and cached is not None)
     if "storage_generation" in evidence:
         validate(digest(evidence["storage_generation"]))
     verify_echoes(evidence, row, ("pair", "input_tokens", "cached_tokens",
@@ -124,6 +128,8 @@ def measure(arm, data, currency, slo, tickets):
         validate(digest(arm["layout_id"]))
     if "storage_generation" in arm:
         validate(digest(arm["storage_generation"]))
+    if "epoch" in arm:
+        validate(isinstance(arm["epoch"], str) and 0 < len(arm["epoch"]) <= 96)
     rate = arm.get("group_hour")
     if rate is not None:
         amount(rate, True)
@@ -144,7 +150,10 @@ def measure(arm, data, currency, slo, tickets):
     known = reused = covered = 0
     receipt_layout = arm.get("layout_id")
     for row in series:
-        verify_echoes(row, arm, ("generation", "group", "workload", "layout_id", "storage_generation"))
+        verify_echoes(row, arm, ("generation", "group", "workload", "layout_id", "storage_generation",
+                                 "epoch"))
+        if "epoch" in row:
+            validate("epoch" in arm)
         if "layout_id" in row:
             validate(digest(row["layout_id"]))
         if "storage_generation" in row:
@@ -259,6 +268,8 @@ def report(data):
     elif any(data[k].get("storage_generation") != data["baseline"].get("storage_generation")
              for k in arms):
         reason = "different_storage_generation"
+    elif any(data[k].get("epoch") != data["baseline"].get("epoch") for k in arms):
+        reason = "different_engine_epoch"
     elif any(data[k].get("layout_id") != data["baseline"].get("layout_id") for k in arms):
         reason = "different_cache_layout"
     elif any(list(left) != list(right) or any(

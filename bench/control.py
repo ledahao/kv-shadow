@@ -28,6 +28,10 @@ def main():
     parser.add_argument("--new-scope", action="store_true", help="unseen scope on every request")
     parser.add_argument("--other-scopes", type=int, default=0,
                         help="insert this many short sessions before querying the retained index")
+    parser.add_argument("--gpu-branch", action="store_true",
+                        help="store an unrelated short GPU prefix under the same scope")
+    parser.add_argument("--legacy-peer", action="store_true",
+                        help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
                         help="retain metadata but age every store past its 90 second lifetime")
     parser.add_argument("--renew", choices=("all", "partial", "rolling", "batched", "live-batched",
@@ -55,6 +59,10 @@ def main():
     if not 1 <= args.batch <= 16384:
         parser.error("batch must be 1..16384")
     profile = args.profile
+    if (args.gpu_branch or args.legacy_peer) and profile != "mixed10":
+        parser.error("GPU branch and legacy peer require mixed10")
+    if args.gpu_branch and (args.other_scopes or args.expired or args.new_scope or args.renew):
+        parser.error("GPU branch requires a live mixed10 fixture")
     if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
                               or args.new_scope or args.refresh or args.renew or args.expired):
         parser.error("use 1..128 other scopes with a live mixed10 fixture")
@@ -76,7 +84,9 @@ def main():
         groups = [dict(id=i, tokens=span, window=4 if i == 0 else None)
                   for i, span in enumerate(spans)]
         layout = Layout(unit, groups)
-        for src in config["sources"].values():
+        for name, src in config["sources"].items():
+            if args.legacy_peer and name == "east":
+                continue
             src.update(groups=groups, protocol=2, layout_id=layout.signature)
     control = Control(config)
     east, west, *batch, q, _, _ = events()
@@ -172,6 +182,12 @@ def main():
                                     stamp_ms=int(time.time()*1000)))
             else:
                 expected = min(expected, pos*unit // alignment * alignment)
+        if args.gpu_branch:
+            branch = [hashlib.sha256(f"gpu-0-{i}".encode()).hexdigest() for i in range(16)]
+            for record in batch:
+                store(dict(record, medium="GPU"), branch, layout_id=layout.signature, group=9)
+            if len(control.index.rows) != 51206 or control.index.evictions:
+                raise RuntimeError("unexpected GPU branch eviction")
         if args.other_scopes:
             for i in range(args.other_scopes):
                 # Each new session issues a small, complete TP8 store with
@@ -234,6 +250,7 @@ def main():
                               minify=args.minify, json_style=args.json_style, scope_last=args.scope_last,
                               reference=args.reference, input_tokens=131072, new_scope=args.new_scope,
                               expired=args.expired, renew=args.renew, other_scopes=args.other_scopes,
+                              gpu_branch=args.gpu_branch, legacy_peer=args.legacy_peer,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

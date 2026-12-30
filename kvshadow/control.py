@@ -9,7 +9,7 @@ from .catalog import Index
 from .decision import choose
 from .hardware import is_gb10, restricted
 from .hints import LIMIT, Channel, digest
-from .layout import Layout
+from .layout import Group, Layout
 from .local import Writer
 from .metrics import ratio
 from .native import private_dir
@@ -135,6 +135,9 @@ class Control:
               and type(self.size) is int and 8 <= self.size <= 4096
               and isinstance(self.sources, dict) and 1 <= len(self.sources) <= 32)
         self.layouts = {}
+        # Protocol 1 has one full-history group. Keep it separate from
+        # protocol 2 for hints and receipts, but use the same lookup path.
+        self.single = Group(0, self.size)
         for name, src in self.sources.items():
             check(re.fullmatch(r"[\w.-]{1,96}", name)
                   and digest(src.get("generation", self.generation))
@@ -289,13 +292,13 @@ class Control:
             stream = name, rank
             check(0 <= age < 2000 and event["stamp_ms"] >= self.watermarks.get(stream, 0))
             layout = self.layouts.get(name)
-            group = None
             if layout:
                 check(event["layout_id"] == layout.signature and type(event["group"]) is int)
                 group = layout.ids[event["group"]]
             else:
                 check(type(event.get("group", 0)) is int and event.get("group", 0) == 0
                       and "layout_id" not in event)
+                group = self.single
             hashes = blocks(event.get("hashes", []))
             check(op == "clear" or hashes)
             unique = set(hashes)
@@ -312,34 +315,48 @@ class Control:
                     self.invalidate()
                 elif op in ("drop", "clear") or self.index.reparents != old_parents:
                     self.invalidate(name, scope)
-            if layout and not group.window:
+            if not group.window:
                 slots = self.projections.setdefault(scope, {})
                 self.touch_scope(self.projections, scope, now)
                 ns = self.index.namespace(row)
                 slots[name, event["medium"], group.id] = ns, group.tokens // self.size
             # Retain only the syntax of a verified dense input, never evidence
             # of residency. Every prediction still checks all native groups.
-            if op == "store" and hashes and (not group or group.tokens == self.size):
+            if op == "store" and hashes and group.tokens == self.size:
                 key = event["scope"]
                 values = [self.index.canonical.get(h, h) for h in hashes]
                 prior = self.syntax.get(key)
                 if not event.get("parent"):
                     # A repaired head may be just one shard of the first
                     # chunk. Renew the longer syntax only on full replay.
-                    if not (prior and prior.fresh(now) and len(values) < len(prior.hashes)
-                            and values == prior.hashes[:len(values)]):
+                    if not (prior and prior.fresh(now) and len(values) < len(prior.hashes)):
                         self.syntax[key] = Sequence(now)
                         self.syntax[key].extend(values)
                     else:
+                        # A short, unrelated root from another tier must not
+                        # displace the live dense vector. A mismatch cancels
+                        # replay without renewing its lifetime.
                         prior.replay("", values, now)
                     self.touch_scope(self.syntax, key, now)
                 elif (prior and prior.hashes[-1] == event["parent"]
                       and len(prior.hashes)+len(hashes) <= 16384 and prior.seen.isdisjoint(unique)):
                     prior.extend(values)
                 elif prior:
-                    prior.replay(event["parent"], values, now)
+                    # A distinct branch can itself become the longest. Use
+                    # only an independently assembled, live run in THIS
+                    # namespace, not a speculative head or a cached suffix.
+                    run = self.index.runs.get(ns) if not group.window else None
+                    if (run and len(prior.hashes) < len(run[0]) <= 16384
+                            and run[0][-1] == values[-1] and run[0][0] != prior.hashes[0]
+                            and run[2] <= now//1000 < run[1]+self.index.ttl
+                            and len(set(run[0])) == len(run[0])):
+                        self.syntax[key] = Sequence(run[1]*1000)
+                        self.syntax[key].extend(run[0])
+                        self.touch_scope(self.syntax, key, now)
+                    else:
+                        prior.replay(event["parent"], values, now)
             sequence = self.syntax.get(scope)
-            if layout and sequence:
+            if sequence:
                 if group.tokens == self.size and op == "store":
                     for ns, step in self.projections.get(scope, {}).values():
                         sequence.attest(self.index, ns, step)
@@ -360,12 +377,11 @@ class Control:
 
     def match(self, name, medium, scope, keys, verified=0):
         layout = self.layouts.get(name)
-        if not layout:
-            return self.entry(name, medium, scope, "lookup", keys)
         if not self.index.counts:
             return 0
         end = len(keys)*self.size
-        end -= end % layout.alignment
+        if layout:
+            end -= end % layout.alignment
         segments = {}
         slots = self.projections.get(scope, {})
         sequence = self.syntax.get(scope)
@@ -416,6 +432,8 @@ class Control:
             record["hashes"] = segments[index]
             return self.index.apply(record, validated_lookup=True)
 
+        if not layout:
+            return lookup(self.single, end) if end else 0
         # Solve for the same endpoint in all groups. Moving the endpoint
         # back requires checking each sliding window again.
         for group in layout.groups:
@@ -527,8 +545,7 @@ class Control:
               and type(count) is int and 0 < count <= 131073 and type(event["stamp_ms"]) is int
               and 0 <= now - number(event["stamp_ms"], 10**14) < 2000)
         prior = self.syntax.get(event["scope"])
-        keys = prediction_keys(event, self.size, count, prior, now,
-                               segmented=len(self.layouts) == len(self.sources))
+        keys = prediction_keys(event, self.size, count, prior, now, segmented=True)
         vector = event.get("hashes")
         verified = vector.count if isinstance(vector, Prefix) else 0
         wait = number(event.get("tool_remaining_ms", 0), 3000)
@@ -644,7 +661,8 @@ class Control:
             check(type(at) in (int, float) and ticket["start"] <= at <= time.monotonic())
         cached = event["cached_tokens"]
         check(cached is None or type(cached) is int and 0 <= cached <= count)
-        check(cached is None or event.get("source") == "engine")
+        check(cached is None or (event.get("source") == "engine"
+                                 and event.get("cache_source", "engine") == "engine"))
         if event.get("consumed_ticket") is None and event.get("consumed_tokens") is not None:
             check(type(event["consumed_tokens"]) is int and event["consumed_tokens"] == 0)
         if ticket["tool"] and ticket["hit"]:

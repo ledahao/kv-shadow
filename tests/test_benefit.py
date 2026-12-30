@@ -9,6 +9,34 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_candidate_cannot_claim_credit_from_another_engine_boot_or_estimate(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            for name in ("recompute", "baseline", "candidate"):
+                if name in case:
+                    case[name]["epoch"] = "boot1"
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            for target, values in ((proof, dict(epoch="boot2", cache_source="prediction")),
+                                   (row, dict(epoch="boot2"))):
+                for key, value in values.items():
+                    target[key] = value
+                    with self.subTest(key=key), self.assertRaises(ValueError):
+                        report(case)
+                    del target[key]
+            proof.update(epoch="boot1", cache_source="engine")
+            row.update(epoch="boot1", cache_source="engine")
+            self.assertTrue(report(case)["paired"])
+            case["baseline"]["epoch"] = "boot2"
+            d = report(case)
+            self.assertFalse(d["paired"])
+            self.assertEqual(d["excluded_reason"], "different_engine_epoch")
+            for comparison in d.get("comparisons", {"two": d}).values():
+                self.assertIsNone(comparison["cost_saving_pct"])
+                self.assertFalse(comparison["prefetch_attributable"])
+            del case["baseline"]["epoch"]
+            self.assertFalse(report(case)["paired"])
+
     def test_storage_generation_is_separate_from_model_generation(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

@@ -169,6 +169,28 @@ class Agent(unittest.TestCase):
                 self.assertEqual(sink.forecast.stats["rejected_during_drain"], 1)
                 self.assertFalse(sink.forecast.pending)
 
+    def test_tokenizer_finishing_past_deadline_cannot_issue_unsettleable_prediction(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m", drain_seconds=1) as sink:
+                def late(*args):
+                    sink.drain_at = time.monotonic() - 2
+                    return [1, 2, 3]
+
+                event = dict(ticket="z"*32, scope="a"*64, model="m", count=3, request=dict(model="m"))
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(sink.server_address)
+                    client.sendall(json.dumps(event).encode()+b"\n")
+                    with patch("kvshadow.agent_sink.tokenize", side_effect=late):
+                        sink.handle_request()
+                self.assertFalse(sink.forecast.pending or sink.forecast.scopes)
+                self.assertFalse(sink.draining(None))
+                summary = json.loads(sink.summary.read_text())
+                self.assertEqual((summary["state"], summary["late_during_drain"], summary["skipped"]),
+                                 ("drained", 1, 1))
+
     def test_ready_callback_losing_listener_stops_before_accept(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
@@ -192,6 +214,7 @@ class Agent(unittest.TestCase):
                 sink.drain_at = time.monotonic()
                 self.assertFalse(sink.draining(notify))
                 self.assertTrue(sink.failed and sink.stopping)
+                self.assertIn("listener", sink.failure_reason)
                 self.assertEqual(json.loads(sink.summary.read_bytes())["state"], "failed")
             with Writer(root):
                 self.assertEqual(listener.read_bytes(), b"operator")

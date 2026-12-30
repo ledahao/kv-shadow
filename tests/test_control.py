@@ -335,7 +335,7 @@ class ControlTests(unittest.TestCase):
         ctl.handle(dict(self.query, tool_remaining_ms=250))
         reply = dict(self.feedback, storage_generation=self.src["generation"], epoch=self.src["epoch"])
         for change in (dict(epoch="old"), dict(storage_generation=self.cfg["generation"]),
-                       dict(layout_id="c"*64), dict(epoch=None)):
+                       dict(layout_id="c"*64), dict(epoch=None), dict(cache_source="estimate")):
             with self.assertRaises(ValueError):
                 ctl.handle(dict(reply, **change))
         stats = ctl.handle(self.stats)

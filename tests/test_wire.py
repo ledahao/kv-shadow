@@ -389,6 +389,70 @@ class WireTests(unittest.TestCase):
         with patch("kvshadow.catalog.time.time", return_value=self.now//1000+91):
             self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys, 2048), 0)
 
+    def test_competing_tier_keeps_longer_live_vector_until_another_run_is_proven(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=7, tokens=16), dict(id=9, tokens=8)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        east, west, *batch, query, _, _ = events()
+        ctl.handle(east)
+        ctl.handle(west)
+
+        def write(group, medium, values, ranks=batch, parent=""):
+            for rank in ranks:
+                ctl.handle(dict(rank, group=group, layout_id=layout.signature,
+                                medium=medium, hashes=values, parent=parent))
+
+        write(7, "STORAGE", self.keys[1:1024:2])
+        write(9, "STORAGE", self.keys[:1024])
+        original = ctl.syntax[self.scope]
+        original.stamp -= 5000
+        stamp = original.stamp
+        branch = self.keys[1024:] + ["a"*64]
+        write(9, "GPU", branch[:16])
+        write(9, "GPU", branch[16:], batch[:-1], branch[15])
+        self.assertIs(ctl.syntax[self.scope], original)
+        self.assertEqual(original.stamp, stamp)
+        raw = json.dumps(dict(query, hashes=self.keys[:1024], input_tokens=8193)).encode()
+        fast = decode(raw, ctl.syntax)
+        self.assertEqual(fast["hashes"].count, 1024)
+        self.assertEqual(ctl.handle(fast)["matched_tokens"], 8192)
+        self.assertEqual(ctl.match("west", "GPU", self.scope, branch), 0)
+        write(9, "GPU", branch[16:], batch[-1:], branch[15])
+        self.assertEqual(ctl.syntax[self.scope].hashes, branch)
+        self.assertEqual(ctl.match("west", "GPU", self.scope, branch), 0)
+        write(7, "GPU", branch[1::2])
+        self.assertEqual(ctl.match("west", "GPU", self.scope, branch), 8192)
+        self.assertEqual(ctl.match("west", "STORAGE", self.scope, branch), 0)
+        self.assertEqual(ctl.handle(dict(decode(raw, ctl.syntax), key="2"*64))["matched_tokens"], 8192)
+
+    def test_mixed_protocol_cold_legacy_peer_does_not_expand_unseen_vector(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        layout = Layout(16, [dict(id=3, tokens=32), dict(id=0, tokens=16)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        east, west, *batch, query, _, _ = events()
+        ctl.handle(east)
+        ctl.handle(west)
+        raw = json.dumps(dict(query, hashes=self.keys, input_tokens=32769)).encode()
+        msg = decode(raw, ctl.syntax)
+        self.assertIsInstance(msg["hashes"], LiteralTail)
+        with patch.object(LiteralTail, "__getitem__", side_effect=AssertionError("materialized")):
+            self.assertEqual(ctl.handle(msg)["matched_tokens"], 0)
+        store = dict(batch[0], backend="east", storage_generation=east["storage_generation"],
+                     medium="GPU", hashes=self.keys)
+        ctl.handle(store)
+        for i, expected in enumerate((32768, 8192, 0)):
+            msg = dict(decode(raw, ctl.syntax), key=f"{i:064x}")
+            self.assertEqual(ctl.handle(msg)["matched_tokens"], expected)
+            if not i:
+                ctl.handle(dict(store, op="drop", hashes=self.keys[512:513]))
+            else:
+                ctl.handle(dict(store, op="clear", hashes=[]))
+
     def test_short_scopes_cannot_flush_live_long_vector_or_borrow_its_proofs(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         cfg["block_tokens"] = 8

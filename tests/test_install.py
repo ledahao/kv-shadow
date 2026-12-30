@@ -427,6 +427,32 @@ else:
                 self.assertEqual((stage / target).read_text(), "operator")
                 stage.rename(self.home / ("saved-" + target.replace("/", "-")))
 
+    def test_replaced_metadata_during_engine_probe_is_never_installer_owned(self):
+        import manage
+
+        args = manage.parser().parse_args(
+            ["install", "--backend", "cpu", "--cpu-mib", "8", "--vllm-python",
+             sys.executable, "--manifest", str(TIER)])
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        def edited(stage, config):
+            (stage / target).write_text("operator")
+            if failure:
+                raise ValueError("import failure")
+            return {"backend": "cpu"}
+
+        with patch.object(manage.sys, "platform", "linux"), \
+                patch("kvshadow.native.memory_available", return_value=1 << 30), \
+                patch("kvshadow.native.probe", side_effect=edited):
+            for target, failure in (("notes", False), ("kv-transfer.json", True),
+                                    ("run/notes", True), (manage.MARK, False), (manage.RECEIPTS, False)):
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    manage.install(self.root, args)
+                self.assertFalse(self.root.exists())
+                stage, = self.home.glob(".kv-stage-*")
+                self.assertEqual((stage / target).read_text(), "operator")
+                stage.rename(self.home / ("saved-" + target.replace("/", "-")))
+
     def test_offline_python_without_versioned_name(self):
         (self.home / "dirname").symlink_to(shutil.which("dirname"))
         (self.home / "python").symlink_to(sys.executable)
@@ -448,6 +474,21 @@ else:
         self.assertTrue(self.call("sample", installed=True)["sampled"])
         self.call("unstall")
         self.assertTrue(stub.exists())
+
+    def test_probe_checks_sqlite_schema_updates_and_lock_flags(self):
+        for name in ("dirname", "rm", "mktemp", "uname", "stat"):
+            (self.home / name).symlink_to(shutil.which(name))
+        (self.home / "python").symlink_to(sys.executable)
+        stub = self.home / "python3"
+        stub.write_text('#!/bin/sh\ncase "$*" in\n'
+                        ' *"alter table"*|*LOCK_NB*) exit 1 ;;\n'
+                        ' *kv-shadow.python.v1*) echo kv-shadow.python.v1 ;;\n'
+                        ' *) exit 77 ;;\nesac\n')
+        stub.chmod(0o700)
+        self.env.update(KV_SHADOW_PYTHON="", PATH=str(self.home))
+        self.assertTrue(self.call("install", "--native", "off")["changed"])
+        self.assertEqual((self.root / "interpreter").read_text().strip(), str(self.home / "python"))
+        self.call("uninstall", installed=True)
 
     def test_local_interpreter_removed_after_install(self):
         original = self.home / "python-ephemeral"

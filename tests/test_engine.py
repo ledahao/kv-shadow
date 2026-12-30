@@ -215,7 +215,8 @@ class OffloadingSpecFactory:
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
-                      "SECONDARY_GROUP_ONLY", "SORT_KEYS", "SUBSET_ONLY",
+                      "SECONDARY_GROUP_ONLY", "SORT_KEYS", "SUBSET_ONLY", "RECLAIM_HOT",
+                      "ORPHAN_REQ", "ORPHAN_JOB",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -375,6 +376,8 @@ class TieringOffloadingSpec:
 
 class Manager(ParentManager):
     def on_request_finished(self, req):
+        if os.getenv("KV_TEST_ORPHAN_REQ"): self._req_state = {req.req_id: req}
+        if os.getenv("KV_TEST_ORPHAN_JOB"): self._jobs = {999: req}
         if ((os.getenv("KV_TEST_RELEASE_HIT") and req.req_id == "kvshadow-"+"b"*64)
                 or (os.getenv("KV_TEST_RELEASE_MISS") and req.req_id == "kvshadow-"+"d"*64)):
             raise RuntimeError("simulated unfinished native request")
@@ -398,6 +401,11 @@ class Manager(ParentManager):
         self.retried = set()
         self.view = None
     def lookup(self, key, req):
+        if (os.getenv("KV_TEST_RECLAIM_HOT") and self.view is not None and
+                req.req_id == "kvshadow-"+"c"*64 and not getattr(self, "reclaimed", False)):
+            self.reclaimed = True
+            self.landing.discard(key)
+            return L.HIT_PENDING
         if os.getenv("KV_TEST_POST_MISS") and req.req_id.startswith("after-miss-"): return L.MISS
         if os.getenv("KV_TEST_GROUP_ONLY") and self.view is not None and key[-1] == 2:
             return L.HIT

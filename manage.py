@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.18"
+VERSION = "1.3.19"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -938,12 +938,17 @@ def install(root, args):
     stage = Path(tempfile.mkdtemp(dir=root.parent, prefix=".kv-stage-"))
     staged = identity(stage)
     sealed = None
+    marker = None
 
     def verify_stage():
         require(not stage.is_symlink() and not stage.is_mount() and identity(stage) == staged,
                 "staging directory changed")
-        require(lifecycle_stamp(stage, d) == sealed and (stage / MARK).read_bytes() == marker,
-                "staging metadata changed")
+        if marker is None:
+            require(not os.path.lexists(stage / MARK) and file_stamp(stage / RECEIPTS) == sealed,
+                    "staging metadata changed during engine probe")
+        else:
+            require(lifecycle_stamp(stage, d) == sealed and (stage / MARK).read_bytes() == marker,
+                    "staging metadata changed")
         validate(stage, d)
 
     try:
@@ -970,18 +975,14 @@ def install(root, args):
         elif c["generation"]:
             from kvshadow import native as backend
             (stage / "kv-transfer.json").write_text(json.dumps(backend.connector(c), indent=2) + "\n")
-        engine_check = None
-        if c["vllm_python"]:
-            from kvshadow.native import probe
-
-            engine_check = probe(stage, c)
         if c["systemd"]:
             timer_files(stage, root, c)
         d = dict(schema=SCHEMA, prefix=str(root), version=VERSION, uid=os.getuid(),
                  source=src, config=c, identity=identity(stage), private_runtime=private,
                  native=native, created_dirs=list(map(str, created)),
-                 engine_check=engine_check, tracks_outputs=True, state={"run": identity(stage / "run")})
-        (stage / RECEIPTS).write_text(json.dumps(dict(instance=d["identity"], files={})))
+                 engine_check=None, tracks_outputs=True, state={"run": identity(stage / "run")})
+        with (stage / RECEIPTS).open("x") as f:
+            json.dump(dict(instance=d["identity"], files={}), f)
         if c["disk_mib"]:
             d["state"]["cache"] = identity(stage / "cache")
             d["arena"] = identity(stage / "cache/arena")
@@ -990,9 +991,16 @@ def install(root, args):
         # Freeze the inventory before the subprocess. Neither success nor
         # failure permits adopting its extra files or deleting a local edit.
         d["files"] = inventory(stage)
-        marker = (json.dumps(d, sort_keys=True) + "\n").encode()
+        sealed = file_stamp(stage / RECEIPTS)
+        if c["vllm_python"]:
+            from kvshadow.native import probe
+
+            d["engine_check"] = probe(stage, c)
+            verify_stage()
+        data = (json.dumps(d, sort_keys=True) + "\n").encode()
         with (stage / MARK).open("xb") as f:
-            f.write(marker)
+            f.write(data)
+        marker = data
         sealed = lifecycle_stamp(stage, d)
         self_test(stage, interpreter(stage, d))
         verify_stage()

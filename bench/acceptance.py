@@ -11,6 +11,12 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    **{f"gpu_branch_{case}": ["--profile", "mixed10", "--batch", "128", "--gpu-branch", *opts]
+       for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
+                          ("drop", ["--drop", "interior"]))},
+    **{f"legacy_peer_{case}": ["--profile", "mixed10", "--batch", "128", "--legacy-peer", *opts]
+       for case, opts in (("cold", ["--new-scope"]), ("divergent", ["--suffix-tokens", "131072"]),
+                          ("fork", ["--fork"]))},
     **{f"other_scopes_{case}": ["--profile", "mixed10", "--batch", "128", "--other-scopes", "32", *opts]
        for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
                           ("drop", ["--drop", "interior"]))},
@@ -60,6 +66,14 @@ def measure(wire_scan=None):
                   and result["expired"] == ("--expired" in options)
                   and result["renew"] == renew
                   and result["other_scopes"] == others
+                  and result["gpu_branch"] == ("--gpu-branch" in options)
+                  and result["legacy_peer"] == ("--legacy-peer" in options)
+                  and (not result["gpu_branch"] or (result["metadata_rows"] == 51206
+                       and result["matched_tokens"] == {"gpu_branch_drop": 114688,
+                                                       "gpu_branch_fork": 126976}.get(case, 131008)))
+                  and (not result["legacy_peer"] or (result["metadata_rows"] ==
+                       (0 if result["new_scope"] else 51190) and result["matched_tokens"] ==
+                       (126976 if case == "legacy_peer_fork" else 0)))
                   and (not others or (result["metadata_rows"] == 51190 + 16*others
                        and result["matched_tokens"] == {"other_scopes_drop": 114688,
                                                         "other_scopes_fork": 126976}.get(case, 131008)))
@@ -73,7 +87,7 @@ def measure(wire_scan=None):
                        or fresh["native_scans"] == 100)
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"],
-                             other_scopes=others,
+                             other_scopes=others, gpu_branch=result["gpu_branch"], legacy_peer=result["legacy_peer"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,

@@ -205,7 +205,11 @@ class Handler(socketserver.StreamRequestHandler):
                         return
                     # Draining can still accept old receipts after losing
                     # the child. Do not create a new ticket from that pipe.
-                    if srv.drain_at is not None and srv.child is not None and srv.child.poll() is not None:
+                    if srv.drain_at is not None and srv.remaining() <= 0:
+                        # No feedback can be accepted after the deadline.
+                        srv.forecast.stats["skipped"] += 1
+                        srv.forecast.stats["late_during_drain"] += 1
+                    elif srv.drain_at is not None and srv.child is not None and srv.child.poll() is not None:
                         srv.forecast.stats["skipped"] += 1
                         srv.forecast.stats["tokenizer_lost_during_drain"] += 1
                     else:
@@ -230,6 +234,7 @@ class Sink(LocalServer):
         self.writer = writer
         self.child = child
         self.failed = False
+        self.failure_reason = "shadow sink stopped after tokenizer or summary failure"
         self.drain_seconds = drain_seconds
         self.state = "running"
         self.forecast = Forecast(digest, model)
@@ -256,7 +261,11 @@ class Sink(LocalServer):
         # blocking reads and tokenization, before mutating the forecast.
         try:
             self.check_summary()
-            if self.owns_listener() and not self.tokenizer_exited():
+            if not self.owns_listener():
+                # Match the outer listener check even if the owner changed
+                # while the drain notification or a frame was in flight.
+                self.failure_reason = "listener removed or replaced"
+            elif not self.tokenizer_exited():
                 return True
             self.failed = self.stopping = True
             self.save_summary()
@@ -343,7 +352,7 @@ def serve(root, binary, tokenizer, digest, model, *, notify=None, drain_seconds=
                             server.save_summary()
                         raise
                     if server.failed:
-                        raise RuntimeError("shadow sink stopped after tokenizer or summary failure")
+                        raise RuntimeError(server.failure_reason)
                     return server.state, len(server.forecast.pending)
             finally:
                 child.terminate()

@@ -17,9 +17,15 @@ fi
 if [ "$#" -eq 0 ]; then set -- --help; fi
 usable() {
     probe=$("$1" -I -B -S -c 'import sys,sqlite3,hashlib,fcntl,ssl,ctypes,socket
+db = sqlite3.connect(":memory:")
+db.execute("create table events(i integer primary key)")
+db.execute("alter table events add column outcome text")
+db.execute("insert into events values(1,?)", ("stop",))
 if (sys.version_info >= (3,11) and sqlite3.sqlite_version_info >= (3,25,0)
-        and hasattr(hashlib, "file_digest") and hasattr(fcntl, "flock")
-        and sqlite3.connect(":memory:").execute("select json_valid(1)").fetchone()[0]):
+        and callable(getattr(hashlib, "file_digest", None))
+        and callable(getattr(fcntl, "flock", None))
+        and all(type(flag) is int for flag in (fcntl.LOCK_NB, fcntl.LOCK_EX, fcntl.LOCK_SH))
+        and db.execute("select json_valid(i),outcome from events").fetchone() == (1,"stop")):
     print("kv-shadow.python.v1")' </dev/null 2>/dev/null) || return 1
     [ "$probe" = kv-shadow.python.v1 ]
 }

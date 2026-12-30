@@ -127,6 +127,19 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         check(not hook.disabled and not any(hook.inbox.stats[k]
               for k in ("failed", "errors", "expired", "rejected")), "native hint lifecycle failed")
 
+    def settled():
+        # has_pending_work describes scheduler progress, not whether every
+        # request was released. Inspect available counters only here, in
+        # the isolated fixture where there is no concurrent engine traffic.
+        check(hook.inbox.active is None and not hook.inbox.completed
+              and not hook.has_pending_work() and not manager.has_pending_work(),
+              "pending native work")
+        for name in ("_req_state", "_jobs", "_pending_load_submissions", "_deferred_releases",
+                     "_inflight_promotion_keys", "_promotion_failed_requests"):
+            if hasattr(manager, name):
+                state = getattr(manager, name)
+                check(isinstance(state, (dict, set)) and not state, "unreleased native state")
+
     def probe(name, order=None, *, empty=False):
         # Keep the oracle independent even if prepare_load mutates its input.
         if order is None:
@@ -186,6 +199,25 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         # still satisfying every singleton and the original ordered batch.
         probe("permuted", (3, 0, 4, 1, 2))
         probe("subset", (4, 0, 2))
+        settled()
+        # A second tool hint can see the entire prefix in the primary.
+        # It must acknowledge readiness without claiming a new promotion.
+        time.sleep(.26)
+        hot = "c"*64
+        deadline = time.monotonic()+2
+        check(client.submit(profile["generation"], hot, message, deadline), "hot submit failed")
+        while time.monotonic() < deadline:
+            advance()
+            replies = list(client.receipts())
+            if replies:
+                check(len(replies) == 1 and replies[0][0] == hot and replies[0][2] is False
+                      and not hook.inbox.claimed, "resident prefix promoted again")
+                break
+            time.sleep(.002)
+        else:
+            raise TimeoutError("no resident receipt")
+        probe("after-hot")
+        settled()
         # Confirm primary residency is keyed by the prefix as well as the group.
         absent = [make_offload_key(bytes.fromhex("f"*64), gid) for gid, _ in chunks]
         check(len(set(absent)) == len(keys) and set(absent).isdisjoint(keys),
@@ -219,10 +251,9 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
                   "unexpected negative probe boundary or promotion")
             # A failed promotion must not discard or overwrite resident siblings.
             probe(f"after-miss-{group}")
-        check(hook.inbox.stats["accepted"] == 1 + len(keys) and hook.inbox.stats["miss"] == len(keys)
-              and hook.inbox.stats["ready"] == 1 and hook.inbox.active is None
-              and not hook.inbox.completed and not hook.has_pending_work()
-              and not manager.has_pending_work(), "pending native work")
+            settled()
+        check(hook.inbox.stats["accepted"] == 2 + len(keys) and hook.inbox.stats["miss"] == len(keys)
+              and hook.inbox.stats["ready"] == 2, "unexpected hint counters")
         return dict(api=profile["api"], groups=len(keys), restored_bytes=sum(map(len, payload)),
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
