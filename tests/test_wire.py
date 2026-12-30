@@ -14,6 +14,36 @@ from kvshadow.wire import MAX_LINE, LiteralTail, Prefix, Sequence, decode
 
 
 class WireTests(unittest.TestCase):
+    def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
+        from bench import acceptance as bench
+        self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (12, 4))
+        self.assertLess(set(bench.SUITES["late-head"]), set(bench.SUITES["reorder"]))
+        self.assertLess(set(bench.SUITES["reorder"]), set(bench.SUITES["full"]))
+        for name, options in bench.CASES.items():
+            self.assertIn("--profile", options, name)
+
+        def runner(cmd, **kwargs):
+            drop, fork = "--drop" in cmd, "--fork" in cmd
+            result = dict(schema="kv-shadow.control-bench.v1", source="synthetic", reference=False,
+                          input_tokens=131072, wire_scan=False, profile="mixed10", batch=8, wire_bytes=100,
+                          fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100),
+                          compact="--compact" in cmd, drop="interior" if drop else None,
+                          suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
+                          storage_branch=False, late_head=True, reverse_batches=False,
+                          new_scope=False, expired=False, renew=None, other_scopes=0,
+                          metadata_rows=51190, matched_tokens=114688 if drop else 126976 if fork else 131008,
+                          peak_rss_mib=10)
+            return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
+
+        for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
+                    dict(profile="hybrid5"), dict(late_head=False), dict(reference=True)):
+            with self.subTest(bad=bad), patch.object(bench.subprocess, "run", side_effect=runner):
+                report = bench.measure(suite="late-head")
+                self.assertFalse(report["full_matrix"])
+                self.assertEqual(len(report["rows"]), 12)
+                self.assertEqual(report["passed"], not bad)
+
     def setUp(self):
         self.keys = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(2048)]
         self.now = int(time.time()*1000)
@@ -474,9 +504,10 @@ class WireTests(unittest.TestCase):
         ctl = Control(cfg)
         self.addCleanup(ctl.close)
         _, _, *batch, _, _, _ = events()
+        # Non-adjacent endpoints still exercise the hard eviction limit.
         for i in range(1030):
             ctl.handle(dict(batch[0], backend="east", storage_generation=cfg["generation"],
-                            parent=self.keys[i], hashes=[self.keys[i+1]], stamp_ms=int(time.time()*1000)))
+                            parent=self.keys[i], hashes=[self.keys[i+2]], stamp_ms=int(time.time()*1000)))
         self.assertEqual(len(ctl.index.tails), 1024)
         for item in batch:
             ctl.handle(dict(item, hashes=self.keys[:12], stamp_ms=int(time.time()*1000)))
@@ -484,6 +515,40 @@ class WireTests(unittest.TestCase):
         self.assertEqual(ctl.syntax[self.scope].hashes, self.keys[:12])
         ctl.close()
         self.assertFalse(ctl.index.tails)
+
+    def test_late_head_coalesces_forward_batches_without_trusting_their_contents(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        _, _, *ranks, _, _, _ = events()
+        for fault in (None, "drop", "reparent", "expired"):
+            with self.subTest(fault=fault), patch("time.time", return_value=10000) as clock:
+                ctl = Control(cfg)
+                self.addCleanup(ctl.close)
+
+                def store(i, records=ranks, **overrides):
+                    for rank in records:
+                        event = dict(rank, stamp_ms=int(clock.return_value*1000),
+                                     parent=self.keys[i-1] if i else "", hashes=self.keys[i:i+1])
+                        ctl.handle(dict(event, **overrides))
+
+                for i in range(1, len(self.keys)):
+                    if fault == "expired" and i == 1200:
+                        clock.return_value += 90
+                    store(i)
+                self.assertLessEqual(len(ctl.index.tails), 17)
+                self.assertTrue(all(length <= 128 for _, length, _ in ctl.index.tails.values()))
+                if fault == "drop":
+                    store(1493, ranks[2:3], op="drop")
+                elif fault == "reparent":
+                    store(1493, ranks[2:3], parent="a"*64)
+                store(0)
+                ns, = ctl.index.counts
+                end = 1 if fault == "expired" else 1493 if fault else len(self.keys)
+                self.assertLessEqual(len(ctl.index.runs[ns][0]), end)
+                self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), end*16)
+                if not fault:
+                    self.assertEqual(ctl.index.runs[ns][0], self.keys)
+                    self.assertEqual(ctl.syntax[self.scope].hashes, self.keys)
+                    self.assertFalse(ctl.index.tails)
 
     def test_competing_tier_keeps_longer_live_vector_until_another_run_is_proven(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())

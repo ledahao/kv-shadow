@@ -179,6 +179,7 @@ class OffloadingSpecFactory:
         self.assertEqual(ok["version"], "0.0.fixture")
         self.assertTrue(ok["byte_exact"] and ok["pending_to_ready"] and ok["miss_rejected"])
         self.assertEqual(ok["restored_bytes"], 20480)
+        self.assertEqual(ok["continuation_bytes"], 20480)
         self.assertFalse(ok["nvme_measured"] or ok["gpu_inference"] or ok["pending_work"])
         self.assertEqual(ok["source_sha256"], expected)
         # Use a synthetic reference bound to the fixture, never claim its
@@ -218,6 +219,7 @@ class OffloadingSpecFactory:
                       "SECONDARY_GROUP_ONLY", "SORT_KEYS", "SUBSET_ONLY", "RECLAIM_HOT",
                       "ORPHAN_REQ", "ORPHAN_JOB", "COLD_LEAK", "COLD_EARLY_MISS",
                       "TRUNCATED_OFFLOAD_KEY", "TRUNCATED_PRIMARY", "TRUNCATED_SECONDARY",
+                      "EAGER_NEXT", "ALIAS_NEXT", "OVERWRITE_OLD", "DROP_NEXT",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -400,6 +402,7 @@ class Manager(ParentManager):
         self.secondary_tiers = [self.hook]
         self.primary_tier = self
         self.landing = set()
+        self.resident = set()
         self.retried = set()
         self.view = None
     def lookup(self, key, req):
@@ -435,12 +438,15 @@ class Manager(ParentManager):
         if os.getenv("KV_TEST_MISSING_FIFTH") and self.view is not None and key[-1] == 4:
             return L.HIT
         if key not in self.spec.keys: return L.MISS
-        if self.view is not None: return L.HIT
+        if key in self.resident: return L.HIT
+        if not req.req_id.startswith("kvshadow-"): return L.MISS
         if req.req_id.startswith("kvshadow-") and key not in self.retried:
             self.retried.add(key)
             return L.RETRY
         return L.MISS if req.req_id in ("before", "after-cold-miss") else L.HIT_PENDING
     def prepare_load(self, keys, req):
+        if os.getenv("KV_TEST_ALIAS_NEXT"):
+            return NS(chunk_ids=[self.spec.keys.index(k) % 5 for k in keys])
         if os.getenv("KV_TEST_BAD_SLOT"): return NS(chunk_ids=[i+.5 for i in range(len(keys))])
         if os.getenv("KV_TEST_NEGATIVE_SLOT"): return NS(chunk_ids=range(-len(keys)-1, -1))
         if os.getenv("KV_TEST_POSITION_ONLY"): return NS(chunk_ids=range(len(keys)))
@@ -454,7 +460,14 @@ class Manager(ParentManager):
     def on_schedule_end(self, step):
         if os.getenv("KV_TEST_MUTATE_WORLD"): self.spec.config.parallel.world_size = 1
         if self.landing:
+            self.resident.update(self.landing)
+            if os.getenv("KV_TEST_EAGER_NEXT"):
+                self.resident.update(self.spec.keys)
+            if os.getenv("KV_TEST_DROP_NEXT"):
+                self.resident.discard(self.spec.keys[-1])
             data = self.spec.ram if os.getenv("KV_TEST_RAM_ONLY") else self.spec.file.read_bytes()
+            if os.getenv("KV_TEST_OVERWRITE_OLD") and len(self.resident) > 5:
+                data = data[5*4096:] * 2
             if os.getenv("KV_TEST_STALE_BYTES"):
                 import hashlib
                 data = b"".join(hashlib.shake_256(f"kv-shadow/group/{i}".encode()).digest(4096)

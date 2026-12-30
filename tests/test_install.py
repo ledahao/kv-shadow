@@ -497,6 +497,27 @@ else:
                 self.assertEqual((stage / target).read_text(), "operator")
                 stage.rename(self.home / ("saved-" + target.replace("/", "-")))
 
+    def test_second_prefix_requires_intact_source_including_gb10_policy(self):
+        self.call("install", "--native", "off", "--hardware", "gb10")
+        dst = self.home / "second"
+        options = ("--prefix", dst, "--native", "off")
+        for name in ("agent.py", ".native-nvme-only"):
+            src = self.root / "kvshadow" / name
+            original = src.read_bytes()
+            src.write_text("operator")
+            for args in (("--dry-run",), ()):
+                with self.subTest(name=name, args=args):
+                    self.call("install", *options, *args, installed=True, fail=True)
+                    self.assertFalse(dst.exists())
+                    self.assertEqual(src.read_text(), "operator")
+            src.write_bytes(original)
+        self.assertEqual(self.call("install", *options, installed=True)["kv_policy"],
+                         "native_nvme_only")
+        self.call("uninstall", installed=True)
+        self.assertEqual(self.call("doctor", "--prefix", dst)["kv_policy"], "native_nvme_only")
+        self.call("unstall", "--prefix", dst)
+        self.assertFalse(list(self.home.iterdir()))
+
     def test_offline_python_without_versioned_name(self):
         (self.home / "dirname").symlink_to(shutil.which("dirname"))
         (self.home / "python").symlink_to(sys.executable)

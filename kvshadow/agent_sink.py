@@ -176,7 +176,9 @@ def tokenize(child, body, timeout=5, drain_remaining=None):
                     selector.unregister(target)
             else:
                 block = os.read(source, 65536)
-                if not block or len(reply) + len(block) > 2 << 20:
+                if not block:
+                    raise BrokenPipeError("tokenizer closed")
+                if len(reply) + len(block) > 2 << 20:
                     raise EOFError("invalid tokenizer frame")
                 reply.extend(block)
                 if b"\n" in block:
@@ -221,9 +223,13 @@ class Handler(socketserver.StreamRequestHandler):
                         srv.forecast.stats["late_during_drain"] += 1
                         srv.forecast.stats["skipped"] += 1
                         return
-                    except (OSError, EOFError, ValueError, RecursionError):
-                        srv.stopping = True
-                        srv.failed = True
+                    except (OSError, EOFError, ValueError, RecursionError) as error:
+                        if srv.drain_at is not None and isinstance(error, BrokenPipeError):
+                            # No further tokenization is allowed. Keep the
+                            # writer alive for already-issued tickets only.
+                            srv.forecast.stats["tokenizer_lost_during_drain"] += 1
+                        else:
+                            srv.stopping = srv.failed = True
                         raise
                     if srv.can_commit():
                         srv.forecast.accept(event, ids, can_commit=srv.can_commit)

@@ -35,6 +35,8 @@ def main():
                        help="store an unrelated short prefix in the same storage namespace")
     order.add_argument("--reverse-batches", action="store_true",
                        help="deliver each group's store batches from tail to head")
+    order.add_argument("--late-head", action="store_true",
+                       help="deliver all ranks per batch, with the first batch delayed until last")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -65,11 +67,13 @@ def main():
         parser.error("batch must be 1..16384")
     profile = args.profile
     competing = args.gpu_branch or args.storage_branch
-    if (competing or args.reverse_batches or args.legacy_peer) and profile != "mixed10":
-        parser.error("branch, reverse batches and legacy peer require mixed10")
-    if (competing or args.reverse_batches) and (args.other_scopes or args.expired
-                                                or args.new_scope or args.renew):
-        parser.error("branch and reverse batches require a live mixed10 fixture")
+    if (competing or args.reverse_batches or args.late_head or args.legacy_peer) and profile != "mixed10":
+        parser.error("branch, reordered batches and legacy peer require mixed10")
+    if (competing or args.reverse_batches or args.late_head) and (
+            args.other_scopes or args.expired or args.new_scope or args.renew):
+        parser.error("branch and reordered batches require a live mixed10 fixture")
+    if args.late_head and args.batch >= 2047:
+        parser.error("--late-head requires at least two batches in every group")
     if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
                               or args.new_scope or args.refresh or args.renew or args.expired):
         parser.error("use 1..128 other scopes with a live mixed10 fixture")
@@ -131,7 +135,8 @@ def main():
         for group in layout.groups:
             stride = group.tokens // unit
             hashes = keys[stride-1::stride]
-            for i in range(0, len(hashes), args.batch):
+            positions = range(0, len(hashes), args.batch)
+            for i in [*positions[1:], 0] if args.late_head else positions:
                 for rank, record in enumerate(batch):
                     if (args.renew == "missing-batch" and group.id == 9 and rank == 3
                             and i <= 8192 < i + args.batch):
@@ -143,7 +148,9 @@ def main():
     try:
         if args.new_scope:
             split = expected = 0
-        if args.expired or args.renew:
+        if args.late_head:
+            replay_batches()
+        elif args.expired or args.renew:
             from unittest.mock import patch
             # Shift ingestion only, including each rank's stored time. No
             # simulated clock or synthetic TTL inside the timed decision.
@@ -261,6 +268,7 @@ def main():
                               expired=args.expired, renew=args.renew, other_scopes=args.other_scopes,
                               gpu_branch=args.gpu_branch, legacy_peer=args.legacy_peer,
                               storage_branch=args.storage_branch, reverse_batches=args.reverse_batches,
+                              late_head=args.late_head,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

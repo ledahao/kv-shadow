@@ -45,7 +45,7 @@ def verify_fixture(spec):
           layout.export() == [dict(id=i, tokens=256, window=2 if i == 0 else None)
                               for i in range(5)], "unexpected fixture groups")
     check(type(spec.kv_bytes_per_chunk) is int and spec.kv_bytes_per_chunk == 4096
-          and type(spec.num_chunks) is int and 5 <= spec.num_chunks <= 1024,
+          and type(spec.num_chunks) is int and 10 <= spec.num_chunks <= 1024,
           "unexpected fixture allocation")
     return parallel.tp_size
 
@@ -110,7 +110,7 @@ def seed(spec, tier, keys, payload):
             writer.shutdown()
 
 
-def readback(manager, agent, keys, chunks, payload, spec, generation):
+def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
     from vllm.v1.kv_offload.base import LookupResult, ReqContext, ScheduleEndContext, make_offload_key
 
     profile = parse((agent/"layout.json").read_bytes())
@@ -119,7 +119,9 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
     hook = manager.secondary_tiers[-1]
     verify_fixture(hook._offloading_spec)
     verify_hook(hook, profile, spec, generation)
-    check(len(profile["groups"]) == len(keys), "missing offload groups")
+    groups = len(profile["groups"])
+    check(len(all_keys) == len(payload) == len(all_chunks) == 2 * groups, "missing offload groups")
+    keys, chunks = all_keys[:groups], all_chunks[:groups]
     client = Channel(agent)
 
     def advance():
@@ -144,7 +146,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         # Keep the oracle independent even if prepare_load mutates its input.
         if order is None:
             order = range(len(keys))
-        selected = [keys[i] for i in order]
+        selected = [all_keys[i] for i in order]
         expected = [payload[i] for i in order]
         req = ReqContext(req_id=name)
         primary.on_new_request(req)
@@ -172,7 +174,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             primary.on_request_finished(req)
 
     try:
-        probe("before", empty=True)
+        probe("before", range(len(all_keys)), empty=True)
         message = dict(layout=profile["layout_id"], chunks=chunks)
         # All earlier negative cases had resident siblings. Exercise the
         # actual cold lookup path before any promotion populates primary.
@@ -280,7 +282,37 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             settled()
         check(hook.inbox.stats["accepted"] == 3 + len(keys) and hook.inbox.stats["miss"] == 1 + len(keys)
               and hook.inbox.stats["ready"] == 2, "unexpected hint counters")
-        return dict(api=profile["api"], groups=len(keys), restored_bytes=sum(map(len, payload)),
+        # Extend a partially resident prefix. Each group has two distinct
+        # blocks. Matching only the group ID or reloading the hot half
+        # must not satisfy this independent check of the second claim.
+        second = range(groups, 2 * groups)
+        probe("continuation-before", second, empty=True)
+        layout = Layout.from_spec(spec)
+        warm, mixed = layout.slice([chunks[0][1], all_chunks[groups][1]], 0, 512, hook.inbox.limit)
+        order = [i for group in range(groups) for i in (group, group + groups)]
+        check(warm == 512 and mixed == [all_chunks[i] for i in order], "wrong continuation layout")
+        time.sleep(.26)
+        deadline = time.monotonic()+2
+        ticket = "a"*64
+        check(client.submit(generation, ticket, dict(message, chunks=mixed), deadline),
+              "continuation submit failed")
+        while time.monotonic() < deadline:
+            advance()
+            replies = list(client.receipts())
+            if replies:
+                check(len(replies) == 1 and replies[0][0] == ticket and replies[0][2] is True
+                      and hook.inbox.claimed == set(all_keys[groups:]), "wrong continuation claim")
+                break
+            time.sleep(.002)
+        else:
+            raise TimeoutError("no continuation receipt")
+        probe("continuation", order)
+        probe("continuation-reversed", order[::-1])
+        probe("continuation-old")
+        probe("continuation-new", second)
+        settled()
+        return dict(api=profile["api"], groups=groups, restored_bytes=sum(map(len, payload[:groups])),
+                    continuation_bytes=sum(map(len, payload[groups:])),
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
     finally:
@@ -333,11 +365,12 @@ def phase(expected, *, scratch, source, write, fixture_id):
     # Both processes share a fresh fixture ID. Bytes or keys cached from
     # any previous probe cannot stand in for this round's file-tier load.
     prefix = hashlib.sha256(f"kv-shadow/shared-prefix/{fixture_id}".encode()).hexdigest()
-    chunks = [[i, prefix] for i in range(len(groups))]
+    next_prefix = hashlib.sha256(bytes.fromhex(prefix) + b"/next").hexdigest()
+    chunks = [[i, h] for h in (prefix, next_prefix) for i in range(len(groups))]
     keys = [base.make_offload_key(bytes.fromhex(h), gid) for gid, h in chunks]
-    check(len(set(keys)) == len(groups), "aliased offload group keys")
+    check(len(set(keys)) == 2 * len(groups), "aliased offload group keys")
     payload = [hashlib.shake_256(f"kv-shadow/group/{fixture_id}/{i}".encode()).digest(width)
-               for i in range(len(groups))]
+               for i in range(len(keys))]
     if write:
         seed(spec, extra["secondary_tiers"][0], keys, payload)
         verify_fixture(spec)

@@ -9,6 +9,43 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_no_receipt_cannot_hide_preload_in_other_arms(self):
+        for factory in (evidence, three_arm_evidence):
+            for name in ("baseline", "candidate", "recompute"):
+                case = dict(factory(), source="isolated")
+                if name not in case:
+                    continue
+                row = case[name]["requests"][0]
+                row.pop("prefetch", None)
+                for key, value in (("submitted", True), ("consumed", True), ("ready", True),
+                                   ("pending_to_ready", True), ("consumed_ticket", "6"*64),
+                                   ("consumed_tokens", 1), ("warm_tokens", 16),
+                                   ("warm_offset", 1), ("ready_ms", 0), ("deadline_ms", 100),
+                                   ("submit_ms", 0), ("consumed_tokens", False), ("ready", 0)):
+                    row[key] = value
+                    with self.subTest(arm=name, key=key), self.assertRaises(ValueError):
+                        report(case)
+                    del row[key]
+                row.update(submitted=False, consumed=None, ready=False, consumed_tokens=0,
+                           warm_tokens=0, warm_offset=0, consumed_ticket=None, ready_ms=None)
+                self.assertTrue(report(case)["paired"])
+
+    def test_request_warm_slice_must_echo_ticket_and_common_end(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            row.update(matched_tokens=480, warm_offset=128, warm_tokens=256)
+            with self.assertRaises(ValueError):
+                report(case)
+            proof.update(matched_tokens=480, warm_offset=128, warm_tokens=256, tokens=256)
+            self.assertTrue(report(case)["paired"])
+            for field, bad in (("matched_tokens", 400), ("warm_offset", 0), ("warm_tokens", 256.0)):
+                row[field] = bad
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    report(case)
+                row[field] = proof[field]
+
     def test_engine_row_cannot_disagree_with_its_prefetch_receipt(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

@@ -133,6 +133,7 @@ def measure(checkout):
             or hashlib.sha256(probe.read_bytes()).hexdigest() != probe_digest):
         raise ValueError("wrong source harness")
     fields = ("source_files", "source_sha256", "tp_metadata", "api", "groups", "restored_bytes",
+              "continuation_bytes",
               "initially_empty", "byte_exact", "miss_rejected", "pending_to_ready", "pending_work")
     return dict(schema="kv-shadow.offload-source.v1", source="synthetic", upstream=UPSTREAM,
                 reference="native-109.json", probe_sha256=probe_digest,

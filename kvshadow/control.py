@@ -154,6 +154,16 @@ class ControlIndex(Index):
                     if size + length <= 128 and at <= now < at + self.ttl:
                         del self.tails[ns, last]
                         last, size, stamp = end, size + length, at
+                # The first batch can arrive last while the rest arrive
+                # in order. Check just the most recent endpoint, without
+                # scanning the queue or keeping a second index of ends.
+                if size < 128 and self.tails:
+                    previous = next(reversed(self.tails))
+                    if previous[0] == ns:
+                        end, length, at = self.tails[previous]
+                        if end == parent and size + length <= 128 and at <= now < at + self.ttl:
+                            del self.tails[previous]
+                            key, size, stamp = previous, size + length, min(stamp, at)
                 self.tails[key] = last, size, stamp
                 self.tails.move_to_end(key)
                 if len(self.tails) > 1024:

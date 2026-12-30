@@ -308,6 +308,35 @@ class Agent(unittest.TestCase):
                 self.assertEqual((report["state"], report["scored"], report["skipped"]),
                                  ("drained", 1, 1))
 
+    def test_tokenizer_pipe_closed_in_drain_still_allows_earlier_feedback(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                def disconnect(*args):
+                    sink.drain_at = time.monotonic()
+                    raise BrokenPipeError()
+
+                def send(event):
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(2)
+                        client.connect(sink.server_address)
+                        client.sendall(json.dumps(event).encode()+b"\n")
+                        sink.handle_request()
+
+                sink.forecast.issue("x"*32, 32, 16, time.monotonic())
+                with patch("kvshadow.agent_sink.tokenize", side_effect=disconnect):
+                    send(dict(ticket="y"*32, scope="a"*64, model="m", count=3,
+                              request=dict(model="m")))
+                self.assertFalse(sink.failed or sink.stopping or sink.forecast.scopes)
+                self.assertTrue(sink.draining(None))
+                send(dict(ticket="x"*32, count=32, cached=16))
+                self.assertFalse(sink.draining(None))
+                summary = json.loads(sink.summary.read_text())
+                self.assertEqual((summary["state"], summary["issued"], summary["scored"],
+                                  summary["tokenizer_lost_during_drain"], summary["skipped"]),
+                                 ("drained", 1, 1, 1, 1))
+
     def test_tokenizer_response_after_detach_cannot_issue_ticket(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

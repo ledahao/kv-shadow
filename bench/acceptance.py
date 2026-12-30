@@ -11,6 +11,9 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    **{f"late_head_{case}": ["--profile", "mixed10", "--batch", "8", "--late-head", *opts]
+       for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
+                          ("drop", ["--drop", "interior"]))},
     **{f"reverse_small_{case}": ["--profile", "mixed10", "--batch", "8", "--reverse-batches", *opts]
        for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
                           ("drop", ["--drop", "interior"]))},
@@ -53,13 +56,17 @@ CASES = {
        for style in ("tight-arrays", "tight-fields", "space-colon")},
 }
 GATE_MS = 5
+SUITES = {"full": tuple(CASES),
+          "reorder": tuple(k for k in CASES if k.startswith(("late_head_", "reverse_"))),
+          "late-head": tuple(k for k in CASES if k.startswith("late_head_"))}
 
 
-def measure(wire_scan=None):
+def measure(wire_scan=None, suite="full"):
     rows = []
     extra = ["--wire-scan", str(wire_scan.resolve(strict=True))] if wire_scan else []
     for trial in range(1, 4):
-        for case, options in CASES.items():
+        for case in SUITES[suite]:
+            options = CASES[case]
             out = subprocess.run([sys.executable, "-B", "-m", "bench.control", *options, *extra],
                                  capture_output=True, check=True, text=True, timeout=120)
             result = json.loads(out.stdout)
@@ -69,7 +76,14 @@ def measure(wire_scan=None):
             others = int(options[options.index("--other-scopes")+1]) if "--other-scopes" in options else 0
             branch = "--storage-branch" in options
             reverse = "--reverse-batches" in options
+            delayed = "--late-head" in options
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
+                  and result["source"] == "synthetic" and not result["reference"]
+                  and result["compact"] == ("--compact" in options)
+                  and result["profile"] == options[options.index("--profile")+1]
+                  and result["drop"] == (options[options.index("--drop")+1] if "--drop" in options else None)
+                  and result["suffix_tokens"] == (int(options[options.index("--suffix-tokens")+1])
+                       if "--suffix-tokens" in options else 4096 if "--fork" in options else 0)
                   and result["input_tokens"] == 131072 and timing["n"] == 100
                   and result["wire_scan"] == bool(wire_scan)
                   and result["new_scope"] == ("--new-scope" in options)
@@ -79,8 +93,9 @@ def measure(wire_scan=None):
                   and result["gpu_branch"] == ("--gpu-branch" in options)
                   and result["legacy_peer"] == ("--legacy-peer" in options)
                   and result["storage_branch"] == branch and result["reverse_batches"] == reverse
+                  and result["late_head"] == delayed
                   and ("--batch" not in options or result["batch"] == int(options[options.index("--batch")+1]))
-                  and (not (reverse or branch) or (result["metadata_rows"] == 51190 + 16*branch
+                  and (not (reverse or branch or delayed) or (result["metadata_rows"] == 51190 + 16*branch
                        and result["matched_tokens"] == (114688 if "--drop" in options else
                                                          126976 if "--fork" in options else 131008)))
                   and (not result["gpu_branch"] or (result["metadata_rows"] == 51206
@@ -103,19 +118,22 @@ def measure(wire_scan=None):
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"], batch=result["batch"],
                              other_scopes=others, gpu_branch=result["gpu_branch"], legacy_peer=result["legacy_peer"],
-                             storage_branch=branch, reverse_batches=reverse,
+                             storage_branch=branch, reverse_batches=reverse, late_head=delayed,
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,
                 python=platform.python_version(), os=platform.system(), machine=platform.machine(),
-                wire_scan=bool(wire_scan), samples_per_trial=100, warmup=5, rows=rows,
+                suite=suite, full_matrix=suite == "full", wire_scan=bool(wire_scan),
+                samples_per_trial=100, warmup=5, rows=rows,
                 passed=all(r["passed"] for r in rows))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wire-scan", type=Path, help="trusted locally built wire_scan.so")
-    report = measure(parser.parse_args().wire_scan)
+    parser.add_argument("--suite", choices=SUITES, default="full")
+    args = parser.parse_args()
+    report = measure(args.wire_scan, args.suite)
     print(json.dumps(report, indent=2, allow_nan=False))
     if not report["passed"]:
         raise SystemExit(1)

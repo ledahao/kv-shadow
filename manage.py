@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.21"
+VERSION = "1.3.22"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -916,12 +916,21 @@ def verify_engine(root, d):
 
 def install(root, args):
     src = verify_release(BASE)
+    runtime = args.bootstrap_runtime
+    if root != BASE and os.path.lexists(BASE / MARK):
+        # A second prefix must not adopt local changes as release files or
+        # depend on an interpreter removed with the first installation.
+        source = metadata(BASE)
+        check_inventory(BASE, source)
+        require(src == source["source"], "source installation changed")
+        if source["private_runtime"] and Path(sys.base_prefix).resolve() == BASE / "python":
+            runtime = BASE / "python"
     c = config(args)
     for path in (c["cache_root"], c["agent_dir"]):
         if path:
             require(not root.is_relative_to(path) and not Path(path).is_relative_to(root),
                     "engine data and sockets must be outside the installation")
-    private = bool(args.bootstrap_runtime)
+    private = bool(runtime)
     if os.path.lexists(root):
         d = metadata(root)
         original = lifecycle_stamp(root, d)
@@ -1004,7 +1013,7 @@ def install(root, args):
                 verify_build()
             compiling = None
         if private:
-            runtime = args.bootstrap_runtime.resolve()
+            runtime = runtime.resolve()
             require(runtime == Path(sys.base_prefix).resolve() and runtime.name == "python",
                     "untrusted runtime path")
             shutil.copytree(runtime, stage / "python", symlinks=True)
@@ -1244,6 +1253,8 @@ def main(args):
         stack.callback(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if args.action == "install":
+            if root != BASE and os.path.lexists(BASE / MARK):
+                stack.enter_context(instance_lock(BASE, fcntl.LOCK_SH))
             return root, install(root, args)
         if not os.path.lexists(root):
             require(args.action in ("status", "uninstall", "unstall"), "not installed")

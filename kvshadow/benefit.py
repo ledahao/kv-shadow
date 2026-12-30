@@ -203,6 +203,15 @@ def measure(arm, data, currency, slo, tickets):
         evidence = row.get("prefetch")
         if evidence is not None:
             validate(isinstance(evidence, dict))
+        else:
+            # Demand, recompute and adaptive skips must not conceal a
+            # dispatch. Explicit neutral values are valid, never evidence.
+            for field in ("submitted", "ready", "pending_to_ready", "consumed"):
+                validate(row.get(field) is None or row[field] is False)
+            for field in ("consumed_tokens", "warm_offset", "warm_tokens"):
+                validate(row.get(field) is None or (type(row[field]) is int and row[field] == 0))
+            for field in ("submit_ms", "ready_ms", "deadline_ms", "consumed_ticket"):
+                validate(row.get(field) is None)
         if "ticket" in row:
             validate(evidence is not None and digest(row["ticket"])
                      and row["ticket"] == evidence["ticket"])
@@ -218,7 +227,8 @@ def measure(arm, data, currency, slo, tickets):
             # Compare engine echoes against the independently resolved
             # result. A request field cannot fill in absent ticket data.
             verify_echoes(row, evidence, ("submitted", "consumed_ticket", "pending_to_ready",
-                                          "submit_ms", "ready_ms", "deadline_ms"))
+                                          "submit_ms", "ready_ms", "deadline_ms",
+                                          "warm_offset", "warm_tokens", "matched_tokens"))
             observed = dict(consumed_tokens=evidence.get("tokens"),
                             consumed=bool(used) if known_result else None,
                             prefix_changed=evidence.get("prefix_changed", False),

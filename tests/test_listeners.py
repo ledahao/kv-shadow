@@ -126,6 +126,37 @@ class Listeners(unittest.TestCase):
         self.call(self.tool, "uninstall")
         self.assertTrue(self.aggregate.is_file())
 
+    def test_drain_during_tokenizer_eof_scores_only_previous_ticket(self):
+        self.binary.write_text(
+            f"#!{sys.executable}\nimport pathlib,sys,time\n"
+            "sys.stdin.readline()\nprint([1,2,3], flush=True)\nsys.stdin.readline()\n"
+            "root = pathlib.Path(__file__).parent\n(root/'waiting').touch()\n"
+            "while not (root/'release').exists(): time.sleep(.01)\n")
+        proc = self.start(*self.sink, "--drain-seconds", "6")
+        self.send(self.request)
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(3)
+            client.connect(str(self.address))
+            client.sendall(json.dumps(dict(self.request, ticket="z"*32)).encode()+b"\n")
+            deadline = time.monotonic() + 3
+            while not (self.root/"waiting").exists():
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            proc.terminate()
+            (self.root/"release").touch()
+            self.assertEqual(client.recv(1), b"")
+        self.assertEqual(self.read(proc, "draining")["pending"], 1)
+        self.send(dict(ticket="y"*32, count=3, cached=0))
+        self.assertEqual(self.read(proc, "drained")["pending"], 0)
+        self.assertEqual(proc.wait(timeout=5), 0)
+        data = json.loads(self.aggregate.read_bytes())
+        self.assertEqual((data["verified"], data["scored"], data["skipped"],
+                          data["tokenizer_lost_during_drain"]), (1, 1, 1, 1))
+        self.assertFalse(self.address.exists())
+        with Writer(self.folder):
+            pass
+        self.call(self.tool, "uninstall")
+
     def test_invalid_or_duplicate_forecasts_never_reach_tokenizer(self):
         # Fail hard if another request reaches the shared tokenizer.
         self.binary.write_text(f"#!{sys.executable}\nimport sys\n"
