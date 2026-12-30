@@ -169,6 +169,33 @@ class Agent(unittest.TestCase):
                 self.assertEqual(sink.forecast.stats["rejected_during_drain"], 1)
                 self.assertFalse(sink.forecast.pending)
 
+    def test_ready_callback_losing_listener_stops_before_accept(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                with patch.object(sink, "handle_request", side_effect=AssertionError):
+                    with self.assertRaisesRegex(RuntimeError, "listener"):
+                        sink.run(lambda state: Path(sink.server_address).unlink())
+                self.assertTrue(sink.failed and sink.stopping)
+
+    def test_drain_notification_cannot_mask_lost_listener(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                listener = Path(sink.server_address)
+
+                def notify(state, **fields):
+                    listener.unlink()
+                    listener.write_bytes(b"operator")
+
+                sink.drain_at = time.monotonic()
+                self.assertFalse(sink.draining(notify))
+                self.assertTrue(sink.failed and sink.stopping)
+                self.assertEqual(json.loads(sink.summary.read_bytes())["state"], "failed")
+            with Writer(root):
+                self.assertEqual(listener.read_bytes(), b"operator")
+
     def test_exited_tokenizer_cannot_issue_ticket_while_serving(self):
         from unittest.mock import Mock, patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

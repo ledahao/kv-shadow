@@ -9,6 +9,17 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_arm_cannot_change_window_or_currency(self):
+        for key, value in (("currency", "USD"), ("concurrency", True), ("source", "synthetic")):
+            with self.subTest(key=key):
+                case = three_arm_evidence()
+                case["source"] = "business"
+                case["candidate"][key] = value
+                with self.assertRaises(ValueError):
+                    report(case)
+                case["candidate"][key] = case[key]
+                report(case)
+
     def test_three_arm_net_can_lose_despite_incremental_win(self):
         case = three_arm_evidence()
         result = report(case)
@@ -395,6 +406,12 @@ class Benefit(unittest.TestCase):
         case["candidate"]["requests"][1]["prefetch"].update(
             submit_ms=250, ready_ms=275, request_ms=300)
         self.assertTrue(report(case)["prefetch_attributable"])
+        second = case["candidate"]["requests"][1]["prefetch"]
+        second["submit_ms"] = 125  # Tool wait may overlap the first request.
+        self.assertTrue(report(case)["prefetch_attributable"])
+        second["submit_ms"] = 25
+        with self.assertRaises(ValueError):
+            report(case)
 
     def test_slo_from_successful_requests(self):
         arms = report(dict(evidence(), slo={"ttft_ms": 80, "tpot_ms": 10}))["arms"]

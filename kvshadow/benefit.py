@@ -114,6 +114,7 @@ def receipt(arm, row, evidence, success, cached, request, end):
 
 def measure(arm, data, currency, slo, tickets):
     """Index one serial window. Tickets cannot be reused in any arm."""
+    verify_echoes(arm, data, ("currency", "source", "concurrency"))
     validate(arm["mode"] in ("recompute", "demand", "prefetch", "adaptive")
              and arm["workload"] == data["workload"] and arm["generation"] == data["generation"]
              and digest(arm["group"]))
@@ -135,6 +136,7 @@ def measure(arm, data, currency, slo, tickets):
     compliant = 0
     prompts = outputs = consumed = dispatched = resolved = 0
     earliest_start = 0
+    last_submit = 0
     known = reused = covered = 0
     receipt_layout = arm.get("layout_id")
     for row in series:
@@ -182,10 +184,14 @@ def measure(arm, data, currency, slo, tickets):
             tickets.add(evidence["ticket"])
             dispatched += 1
             used, known_result = receipt(arm, row, evidence, success, cached, request, seconds * 1000)
+            submit = evidence.get("submit_ms")
+            if submit is not None:
+                validate(submit >= last_submit)
+                last_submit = submit
             # A missing request timestamp cannot establish consumption, but
             # the foreground request still cannot precede its own dispatch.
-            if request is None and evidence.get("submit_ms") is not None:
-                earliest_start = max(earliest_start, evidence["submit_ms"])
+            if request is None and submit is not None:
+                earliest_start = max(earliest_start, submit)
             if "layout_id" in evidence:
                 validate(receipt_layout is None or evidence["layout_id"] == receipt_layout)
                 receipt_layout = evidence["layout_id"]

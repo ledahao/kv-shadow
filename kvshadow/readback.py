@@ -127,11 +127,13 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         check(not hook.disabled and not any(hook.inbox.stats[k]
               for k in ("failed", "errors", "expired", "rejected")), "native hint lifecycle failed")
 
-    def probe(empty, group=None, *, after_miss=False):
-        selected = keys if group is None else [keys[group]]
-        expected = payload if group is None else [payload[group]]
-        name = "before" if empty else ("after-miss" if after_miss else "after")
-        req = ReqContext(req_id=name if group is None else f"{name}-{group}")
+    def probe(name, order=None, *, empty=False):
+        # Keep the oracle independent even if prepare_load mutates its input.
+        if order is None:
+            order = range(len(keys))
+        selected = [keys[i] for i in order]
+        expected = [payload[i] for i in order]
+        req = ReqContext(req_id=name)
         primary.on_new_request(req)
         try:
             states = [primary.lookup(key, req) for key in selected]
@@ -157,7 +159,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             primary.on_request_finished(req)
 
     try:
-        probe(True)
+        probe("before", empty=True)
         message = dict(layout=profile["layout_id"], chunks=chunks)
         ticket = "b"*64
         deadline = time.monotonic()+2
@@ -175,11 +177,15 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             time.sleep(.002)
         else:
             raise TimeoutError(f"no ready receipt: {dict(hook.inbox.stats)}")
-        probe(False)
+        probe("after")
         # Reading the whole batch in write order cannot detect a loader
         # that always returns slots 0..N-1 independently of the key.
         for group in reversed(range(len(keys))):
-            probe(False, group)
+            probe(f"after-{group}", (group,))
+        # A bulk loader can sort keys or mishandle partial batches while
+        # still satisfying every singleton and the original ordered batch.
+        probe("permuted", (3, 0, 4, 1, 2))
+        probe("subset", (4, 0, 2))
         # Confirm primary residency is keyed by the prefix as well as the group.
         absent = [make_offload_key(bytes.fromhex("f"*64), gid) for gid, _ in chunks]
         check(len(set(absent)) == len(keys) and set(absent).isdisjoint(keys),
@@ -212,7 +218,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             check(hook.inbox.hits_before_miss == group and not hook.inbox.claimed,
                   "unexpected negative probe boundary or promotion")
             # A failed promotion must not discard or overwrite resident siblings.
-            probe(False, after_miss=True)
+            probe(f"after-miss-{group}")
         check(hook.inbox.stats["accepted"] == 1 + len(keys) and hook.inbox.stats["miss"] == len(keys)
               and hook.inbox.stats["ready"] == 1 and hook.inbox.active is None
               and not hook.inbox.completed and not hook.has_pending_work()

@@ -167,6 +167,9 @@ class LocalServer(socketserver.UnixStreamServer):
                 if not ready and notify:
                     notify("ready")
                     ready = True
+                    if not self.owns_listener():
+                        self.listener_lost()
+                        break
                 if self.drain_at is not None and not self.draining(notify):
                     break
                 self.handle_request()

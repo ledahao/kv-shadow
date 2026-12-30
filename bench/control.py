@@ -28,8 +28,9 @@ def main():
     parser.add_argument("--new-scope", action="store_true", help="unseen scope on every request")
     parser.add_argument("--expired", action="store_true",
                         help="retain metadata but age every store past its 90 second lifetime")
-    parser.add_argument("--renew", choices=("all", "partial", "rolling"),
-                        help="replay all ranks or just seven, after or before mixed10 store expiry")
+    parser.add_argument("--renew", choices=("all", "partial", "rolling", "batched", "live-batched",
+                                            "missing-batch"),
+                        help="refresh mixed10 stores before/after expiry in rank or block order")
     parser.add_argument("--gate-ms", type=float, help="fail unless fresh P95 including JSON is below this")
     branch = parser.add_mutually_exclusive_group()
     branch.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
@@ -102,6 +103,20 @@ def main():
                     store(record, keys[stride-1::stride], layout_id=layout.signature, group=group.id)
             else:
                 store(record, keys)
+
+    def replay_batches():
+        for group in layout.groups:
+            stride = group.tokens // unit
+            hashes = keys[stride-1::stride]
+            for i in range(0, len(hashes), args.batch):
+                for rank, record in enumerate(batch):
+                    if (args.renew == "missing-batch" and group.id == 9 and rank == 3
+                            and i <= 8192 < i + args.batch):
+                        continue
+                    event = dict(record, stamp_ms=int(time.time()*1000), layout_id=layout.signature,
+                                 group=group.id, parent=hashes[i-1] if i else "",
+                                 hashes=hashes[i:i+args.batch])
+                    control.handle(json.loads(json.dumps(event)))
     try:
         if args.new_scope:
             split = expected = 0
@@ -114,12 +129,18 @@ def main():
                 populate(batch)
             if not control.index.rows or not control.syntax:
                 raise RuntimeError("missing expired fixture")
-            if args.renew == "rolling":
+            if args.renew in ("batched", "live-batched", "missing-batch"):
+                shift = 30 if args.renew == "live-batched" else 0
+                with patch("time.time", new=lambda: old_clock() - shift):
+                    replay_batches()
+                if args.renew == "missing-batch":
+                    expected = 8192 // args.batch * args.batch * unit // alignment * alignment
+            elif args.renew == "rolling":
                 with patch("time.time", new=lambda: old_clock() - 30):
                     populate(batch)
             elif args.renew:
                 populate(batch if args.renew == "all" else batch[:-1])
-            if args.renew not in ("all", "rolling"):
+            if args.renew in (None, "partial"):
                 expected = 0
         else:
             populate(() if args.new_scope else batch)

@@ -123,16 +123,20 @@ def measure(checkout):
     require_tier()
     from importlib.metadata import version
 
+    probe = PROJECT / "kvshadow/readback.py"
+    probe_digest = hashlib.sha256(probe.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="kvs-source-") as tmp:
         dst = Path(tmp).resolve()
         prepare(checkout, dst)
         result = run_check(PROJECT, sys.executable, dst, DIGEST, "readback")
-    if result["version"] != "source-test." + UPSTREAM[:12]:
+    if (result["version"] != "source-test." + UPSTREAM[:12]
+            or hashlib.sha256(probe.read_bytes()).hexdigest() != probe_digest):
         raise ValueError("wrong source harness")
     fields = ("source_files", "source_sha256", "tp_metadata", "api", "groups", "restored_bytes",
               "initially_empty", "byte_exact", "miss_rejected", "pending_to_ready", "pending_work")
     return dict(schema="kv-shadow.offload-source.v1", source="synthetic", upstream=UPSTREAM,
-                reference="native-109.json", python=result["python"], os=platform.system(),
+                reference="native-109.json", probe_sha256=probe_digest,
+                python=result["python"], os=platform.system(),
                 machine=platform.machine(), numpy=version("numpy"),
                 typing_extensions=version("typing-extensions"), adapted_modules=sorted(SUPPORT),
                 plugin_in_source_test=True, target_image_tested=False, gpu_inference=False,

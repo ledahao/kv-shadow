@@ -190,7 +190,7 @@ class OffloadingSpecFactory:
                       "PARTIAL_CLAIM", "DUPLICATE_CLAIM", "FOREIGN_CLAIM", "NO_LANDING",
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
-                      "SECONDARY_GROUP_ONLY",
+                      "SECONDARY_GROUP_ONLY", "SORT_KEYS", "SUBSET_ONLY",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -373,7 +373,7 @@ class Manager(ParentManager):
         self.retried = set()
         self.view = None
     def lookup(self, key, req):
-        if os.getenv("KV_TEST_POST_MISS") and req.req_id == "after-miss": return L.MISS
+        if os.getenv("KV_TEST_POST_MISS") and req.req_id.startswith("after-miss-"): return L.MISS
         if os.getenv("KV_TEST_GROUP_ONLY") and self.view is not None and key[-1] == 2:
             return L.HIT
         if (os.getenv("KV_TEST_SECONDARY_GROUP_ONLY") and self.view is not None
@@ -396,6 +396,10 @@ class Manager(ParentManager):
         if os.getenv("KV_TEST_BAD_SLOT"): return NS(chunk_ids=[i+.5 for i in range(len(keys))])
         if os.getenv("KV_TEST_NEGATIVE_SLOT"): return NS(chunk_ids=range(-len(keys)-1, -1))
         if os.getenv("KV_TEST_POSITION_ONLY"): return NS(chunk_ids=range(len(keys)))
+        if os.getenv("KV_TEST_SORT_KEYS"):
+            keys.sort(key=self.spec.keys.index)
+        if os.getenv("KV_TEST_SUBSET_ONLY") and 1 < len(keys) < len(self.spec.keys):
+            return NS(chunk_ids=range(len(keys)))
         return NS(chunk_ids=[self.spec.keys.index(k) for k in keys])
     def complete_load(self, keys, req): pass
     def get_kv_memoryview(self): return self.view

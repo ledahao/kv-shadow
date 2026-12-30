@@ -87,24 +87,35 @@ class Index:
         self.run_ids.pop(ns, None)
         self.renewals.pop(ns, None)
 
-    def refresh_run(self, ns, h, oldest, newest):
-        """Replace conservative bounds only after an exact ordered replay.
+    def refresh_run(self, ns, hashes, parent, oldest, newest):
+        """Renew only a full replay, allowing consecutive ranks of one batch.
 
-        One cursor per active run, with no second copy of the hashes. Any
-        intervening write outside the replay keeps the conservative bounds.
+        Retain bounds before and after the last batch. A repeat can replace
+        only that exact slice, using the actual times of *all* its ranks.
         """
-        run, low, high = self.runs[ns]
-        pos, start, end = self.renewals.pop(ns, (0, oldest, newest))
-        if h == run[0]:
-            pos, start, end = 0, oldest, newest
-        if h == run[pos]:
-            start, end = min(start, oldest), max(end, newest)
-            pos += 1
-            if pos == len(run):
-                self.runs[ns] = run, start, end
+        run = self.runs[ns][0]
+        last = self.renewals.pop(ns, None)
+        if not parent:
+            pos, low, high = 0, oldest, newest
+        elif last:
+            start, stop, before_low, before_high, low, high = last
+            if run[stop-1] == parent:
+                pos = stop
+            elif start and stop-start == len(hashes) and run[start-1] == parent:
+                pos, low, high = start, before_low, before_high
+            else:
                 return
-            self.renewals[ns] = pos, start, end
-        self.runs[ns] = run, min(low, oldest), max(high, newest)
+        else:
+            return
+        end = pos + len(hashes)
+        if end > len(run) or run[pos:end] != hashes:
+            return
+        new_low, new_high = min(low, oldest), max(high, newest)
+        if end == len(run):
+            self.runs[ns] = run, new_low, new_high
+            if not pos:
+                return
+        self.renewals[ns] = pos, end, low, high, new_low, new_high
 
     def truncate_run(self, ns, removed):
         """Keep the complete prefix before the first explicitly removed key."""
@@ -248,6 +259,8 @@ class Index:
         self.recent.pop(ns, None)
         bit = 1 << k
         dirty = {}
+        replay = self.run_ids.get(ns) if op == "store" and hashes else None
+        first, last = now, now
         try:
             if op == "drop" and ns in self.runs:
                 self.truncate_run(ns, hashes)
@@ -307,13 +320,20 @@ class Index:
                                 self.forget_run(ns)
                                 info = None
                             if not newest <= now < oldest + self.ttl:
-                                self.forget_run(ns)
+                                # An expired peer cannot be in a live run:
+                                # adding the current timestamp never makes a
+                                # live row stale. Keep the validated prefix.
+                                replay = None
+                                self.renewals.pop(ns, None)
                             elif info and info[0][-1] == prev:
                                 run, low, high = info
                                 run.append(h)
                                 self.runs[ns] = run, min(low, oldest), max(high, newest)
+                                replay = None
                             elif refresh and info:
-                                self.refresh_run(ns, h, oldest, newest)
+                                run, low, high = info
+                                first, last = min(first, oldest), max(last, newest)
+                                self.runs[ns] = run, min(low, oldest), max(high, newest)
                             elif not prev:
                                 self.runs[ns] = [h], oldest, newest
                                 self.run_ids[ns] = object()
@@ -333,6 +353,10 @@ class Index:
                         if db is not None:
                             dirty[expired] = None
                 if db is None:
+                    if replay is not None and replay is self.run_ids.get(ns):
+                        self.refresh_run(ns, hashes, x.get("parent", ""), first, last)
+                    elif op == "store" and hashes:
+                        self.renewals.pop(ns, None)
                     return 0
                 db.executemany(
                     "delete from logical where ns=? and h=?",

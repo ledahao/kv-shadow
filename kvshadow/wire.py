@@ -57,6 +57,12 @@ class Sequence:
         if not parent:
             self.replayed, self.replay_start = 0, now
         pos = self.replayed
+        # In block-major order other ranks can repeat the last segment
+        # before we see the next one. Never advance or extend time on it.
+        start = pos - len(values)
+        if (parent and start > 0 and self.hashes[start-1] == parent
+                and self.hashes[start:pos] == values):
+            return
         end = pos + len(values)
         if ((parent and (not pos or self.hashes[pos-1] != parent))
                 or self.hashes[pos:end] != values):

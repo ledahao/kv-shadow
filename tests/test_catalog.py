@@ -126,6 +126,36 @@ class Catalog(unittest.TestCase):
         with patch("kvshadow.catalog.time.time", return_value=10090):
             self.assertEqual(idx.apply(x, validated_lookup=True), 32)
 
+    def test_rank_interleaving_preserves_exact_run_before_and_after_expiry(self):
+        x = dict(request(8), hashes=[str(i) for i in range(24)])
+        for age in (70, 100):
+            for skip in (None, 0, 8, 16):
+                idx = Index(None, ttl=90)
+                ns = idx.namespace(x)
+                with patch("kvshadow.catalog.time.time", return_value=10000):
+                    for rank in range(8):
+                        idx.apply(dict(x, op="store", rank=rank))
+                with patch("kvshadow.catalog.time.time", return_value=10000+age):
+                    for start in (0, 8, 16):
+                        for rank in (2, 4, 5, 7, 0, 1, 6, 3):
+                            if start == skip and rank == 4:
+                                continue
+                            idx.apply(dict(x, op="store", rank=rank,
+                                           parent=str(start-1) if start else "",
+                                           hashes=x["hashes"][start:start+8]))
+                            idx.recent.clear()
+                            self.assertEqual(idx.apply(x, validated_lookup=True), idx.apply(x))
+                with self.subTest(age=age, skip=skip), patch("kvshadow.catalog.time.time",
+                                                              return_value=10105):
+                    stop = 24 if skip is None else skip
+                    idx.recent.clear()
+                    self.assertEqual(idx.apply(x, validated_lookup=True), stop*16)
+                    self.assertEqual(idx.apply(x), stop*16)
+                    if skip is None:
+                        self.assertEqual(idx.runs[ns], (x["hashes"], 10000+age, 10000+age))
+                    elif age == 100:
+                        self.assertEqual(idx.runs.get(ns, ([],))[0], x["hashes"][:skip])
+
     def test_future_rank_must_not_confirm_full_or_window_hit(self):
         for db in (None, ":memory:"):
             idx = Index(db, ttl=90)

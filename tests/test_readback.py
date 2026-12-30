@@ -63,6 +63,24 @@ class ReadbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(result, DIGEST, "readback", False)
 
+    def test_source_report_rejects_a_replaced_probe(self):
+        from bench import source_readback as source
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = root / "kvshadow/readback.py"
+            probe.parent.mkdir()
+            probe.write_text("# original")
+
+            def replace(*args):
+                probe.write_text("# changed")
+                return dict(version="source-test." + source.UPSTREAM[:12])
+
+            with (patch.object(source, "PROJECT", root), patch.object(source, "require_tier"),
+                  patch.object(source, "prepare"), patch.object(source, "run_check", side_effect=replace)):
+                with self.assertRaisesRegex(ValueError, "wrong source harness"):
+                    source.measure(root)
+
     def test_fingerprint_tracks_nested_engine_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

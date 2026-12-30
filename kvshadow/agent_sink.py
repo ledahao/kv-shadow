@@ -276,6 +276,9 @@ class Sink(LocalServer):
             self.save_summary()
             if notify:
                 notify("draining", pending=len(self.forecast.pending))
+        # The notification can block while the listener is replaced.
+        if not self.can_accept():
+            return False
         remaining = self.remaining()
         if self.forecast.pending and remaining > 0:
             self.timeout = min(.25, remaining)

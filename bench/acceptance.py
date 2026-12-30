@@ -16,7 +16,8 @@ CASES = {
     "expired_index": ["--profile", "mixed10", "--expired"],
     "expired_index_hex": ["--profile", "mixed10", "--expired", "--compact"],
     **{f"renew_{mode}{suffix}": ["--profile", "mixed10", "--batch", "128", "--renew", mode, *opts]
-       for mode in ("all", "partial", "rolling") for suffix, opts in (("", []), ("_hex", ["--compact"]))},
+       for mode in ("all", "partial", "rolling", "batched", "live-batched", "missing-batch")
+       for suffix, opts in (("", []), ("_hex", ["--compact"]))},
     "fork_array": ["--profile", "mixed10", "--batch", "128", "--fork"],
     "fork_hex": ["--profile", "mixed10", "--batch", "128", "--fork", "--compact"],
     "fork_minified": ["--profile", "mixed10", "--batch", "128", "--fork", "--minify", "--scope-last"],
@@ -55,7 +56,7 @@ def measure(wire_scan=None):
                   and result["expired"] == ("--expired" in options)
                   and result["renew"] == renew
                   and (not renew or (result["metadata_rows"] == 51190
-                       and result["matched_tokens"] == (0 if renew == "partial" else 131008)))
+                       and result["matched_tokens"] == {"partial": 0, "missing-batch": 65536}.get(renew, 131008)))
                   and (not result["expired"] or (result["metadata_rows"] > 0
                                                  and result["matched_tokens"] == 0))
                   and (not result["new_scope"] or result["metadata_rows"] == result["matched_tokens"] == 0)

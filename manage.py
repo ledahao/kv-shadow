@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.16"
+VERSION = "1.3.17"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -613,10 +613,18 @@ def unlink_units(root, created, owned):
             p.rmdir()
 
 
-def enable(root, created):
+def enable(root, created, verify=None):
     paths = timer_paths(root)
     started = False
     made = []
+    owned = {}
+
+    def check_setup():
+        if verify:
+            verify()
+        for link, target in paths:
+            require(unit_stamp(link, target) == owned[link], "unit changed during timer setup")
+
     try:
         for p in reversed(created):
             require(p.parent.resolve() == p.parent, "linked systemd directory")
@@ -625,11 +633,15 @@ def enable(root, created):
         for link, target in paths:
             require(link.parent.resolve() == link.parent, "linked systemd directory")
             link.symlink_to(target)
-            made.append((link, link.lstat()))
+            st = link.lstat()
+            made.append((link, st))
+            owned[link] = st.st_dev, st.st_ino, st.st_ctime_ns
         ctl("daemon-reload")
+        check_setup()
         started = True
         ctl("start", paths[1][0].name)
         ctl("is-active", paths[1][0].name)
+        check_setup()
     except BaseException:
         if started:
             with contextlib.suppress(Exception):
@@ -654,6 +666,12 @@ def lifecycle_stamp(root, d):
     return file_stamp(root / MARK), (file_stamp(root / RECEIPTS) if d.get("tracks_outputs") else None)
 
 
+def verify_timer_install(root, d, original):
+    require(metadata(root) == d and lifecycle_stamp(root, d) == original,
+            "installation changed during timer setup or rollback")
+    validate(root, d)
+
+
 def disable(root, d, original):
     check_timer(root, True)
     paths = timer_paths(root)
@@ -670,7 +688,9 @@ def disable(root, d, original):
     try:
         ctl("daemon-reload")
     except BaseException:
-        enable(root, missing_dirs(root))
+        # Never restart units referencing a modified or substituted installation.
+        verify_timer_install(root, d, original)
+        enable(root, missing_dirs(root), lambda: verify_timer_install(root, d, original))
         raise
 
 
@@ -947,16 +967,18 @@ def install(root, args):
         validate(stage, d)
         require(d["identity"] == staged and not stage.is_symlink(), "staging directory changed")
         require(not os.path.lexists(root), "prefix changed during staging")
+        original = lifecycle_stamp(stage, d) if c["systemd"] else None
         stage.rename(root)
         try:
             if c["systemd"]:
-                enable(root, created)
+                enable(root, created, lambda: verify_timer_install(root, d, original))
         except BaseException:
             # systemctl can take many seconds. Recheck the same installation
             # and its inventory before putting it back on the cleanup path.
             with instance_lock(root, fcntl.LOCK_EX):
-                require(metadata(root) == d, "changed installation during timer setup")
-                validate(root, d)
+                verify_timer_install(root, d, original)
+                require(not any(os.path.lexists(link) for link, _ in timer_paths(root)),
+                        "unit remains after timer setup")
                 require(not os.path.lexists(stage), "staging path reused during timer setup")
                 root.rename(stage)
             raise

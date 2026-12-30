@@ -286,6 +286,21 @@ class WireTests(unittest.TestCase):
         write(self.keys[1:13:2])
         self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), 96)
 
+    def test_repeated_segments_require_full_exact_syntax_replay(self):
+        for start in range(0, len(self.keys), 128):
+            for rank in range(8):
+                now = self.now + 70000 + start + rank
+                self.seq.replay(self.keys[start-1] if start else "",
+                                self.keys[start:start+128], now)
+                if start+128 < len(self.keys):
+                    self.assertEqual(self.seq.stamp, self.now)
+        self.assertEqual(self.seq.stamp, self.now + 70007)
+        self.seq.replay("", self.keys[:256], now)
+        self.seq.replay(self.keys[255], self.keys[256:512], now)
+        self.seq.replay(self.keys[255], self.keys[256:511]+["f"*64], now)
+        self.seq.replay(self.keys[511], self.keys[512:], now)
+        self.assertEqual(self.seq.stamp, self.now + 70007)
+
     def test_partial_refresh_cannot_extend_syntax_lifetime(self):
         earlier = self.seq.stamp
         now = earlier + 60000

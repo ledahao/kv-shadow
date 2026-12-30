@@ -360,6 +360,15 @@ else:
                     self.assertEqual(self.call(*cmd), expected)
         self.assertFalse(list(home.iterdir()))
 
+    def test_offline_python_without_versioned_name(self):
+        (self.home / "dirname").symlink_to(shutil.which("dirname"))
+        (self.home / "python").symlink_to(sys.executable)
+        self.env.update(PATH=str(self.home), KV_SHADOW_PYTHON="")
+        self.assertTrue(self.call("install", "--native", "off")["changed"])
+        self.call("doctor", installed=True)
+        self.assertTrue(self.call("uninstall", installed=True)["changed"])
+        self.assertFalse(self.root.exists())
+
     def test_interpreter_probe_rejects_noop_and_falls_back_offline(self):
         stub = self.home / "python-stub"
         stub.write_text("#!/bin/sh\necho unavailable\nexit 0\n")
@@ -922,6 +931,66 @@ else:
                 manage.uninstall(self.root, record, False)
             self.assertTrue(all(link.is_symlink() for link, _ in manage.timer_paths(self.root)))
             self.assertEqual(manage.metadata(self.root), record)
+
+    def test_timer_setup_does_not_adopt_replaced_receipts(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--log", str(LOG), "--systemd", "--native", "off"])
+        receipt = self.root / manage.RECEIPTS
+
+        def swap(*cmd):
+            if cmd[0] == "start":
+                new = self.home / "new"
+                new.write_bytes(receipt.read_bytes())
+                new.replace(receipt)
+
+        with (patch.object(Path, "home", return_value=self.home), patch.object(manage, "check_timer"),
+              patch.object(manage, "ctl", side_effect=swap)):
+            with self.assertRaisesRegex(ValueError, "installation changed"):
+                manage.install(self.root, args)
+            self.assertTrue(receipt.is_file())
+            self.assertFalse(any(os.path.lexists(p) for p, _ in manage.timer_paths(self.root)))
+
+    def test_replaced_unit_before_start_preserves_installation(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--log", str(LOG), "--systemd", "--native", "off"])
+        with (patch.object(Path, "home", return_value=self.home), patch.object(manage, "check_timer"),
+              patch.object(manage, "ctl") as ctl):
+            link, target = manage.timer_paths(self.root)[0]
+
+            def swap(*cmd):
+                if cmd[0] == "daemon-reload" and not (self.home / "original").exists():
+                    link.rename(self.home / "original")
+                    link.symlink_to(target)
+
+            ctl.side_effect = swap
+            with self.assertRaisesRegex(ValueError, "unit remains"):
+                manage.install(self.root, args)
+            self.assertTrue(link.is_symlink() and target.is_file())
+            self.assertFalse(any(c.args[0] == "start" for c in ctl.call_args_list))
+
+    def test_timer_reload_never_restarts_edited_service(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--log", str(LOG), "--systemd", "--native", "off"])
+        service = self.root / "poll.service"
+
+        def fail_reload(*cmd):
+            if cmd[0] == "daemon-reload":
+                service.write_text("operator")
+                raise RuntimeError("failed reload")
+
+        with (patch.object(Path, "home", return_value=self.home), patch.object(manage, "check_timer"),
+              patch.object(manage, "ctl") as ctl):
+            manage.install(self.root, args)
+            ctl.reset_mock()
+            ctl.side_effect = fail_reload
+            with self.assertRaisesRegex(ValueError, "poll.service"):
+                manage.uninstall(self.root, manage.metadata(self.root), False)
+            self.assertEqual(service.read_text(), "operator")
+            self.assertFalse(any(c.args[0] == "start" for c in ctl.call_args_list))
+            self.assertFalse(any(os.path.lexists(p) for p, _ in manage.timer_paths(self.root)))
 
     def test_timer_shutdown_keeps_replaced_output_receipts(self):
         import manage
