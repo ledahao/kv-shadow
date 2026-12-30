@@ -142,25 +142,45 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                 state = getattr(manager, name)
                 check(isinstance(state, (dict, set)) and not state, "unreleased native state")
 
-    def probe(name, order=None, *, empty=False):
+    def probe(name, order=None, *, empty=False, foreground=False, cancel=False):
         # Keep the oracle independent even if prepare_load mutates its input.
         if order is None:
             order = range(len(keys))
-        selected = [all_keys[i] for i in order]
+        original = tuple(all_keys[i] for i in order)
+        selected = list(original)
         expected = [payload[i] for i in order]
         req = ReqContext(req_id=name)
-        primary.on_new_request(req)
+        owner = manager if foreground else primary
+
+        def pins(pinned):
+            if foreground:
+                # No other request can be holding any of the fixture's keys.
+                check(all(primary.is_evictable(k) is (not (pinned and k in original))
+                          for k in all_keys), "wrong foreground pins")
+
+        pins(False)
+        owner.on_new_request(req)
         try:
-            states = [primary.lookup(key, req) for key in selected]
+            states = [owner.lookup(key, req) for key in selected]
             check(all(s == (LookupResult.MISS if empty else LookupResult.HIT) for s in states),
                   "unexpected primary residency")
+            if foreground:
+                from vllm.v1.metrics.cache_hit_source import CacheHitSource
+                sources = owner.commit_hits(selected, req)
+                check(tuple(selected) == original and sources is not None and set(sources) == set(original)
+                      and all(sources[k] is CacheHitSource.HOST for k in original),
+                      "foreground commit did not find the warmed keys")
+                pins(True)
             if not empty:
-                transfer = primary.prepare_load(selected, req)
+                if cancel:
+                    return
+                transfer = owner.prepare_load(selected, req)
                 try:
+                    pins(True)
                     view = primary.get_kv_memoryview().cast("B")
                     width = profile["block_bytes"]
                     slots = transfer.chunk_ids
-                    check(len(slots) == len(selected) and all(
+                    check(tuple(selected) == original and len(slots) == len(selected) and all(
                         isinstance(i, Integral) and not isinstance(i, bool)
                         and 0 <= int(i) < min(spec.num_chunks, len(view)//width)
                         for i in slots), "invalid primary chunk IDs")
@@ -169,9 +189,11 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                     restored = [bytes(view[i*width:(i+1)*width]) for i in indices]
                     check(restored == expected, "restored bytes differ")
                 finally:
-                    primary.complete_load(selected, req)
+                    owner.complete_load(list(original), req)
+                pins(False)
         finally:
-            primary.on_request_finished(req)
+            owner.on_request_finished(req)
+            pins(False)
 
     try:
         probe("before", range(len(all_keys)), empty=True)
@@ -348,9 +370,16 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
         probe("window-new", third)
         probe("window-all", range(len(all_keys)))
         settled()
+        # A primary-only probe cannot prove a subsequent scheduled request
+        # can commit these hits. Cancel a plan, then load in a fresh request.
+        probe("foreground-cancel", active, foreground=True, cancel=True)
+        settled()
+        probe("foreground-load", active[::-1], foreground=True)
+        settled()
         return dict(api=profile["api"], groups=groups, restored_bytes=sum(map(len, payload[:groups])),
                     continuation_bytes=sum(map(len, payload[groups:2*groups])),
                     window_bytes=sum(map(len, payload[2*groups:])), window_chunks=len(active),
+                    foreground_host_chunks=len(active), cancel_released=True, load_released=True,
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
     finally:

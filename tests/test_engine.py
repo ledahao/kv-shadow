@@ -169,6 +169,10 @@ class OffloadingSpecFactory:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(body)
         (self.engine/"numpy.py").write_text("int64 = int\ndef arange(n, dtype): return range(n)\n")
+        metrics = self.offload.parent / "metrics"
+        metrics.mkdir()
+        (metrics / "cache_hit_source.py").write_text(
+            "from enum import StrEnum\nclass CacheHitSource(StrEnum): HOST='host'\n")
         subprocess.run([SOURCE/"kv-shadow", "install", "--prefix", self.prefix],
                        env=self.env, check=True, stdout=subprocess.DEVNULL)
         args = ["readback", "--vllm-python", sys.executable, "--vllm-root", self.engine,
@@ -181,8 +185,11 @@ class OffloadingSpecFactory:
         self.assertEqual(ok["restored_bytes"], 20480)
         self.assertEqual(ok["continuation_bytes"], 20480)
         self.assertEqual((ok["window_bytes"], ok["window_chunks"]), (20480, 14))
+        self.assertEqual(ok["foreground_host_chunks"], 14)
+        self.assertTrue(ok["cancel_released"] and ok["load_released"])
         fields = {k: v for k, v in ok.items() if k not in ("ok", "action")}
-        for field in ("window_bytes", "window_chunks"):
+        for field in ("window_bytes", "window_chunks", "foreground_host_chunks",
+                      "cancel_released", "load_released"):
             for bad in (None, False, float(ok[field]), ok[field]-1):
                 result = dict(fields)
                 if bad is None:
@@ -232,6 +239,8 @@ class OffloadingSpecFactory:
                       "TRUNCATED_OFFLOAD_KEY", "TRUNCATED_PRIMARY", "TRUNCATED_SECONDARY",
                       "EAGER_NEXT", "ALIAS_NEXT", "OVERWRITE_OLD", "DROP_NEXT",
                       "WINDOW_MISS", "WINDOW_LEAK", "WINDOW_ALIAS", "WINDOW_OLD",
+                      "FOREGROUND_MISS", "COMMIT_SHORT", "COMMIT_DEVICE", "COMMIT_UNPINNED",
+                      "CANCEL_PIN", "LOAD_PIN", "LOAD_UNPINNED", "COMMIT_STALE",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -392,6 +401,8 @@ class TieringOffloadingSpec:
 
 class Manager(ParentManager):
     def on_request_finished(self, req):
+        if req.req_id == "foreground-cancel" and not os.getenv("KV_TEST_CANCEL_PIN"):
+            self.pinned.clear()
         if os.getenv("KV_TEST_ORPHAN_REQ"): self._req_state = {req.req_id: req}
         if os.getenv("KV_TEST_ORPHAN_JOB"): self._jobs = {999: req}
         if ((os.getenv("KV_TEST_RELEASE_HIT") and req.req_id == "kvshadow-"+"b"*64)
@@ -400,6 +411,7 @@ class Manager(ParentManager):
 
     def __init__(self, spec):
         self.spec = spec
+        self.pinned = set()
         assert spec.config.extra_config["secondary_tiers"][0]["access_mode"] == "read"
         if os.getenv("KV_TEST_VERSION_DRIFT"):
             import vllm
@@ -418,6 +430,8 @@ class Manager(ParentManager):
         self.retried = set()
         self.view = None
     def lookup(self, key, req):
+        if req.req_id == "foreground-load" and os.getenv("KV_TEST_FOREGROUND_MISS"):
+            return L.MISS
         if os.getenv("KV_TEST_WINDOW_MISS") and req.req_id == "kvshadow-"+"7"*64 and key[-1] == 2:
             return L.MISS
         if os.getenv("KV_TEST_WINDOW_LEAK") and req.req_id == "window-missing" and key[-1] == 1:
@@ -462,7 +476,20 @@ class Manager(ParentManager):
             self.retried.add(key)
             return L.RETRY
         return L.MISS if req.req_id in ("before", "after-cold-miss") else L.HIT_PENDING
+    def is_evictable(self, key):
+        return key not in self.pinned if key in self.resident else None
+    def commit_hits(self, keys, req):
+        from vllm.v1.metrics.cache_hit_source import CacheHitSource
+        self.pinned.update(keys)
+        if os.getenv("KV_TEST_COMMIT_UNPINNED"): self.pinned.clear()
+        if os.getenv("KV_TEST_COMMIT_STALE"): self.pinned.add(self.spec.keys[0])
+        result = dict.fromkeys(keys, CacheHitSource.HOST)
+        if os.getenv("KV_TEST_COMMIT_DEVICE"): result[keys[0]] = "device"
+        if os.getenv("KV_TEST_COMMIT_SHORT"): result.pop(keys[-1])
+        return result
     def prepare_load(self, keys, req):
+        if req.req_id == "foreground-load" and os.getenv("KV_TEST_LOAD_UNPINNED"):
+            self.pinned.clear()
         if os.getenv("KV_TEST_WINDOW_ALIAS") and len(keys) == 14:
             return NS(chunk_ids=[self.spec.keys.index(k) % 10 for k in keys])
         if os.getenv("KV_TEST_ALIAS_NEXT"):
@@ -475,7 +502,8 @@ class Manager(ParentManager):
         if os.getenv("KV_TEST_SUBSET_ONLY") and 1 < len(keys) < len(self.spec.keys):
             return NS(chunk_ids=range(len(keys)))
         return NS(chunk_ids=[self.spec.keys.index(k) for k in keys])
-    def complete_load(self, keys, req): pass
+    def complete_load(self, keys, req):
+        if not os.getenv("KV_TEST_LOAD_PIN"): self.pinned.difference_update(keys)
     def get_kv_memoryview(self): return self.view
     def on_schedule_end(self, step):
         if os.getenv("KV_TEST_MUTATE_WORLD"): self.spec.config.parallel.world_size = 1

@@ -4,6 +4,7 @@ import re
 
 from .hints import digest
 from .metrics import economics, ratio, summarize
+from .vllm_events import check_prefill
 
 
 def validate(value):
@@ -157,7 +158,7 @@ def measure(arm, data, currency, slo, tickets):
     series = arm["requests"]
     validate(isinstance(series, list) and 0 < len(series) <= 4096)
     indexed = {}
-    ttft, prefill, tpot = [], [], []
+    ttft, prefill, tpot, external = [], [], [], []
     compliant = 0
     prompts = outputs = consumed = dispatched = resolved = 0
     earliest_start = 0
@@ -166,6 +167,9 @@ def measure(arm, data, currency, slo, tickets):
     receipt_layout = arm.get("layout_id")
     for row in series:
         verify_window(row, arm, data)
+        # Row source can identify the window or the engine supplying it.
+        # Synthetic measurements cannot be relabelled as business traffic.
+        validate(row.get("source", data["source"]) in ("engine", data["source"]))
         verify_echoes(row, arm, ("generation", "group", "workload", "layout_id", "storage_generation",
                                  "epoch"))
         if "epoch" in row:
@@ -256,6 +260,12 @@ def measure(arm, data, currency, slo, tickets):
                 receipt_layout = evidence["layout_id"]
             consumed += used
             resolved += known_result
+        if success:
+            proof = evidence or {}
+            claimed = proof.get("consumed_ticket") is not None
+            external.append(check_prefill(n, cached, row, proof,
+                                          consumed=proof.get("tokens") if claimed else None,
+                                          offset=proof.get("warm_offset") if claimed else None))
         # A serial arm must accommodate uninstrumented requests before,
         # between and after every timestamped request in the given order.
         earliest_start += wall
@@ -275,7 +285,7 @@ def measure(arm, data, currency, slo, tickets):
                    submitted=dispatched, consumed=consumed, resolved=resolved,
                    unresolved=dispatched - resolved, resolution_pct=ratio(resolved, dispatched),
                    consumption_pct=ratio(consumed, resolved), cost=cost)
-    return metrics, indexed
+    return metrics, indexed, external
 
 
 def report(data):
@@ -296,11 +306,11 @@ def report(data):
     if triple:
         validate(data["recompute"]["mode"] == "recompute" and data["baseline"]["mode"] == "demand"
                  and data["candidate"]["mode"] in ("prefetch", "adaptive"))
-    arms, rows, tickets = {}, {}, set()
+    arms, rows, external, tickets = {}, {}, {}, set()
     names = ("recompute", "baseline", "candidate") if triple else ("baseline", "candidate")
     for name in names:
         arm = data[name]
-        arms[name], rows[name] = measure(arm, data, currency, slo, tickets)
+        arms[name], rows[name], external[name] = measure(arm, data, currency, slo, tickets)
     # Validate all arms together. A third arm with different outputs or missing
     # cache evidence must never leave a favorable comparison in the report.
     left = rows["baseline"]
@@ -338,7 +348,16 @@ def report(data):
                   slo=slo, paired=paired, excluded_reason=reason)
 
     def compare(x, y):
-        return comparison(data[x], data[y], arms[x], arms[y], rows[x], rows[y], paired, source)
+        # A device hit and a connector hit can have identical cached_tokens
+        # yet very different costs. Never attribute a shift in that mix to
+        # prefetch alone. Keep historical pairs without any split usable.
+        same_split = None
+        if paired and any(v is not None for name in (x, y) for v in external[name]):
+            same_split = (None not in external[x] and external[x] == external[y]
+                          and all(rows[x][k].get("cached_tokens") == rows[y][k].get("cached_tokens")
+                                  for k in rows[x]))
+        return comparison(data[x], data[y], arms[x], arms[y], rows[x], rows[y], paired, source,
+                          same_split)
 
     incremental = compare("baseline", "candidate")
     if not triple:
@@ -359,7 +378,7 @@ def report(data):
     return result
 
 
-def comparison(control, variant, a, b, left, right, paired, source):
+def comparison(control, variant, a, b, left, right, paired, source, same_split):
     # Paired arms have equal successful token counts. Compare unrounded
     # window costs to preserve very small differences.
     def total(arm):
@@ -374,7 +393,7 @@ def comparison(control, variant, a, b, left, right, paired, source):
     if paired and (same_rate or rates == (None, None)):
         saved = ratio(a["synchronous_prefill_ms"] - b["synchronous_prefill_ms"],
                       a["synchronous_prefill_ms"])
-    return dict(same_rate=same_rate,
+    return dict(same_rate=same_rate, same_cache_split=same_split,
                 paired_ttft_delta_ms=summarize(
                     [left[k]["ttft_ms"] - right[k]["ttft_ms"] for k in left]) if paired else None,
                 effective_prefill_saving_pct=saved,
@@ -382,6 +401,7 @@ def comparison(control, variant, a, b, left, right, paired, source):
                 cost_saved_per_million=ratio(base - alt, a["cost"]["effective_tokens"], 1e6)
                 if priced else None,
                 prefetch_attributable=paired and a["mode"] == "demand" and b["mode"] == "prefetch"
+                and same_split is not False
                 and b["consumed"] == b["requests"] and source != "synthetic"
                 and ("layout_id" in variant or all("layout_id" not in r["prefetch"]
                                                     for r in right.values()))

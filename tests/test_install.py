@@ -585,6 +585,21 @@ else:
         self.assertIn("checksum", self.call("install", fail=True)["error"])
         self.assertEqual(list(self.home.iterdir()), [archive])
 
+    def test_installed_entry_honors_explicit_archive_before_second_install(self):
+        self.call("install", "--native", "off", "--hardware", "gb10")
+        archive = self.home / "operator.tgz"
+        archive.write_bytes(b"invalid")
+        self.env["KV_SHADOW_RUNTIME_ARCHIVE"] = str(archive)
+        dst = self.home / "second"
+        for extra in (("--dry-run",), ()):
+            result = self.call("install", "--prefix", dst, *extra, installed=True, fail=True)
+            self.assertIn("checksum", result["error"])
+            self.assertFalse(dst.exists())
+        self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+        self.assertEqual(self.call("doctor", installed=True)["kv_policy"], "native_nvme_only")
+        self.call("uninstall", installed=True)
+        self.assertEqual(archive.read_bytes(), b"invalid")
+
     def test_bootstrap_checksum_tool_failure_is_json_and_does_not_bypass_a_mismatch(self):
         archive = self.home / "invalid.tgz"
         archive.write_bytes(b"invalid")

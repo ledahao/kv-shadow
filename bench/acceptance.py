@@ -12,7 +12,8 @@ CASES = {
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
     **{f"{mode}_{case}": ["--profile", "mixed10", "--batch", "8", "--late-head", *order, *opts]
-       for mode, order in (("late_head", []), ("interleaved", ["--interleave-groups"]))
+       for mode, order in (("late_head", []), ("interleaved", ["--interleave-groups"]),
+                           ("repeat_ack", ["--interleave-groups", "--repeat-ack"]))
        for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
                           ("drop", ["--drop", "interior"]))},
     **{f"reverse_small_{case}": ["--profile", "mixed10", "--batch", "8", "--reverse-batches", *opts]
@@ -58,7 +59,8 @@ CASES = {
 }
 GATE_MS = 5
 SUITES = {"full": tuple(CASES),
-          "reorder": tuple(k for k in CASES if k.startswith(("late_head_", "reverse_", "interleaved_"))),
+          "reorder": tuple(k for k in CASES if k.startswith(("late_head_", "reverse_", "interleaved_", "repeat_ack_"))),
+          "repeat-ack": tuple(k for k in CASES if k.startswith("repeat_ack_")),
           "interleaved": tuple(k for k in CASES if k.startswith("interleaved_")),
           "late-head": tuple(k for k in CASES if k.startswith("late_head_"))}
 
@@ -106,6 +108,8 @@ def measure(wire_scan=None, suite="full"):
                   and result["storage_branch"] == branch and result["reverse_batches"] == reverse
                   and result["late_head"] == delayed
                   and result["interleave_groups"] is interleaved
+                  and type(result["repeated_acks"]) is int
+                  and result["repeated_acks"] == (20479 if "--repeat-ack" in options else 0)
                   and ("--batch" not in options or result["batch"] == int(options[options.index("--batch")+1]))
                   and (not (reverse or branch or delayed) or (result["metadata_rows"] == 51190 + 16*branch
                        and result["matched_tokens"] == (114688 if "--drop" in options else
@@ -131,7 +135,7 @@ def measure(wire_scan=None, suite="full"):
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"], batch=result["batch"],
                              other_scopes=others, gpu_branch=result["gpu_branch"], legacy_peer=result["legacy_peer"],
                              storage_branch=branch, reverse_batches=reverse, late_head=delayed,
-                             interleave_groups=interleaved,
+                             interleave_groups=interleaved, repeated_acks=result["repeated_acks"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,

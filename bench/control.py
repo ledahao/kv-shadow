@@ -39,6 +39,8 @@ def main():
                        help="deliver all ranks per batch, with the first batch delayed until last")
     parser.add_argument("--interleave-groups", action="store_true",
                         help="with --late-head, alternate groups over aligned ranges of --batch dense blocks")
+    parser.add_argument("--repeat-ack", action="store_true",
+                        help="with --interleave-groups, replay the final rank of every store batch")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -78,6 +80,8 @@ def main():
         parser.error("--late-head requires at least two batches in every group")
     if args.interleave_groups and (not args.late_head or args.batch % 8):
         parser.error("--interleave-groups requires --late-head and a multiple of 8 dense blocks")
+    if args.repeat_ack and not args.interleave_groups:
+        parser.error("--repeat-ack requires --interleave-groups")
     if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
                               or args.new_scope or args.refresh or args.renew or args.expired):
         parser.error("use 1..128 other scopes with a live mixed10 fixture")
@@ -151,9 +155,13 @@ def main():
                 for i in [*positions[1:], 0] if args.late_head else positions:
                     yield group, hashes, i, args.batch
 
+    repeated_acks = 0
+
     def replay_batches():
+        nonlocal repeated_acks
+        records = [*batch, batch[-1]] if args.repeat_ack else batch
         for group, hashes, i, width in ranges():
-            for rank, record in enumerate(batch):
+            for rank, record in enumerate(records):
                 if (args.renew == "missing-batch" and group.id == 9 and rank == 3
                         and i <= 8192 < i + width):
                     continue
@@ -161,6 +169,7 @@ def main():
                              group=group.id, parent=hashes[i-1] if i else "",
                              hashes=hashes[i:i+width])
                 control.handle(json.loads(json.dumps(event)))
+                repeated_acks += int(rank == len(batch))
     try:
         if args.new_scope:
             split = expected = 0
@@ -285,6 +294,7 @@ def main():
                               gpu_branch=args.gpu_branch, legacy_peer=args.legacy_peer,
                               storage_branch=args.storage_branch, reverse_batches=args.reverse_batches,
                               late_head=args.late_head, interleave_groups=args.interleave_groups,
+                              repeated_acks=repeated_acks,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

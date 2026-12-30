@@ -31,7 +31,9 @@ class WireTests(unittest.TestCase):
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (16, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (20, 4))
+        self.assertEqual(len(bench.SUITES["repeat-ack"]), 4)
+        self.assertLess(set(bench.SUITES["repeat-ack"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["interleaved"]), 4)
         self.assertLess(set(bench.SUITES["interleaved"]), set(bench.SUITES["reorder"]))
         self.assertLess(set(bench.SUITES["late-head"]), set(bench.SUITES["reorder"]))
@@ -48,15 +50,17 @@ class WireTests(unittest.TestCase):
                           suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
                           storage_branch=False, late_head=True, reverse_batches=False,
                           interleave_groups="--interleave-groups" in cmd,
+                          repeated_acks=20479 if "--repeat-ack" in cmd else 0,
                           new_scope=False, expired=False, renew=None, other_scopes=0,
                           metadata_rows=51190, matched_tokens=114688 if drop else 126976 if fork else 131008,
                           peak_rss_mib=10)
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for suite in ("late-head", "interleaved"):
+        for suite in ("late-head", "interleaved", "repeat-ack"):
             for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
                         dict(profile="hybrid5"), dict(late_head=False), dict(reference=True),
-                        dict(interleave_groups=suite != "interleaved")):
+                        dict(interleave_groups=suite == "late-head"),
+                        dict(repeated_acks=0 if suite == "repeat-ack" else 1), dict(repeated_acks=False)):
                 with self.subTest(suite=suite, bad=bad), patch.object(bench.subprocess, "run", side_effect=runner):
                     report = bench.measure(suite=suite)
                     self.assertFalse(report["full_matrix"])
@@ -609,6 +613,39 @@ class WireTests(unittest.TestCase):
         self.assertEqual(len(index.latest), 1024)
         self.assertEqual(set(index.latest.values()), set(index.tails))
         self.assertNotIn(("group", 0), index.latest)
+
+    def test_duplicate_ack_does_not_fragment_hints_or_renew_the_chain(self):
+        from kvshadow.control import ControlIndex
+        for failure in ("none", "missing", "parent", "expired", "future"):
+            idx = ControlIndex()
+            ns = b"scope"
+            def store(i, now):
+                key, parent = self.keys[i], self.keys[i-1] if i else ""
+                idx.rows[ns, key] = (parent, 255, b"", now, now)
+                idx.join_batches(ns, dict(hashes=[key], parent=parent, ranks=8), now)
+
+            for i in range(1, 2048):
+                store(i, 1000)
+                store(i, 1001)
+            self.assertEqual(len(idx.tails), 16)
+            self.assertEqual({stamp for _, _, stamp in idx.tails.values()}, {1000})
+            index = ns, self.keys[63]
+            if failure != "none":
+                idx.rows[index] = ("other" if failure == "parent" else self.keys[62],
+                                   127 if failure == "missing" else 255, b"",
+                                   890 if failure == "expired" else 1000,
+                                   1100 if failure == "future" else 1001)
+            idx.runs[ns] = ([self.keys[0]], 1002, 1002)
+            store(0, 1002)
+            self.assertEqual(idx.runs[ns][0], self.keys if failure == "none" else self.keys[:1])
+            if failure == "none":
+                self.assertFalse(idx.tails or idx.latest)
+
+        # After the original tip expires a new ACK can form a new hint.
+        idx.reload()
+        store(1, 1000)
+        store(1, 1090)
+        self.assertEqual(idx.tails[ns, self.keys[0]][2], 1090)
 
     def test_competing_tier_keeps_longer_live_vector_until_another_run_is_proven(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())

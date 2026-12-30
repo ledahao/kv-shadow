@@ -385,10 +385,13 @@ class ControlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ctl.handle(dict(proof, request_mono=0))
         for change in (dict(ready=False), dict(consumed=False), dict(consumed=1),
+                       dict(num_cached_tokens=0), dict(num_computed_tokens=512),
+                       dict(num_local_cached_tokens=16, num_external_cached_tokens=464),
                        dict(pending_to_ready=False), dict(warm_offset=1)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 ctl.handle(dict(proof, request_mono=time.monotonic(), **change))
         ok = ctl.handle(dict(proof, request_mono=time.monotonic(), ready=True,
+                             num_local_cached_tokens=0, num_external_cached_tokens=480,
                              consumed=True, pending_to_ready=True))
         self.assertTrue(ok["consumed"])
         self.assertEqual(ctl.handle(self.stats)["consumption_pct"], 100)

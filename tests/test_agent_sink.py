@@ -16,6 +16,49 @@ from kvshadow.local import Writer, frame
 
 
 class Agent(unittest.TestCase):
+    def test_ticket_pressure_preserves_old_receipts_and_scope_until_drain(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                f = sink.forecast
+                for i in range(512):
+                    f.issue(f"{i:032x}", 32, 16, time.monotonic())
+                event = dict(ticket="z"*32, model="m", scope="a"*64,
+                             count=32, request=dict(model="m"))
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(sink.server_address)
+                    client.sendall(json.dumps(event).encode()+b"\n")
+                    with patch("kvshadow.agent_sink.tokenize") as tokenize:
+                        sink.handle_request()
+                        tokenize.assert_not_called()
+                self.assertEqual((f.stats["issued"], f.stats["ticket_limit"], f.stats["skipped"],
+                                  f.stats["evicted"], len(f.pending)), (512, 1, 1, 0, 512))
+                self.assertFalse(f.scopes)
+                sink.drain_at = time.monotonic()
+                self.assertTrue(sink.draining(None))
+                for i in range(512):
+                    f.feedback(dict(ticket=f"{i:032x}", count=32, cached=16))
+                self.assertFalse(sink.draining(None))
+                summary = json.loads(sink.summary.read_bytes())
+                self.assertEqual((summary["state"], summary["scored"], summary["pending"]),
+                                 ("drained", 512, 0))
+            with Writer(root):
+                self.assertFalse((root / "publish.sock").exists())
+
+    def test_ticket_admission_resumes_after_expiry_or_receipt(self):
+        from unittest.mock import patch
+        with patch("kvshadow.agent_sink.MAX_TICKETS", 1):
+            f = Forecast("r", "m")
+            f.issue("z"*32, 32, 16, time.monotonic()-601)
+            event = dict(ticket="y"*32, model="m", scope="a"*64, count=32, request=dict(model="m"))
+            self.assertEqual(f.accept(event, [1]*32), 0)
+            self.assertEqual(f.stats["expired"], 1)
+            f.feedback(dict(ticket="y"*32, count=32, cached=16))
+            self.assertEqual(f.accept(dict(event, ticket="x"*32), [1]*32), 16)
+            self.assertEqual(f.stats["ticket_limit"], 0)
+
     def test_failed_readiness_releases_writer_and_marks_only_owned_summary(self):
         self.addCleanup(os.umask, os.umask(0o077))
         for phase, replaced in (("ready", False), ("ready", True), ("draining", False)):

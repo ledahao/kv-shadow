@@ -16,6 +16,8 @@ from .local import LocalServer, Writer, frame
 from .tier import private
 from .wire import parse
 
+MAX_TICKETS = 512
+
 
 class Receipts:
     def __init__(self):
@@ -27,17 +29,19 @@ class Receipts:
         if (not isinstance(ticket, str) or not re.fullmatch("[a-zA-Z0-9_-]{32}", ticket)
                 or ticket in self.pending or ticket in self.recent):
             raise ValueError("invalid ticket")
+        if len(self.pending) >= MAX_TICKETS:
+            self.expire()
+            if len(self.pending) >= MAX_TICKETS:
+                self.stats["ticket_limit"] += 1
+                raise ValueError("pending ticket limit")
 
     def issue(self, ticket, n, predicted, now):
         self.validate_ticket(ticket)
         self.stats["issued"] += 1
         self.recent[ticket] = None
-        if len(self.recent) > 512:
+        if len(self.recent) > MAX_TICKETS:
             self.recent.popitem(last=False)
         self.pending[ticket]=(now,n,predicted)
-        if len(self.pending)>512:
-            self.pending.popitem(last=False)
-            self.stats["evicted"]+=1
 
     def feedback(self,event):
         if not isinstance(event, dict) or event.keys() != {"ticket", "count", "cached"}:
@@ -103,6 +107,8 @@ class Forecast(Receipts):
                 or type(event.get("count")) is not int or not 0 < event["count"] <= 131073):
             raise ValueError("invalid forecast")
         if "ticket" in event:
+            # Reserve capacity before tokenization. This single writer
+            # cannot receive another ticket between validation and commit.
             self.validate_ticket(event["ticket"])
 
     def accept(self, event, ids, *, can_commit=None):

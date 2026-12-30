@@ -3,12 +3,80 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from examples.demo import evidence, three_arm_evidence
 from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_matching_aggregate_does_not_replace_per_request_cache_splits(self):
+        case = dict(evidence(), source="isolated")
+        for name, first in (("baseline", 0), ("candidate", 224)):
+            arm = case[name]
+            arm["elapsed_s"] = 1
+            row = arm["requests"][0]
+            other = dict(row, pair="2"*64)
+            arm["requests"].append(other)
+            for i, (request, local) in enumerate(((row, first), (other, 224-first))):
+                request.update(num_local_cached_tokens=local, num_external_cached_tokens=480-local)
+                if name == "candidate":
+                    ticket = str(4+i)*64
+                    request["prefetch"] = dict(request["prefetch"], submit_ms=50+i*250,
+                                               ready_ms=80+i*250, request_ms=100+i*250,
+                                               ticket=ticket, consumed_ticket=ticket,
+                                               warm_offset=224, warm_tokens=256, tokens=256)
+        result = report(case)
+        self.assertTrue(result["paired"])
+        self.assertIs(result["same_cache_split"], False)
+        self.assertFalse(result["prefetch_attributable"])
+        self.assertEqual(result["effective_prefill_saving_pct"], 25)
+
+    def test_native_prefill_counters_cannot_credit_device_only_hits(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            stats = dict(num_prompt_tokens=512, num_cached_tokens=480, num_computed_tokens=32,
+                         num_local_cached_tokens=0, num_external_cached_tokens=480)
+            for obj in (row, proof):
+                for bad in (dict(num_cached_tokens=0), dict(num_cached_tokens=480.0),
+                            dict(num_prompt_tokens=511), dict(num_computed_tokens=512),
+                            dict(num_external_cached_tokens=480),
+                            dict(prefill_stats=dict(stats, num_local_cached_tokens=False)),
+                            dict(prefill_stats=dict(stats, num_external_cached_tokens=0)),
+                            dict(prefill_stats=dict(stats, num_local_cached_tokens=480,
+                                                    num_external_cached_tokens=0)),
+                            dict(prefill_stats={}), dict(source="synthetic")):
+                    with self.subTest(change=bad), patch.dict(obj, bad), self.assertRaises(ValueError):
+                        report(case)
+            row.update(prefill_stats=dict(stats, num_external_cached_tokens=256,
+                                          num_local_cached_tokens=224))
+            proof.update(tokens=256, warm_tokens=256, warm_offset=0)
+            with self.assertRaises(ValueError):
+                report(case)
+            proof["warm_offset"] = 224
+            with patch.dict(proof, stats), self.assertRaises(ValueError):
+                report(case)
+            proof.update(num_cached_tokens=480)
+            baseline = case["baseline"]["requests"][0]
+            for split in ({}, dict(num_local_cached_tokens=480, num_external_cached_tokens=0)):
+                with patch.dict(baseline, split):
+                    data = report(case)
+                    delta = data.get("comparisons", {}).get("demand_to_candidate", data)
+                    self.assertIs(delta["same_cache_split"], False)
+                    self.assertFalse(delta["prefetch_attributable"])
+                    self.assertEqual(delta["cost_saving_pct"], 10)
+            baseline.update(num_local_cached_tokens=224, num_external_cached_tokens=256)
+            delta = report(case)
+            comparison = delta.get("comparisons", {}).get("demand_to_candidate", delta)
+            self.assertIs(comparison["same_cache_split"], True)
+            self.assertTrue(comparison["prefetch_attributable"])
+            if factory == three_arm_evidence:
+                case["recompute"]["requests"][0]["num_cached_tokens"] = 480
+                with self.assertRaises(ValueError):
+                    report(case)
+
     def test_no_receipt_cannot_hide_preload_in_other_arms(self):
         for factory in (evidence, three_arm_evidence):
             for name in ("baseline", "candidate", "recompute"):
@@ -355,6 +423,7 @@ class Benefit(unittest.TestCase):
         case["source"] = "isolated"
         case["candidate"]["extra_cost"] = .001
         result = report(case)
+        self.assertIsNone(result["same_cache_split"])
         self.assertTrue(result["prefetch_attributable"])
         self.assertLess(result["cost_saving_pct"], 0)
 

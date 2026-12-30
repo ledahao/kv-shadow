@@ -46,6 +46,50 @@ def native_hash(value):
     return value.hex()
 
 
+def check_prefill(count, cached, *records, consumed=None, offset=None):
+    """Validate optional per-request vLLM counters and return external hits or None.
+
+    Accept num_cached_tokens from RequestOutput or the flat/nested counters
+    of PrefillStats. A connector transfer cannot consume device-only hits.
+    """
+    fields = ("num_prompt_tokens", "num_cached_tokens", "num_computed_tokens",
+              "num_local_cached_tokens", "num_external_cached_tokens")
+    values = {}
+    for record in records:
+        if "prefill_stats" in record:
+            stats = record["prefill_stats"]
+            if not isinstance(stats, dict) or not all(k in stats for k in fields):
+                raise ValueError("incomplete prefill statistics")
+            sources = record, stats
+        else:
+            sources = (record,)
+        for source in sources:
+            for key in fields:
+                if key not in source:
+                    continue
+                value = source[key]
+                if (type(value) is not int or not 0 <= value <= count
+                        or values.setdefault(key, value) != value):
+                    raise ValueError("invalid prefill counter")
+    if not values:
+        return
+    if values.get("num_prompt_tokens", count) != count:
+        raise ValueError("inconsistent prompt length")
+    if values.keys() == {"num_prompt_tokens"}:
+        return
+    if (type(cached) is not int or values.get("num_cached_tokens", cached) != cached
+            or values.get("num_computed_tokens", count - cached) != count - cached):
+        raise ValueError("inconsistent cached tokens")
+    local, external = values.get("num_local_cached_tokens"), values.get("num_external_cached_tokens")
+    if local is None and external is None:
+        return
+    if local is None or external is None or local + external != cached:
+        raise ValueError("inconsistent cache split")
+    if consumed is not None and (consumed > external or offset is not None and offset < local):
+        raise ValueError("consumption outside external cache")
+    return external
+
+
 def validate_request(request, block_tokens, cache_salt):
     if (type(block_tokens) is not int or not 8 <= block_tokens <= 4096
             or not isinstance(cache_salt, str) or not cache_salt

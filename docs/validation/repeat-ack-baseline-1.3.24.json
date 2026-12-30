@@ -1,0 +1,132 @@
+{
+  "schema": "kv-shadow.repeat-ack-baseline.v1",
+  "source": "synthetic",
+  "commit": "c5b5582cecd56cabf5c0a6c345475ae39bbdc849",
+  "python": "3.12.13",
+  "machine": "x86_64",
+  "os": "Darwin",
+  "change": "In bench/control.py replay_batches, replace enumerate(batch) with enumerate([*batch, batch[-1]]). No other changes.",
+  "trials_per_case": 1,
+  "cases": {
+    "array": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": false,
+      "suffix_tokens": 0,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 131008,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 81.9397,
+          "p95": 112.4895
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 83.2617,
+          "p95": 115.7247
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 81.9427,
+          "p95": 95.6724
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 83.3465,
+          "p95": 96.9878
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 127.4
+    },
+    "fork": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 86.9114,
+          "p95": 109.5244
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 88.4426,
+          "p95": 112.4674
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 87.5522,
+          "p95": 101.7288
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 88.9404,
+          "p95": 103.9923
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 126.2
+    }
+  }
+}

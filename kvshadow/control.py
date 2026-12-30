@@ -15,6 +15,7 @@ from .metrics import ratio
 from .native import private_dir
 from .nexus import read
 from .publish import publish_reply, withdraw
+from .vllm_events import check_prefill
 from .wire import HEX_TABLE, MAX_LINE, PAGE, LiteralTail, Prefix, Sequence, decode
 
 
@@ -154,6 +155,15 @@ class ControlIndex(Index):
             if parent and (entry := self.rows.get((ns, last))) and entry[1] == full:
                 key = ns, parent
                 size, stamp = len(hashes), now
+                previous = self.latest.get(ns)
+                if previous:
+                    end, length, at = self.tails[previous]
+                    # A repeated last-shard ACK is already reflected in rows.
+                    # Keep the longer hint ending here, without extending
+                    # its lifetime. The join still rechecks the whole chain.
+                    if (end == last and at <= now < at + self.ttl
+                            and (length > size or (length == size and previous == key))):
+                        return
                 # Tiny reverse-ordered stores would evict the far end of
                 # a 128K sequence before the head arrives. Coalesce adjacent
                 # hints only, keeping validation and damage from a stale
@@ -741,6 +751,9 @@ class Control:
         check(cached is None or type(cached) is int and 0 <= cached <= count)
         check(cached is None or (event.get("source") == "engine"
                                  and event.get("cache_source", "engine") == "engine"))
+        claimed = event.get("consumed_ticket") is not None
+        check_prefill(count, cached, event, consumed=ticket["warm"] if claimed else None,
+                      offset=ticket["offset"] if claimed else None)
         if event.get("consumed_ticket") is None and event.get("consumed_tokens") is not None:
             check(type(event["consumed_tokens"]) is int and event["consumed_tokens"] == 0)
         if ticket["tool"] and ticket["hit"]:
