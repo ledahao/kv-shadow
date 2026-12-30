@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.17"
+VERSION = "1.3.18"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -498,9 +498,26 @@ def run_module(root, py, module, args, cwd):
 
 
 def self_test(root, py):
-    with tempfile.TemporaryDirectory(dir=root) as tmp:
+    from kvshadow.nexus import read
+
+    # P0 can exit normally with log_state=unavailable. Confirm the bundled
+    # three-request log made it through SQLite and the Nexus projection.
+    with poll_stage(root, {"shadow.db", "nexus.json", "summary.json", "summary.md"}) as (tmp, check):
         run_module(root, py, "p0", ["--log", root / "examples/synthetic.txt", "--out", tmp], tmp)
-        require((Path(tmp) / "nexus.json").is_file(), "P0 smoke failed")
+        check()
+        path = tmp / "nexus.json"
+        require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
+                "missing P0 smoke output")
+        result = read(path)
+        expected = dict(requests=3, hit_requests=1, input_tokens=32628, reused_tokens=10872)
+        require(isinstance(result, dict) and result.get("schema") == "kv-shadow.metrics.v1"
+                and result.get("log_state") == "current" and isinstance(result.get("records"), list)
+                and len(result["records"]) == 1, "P0 smoke unavailable")
+        record = result["records"][0]
+        require(isinstance(record, dict) and record.get("variant") == "observed"
+                and record.get("scope") == "engine_log" and isinstance(record.get("L1"), dict)
+                and all(type(record["L1"].get(k)) is int and record["L1"][k] == value
+                        for k, value in expected.items()), "P0 smoke totals differ")
 
 
 def tier(stage, root, c):
@@ -920,6 +937,15 @@ def install(root, args):
     created = missing_dirs(root) if c["systemd"] else []
     stage = Path(tempfile.mkdtemp(dir=root.parent, prefix=".kv-stage-"))
     staged = identity(stage)
+    sealed = None
+
+    def verify_stage():
+        require(not stage.is_symlink() and not stage.is_mount() and identity(stage) == staged,
+                "staging directory changed")
+        require(lifecycle_stamp(stage, d) == sealed and (stage / MARK).read_bytes() == marker,
+                "staging metadata changed")
+        validate(stage, d)
+
     try:
         for name in src:
             target = stage / name
@@ -961,13 +987,17 @@ def install(root, args):
             d["arena"] = identity(stage / "cache/arena")
             d["cache_files"] = {n: identity(stage / "cache" / n)
                                 for n in ("index.sqlite", "io.jsonl")}
-        self_test(stage, interpreter(stage, d))
+        # Freeze the inventory before the subprocess. Neither success nor
+        # failure permits adopting its extra files or deleting a local edit.
         d["files"] = inventory(stage)
-        (stage / MARK).write_text(json.dumps(d, sort_keys=True) + "\n")
-        validate(stage, d)
-        require(d["identity"] == staged and not stage.is_symlink(), "staging directory changed")
+        marker = (json.dumps(d, sort_keys=True) + "\n").encode()
+        with (stage / MARK).open("xb") as f:
+            f.write(marker)
+        sealed = lifecycle_stamp(stage, d)
+        self_test(stage, interpreter(stage, d))
+        verify_stage()
         require(not os.path.lexists(root), "prefix changed during staging")
-        original = lifecycle_stamp(stage, d) if c["systemd"] else None
+        original = sealed
         stage.rename(root)
         try:
             if c["systemd"]:
@@ -986,6 +1016,8 @@ def install(root, args):
     finally:
         if (stage.is_dir() and not stage.is_symlink() and not stage.is_mount()
                 and identity(stage) == staged):
+            if sealed is not None:
+                verify_stage()
             shutil.rmtree(stage)
 
 

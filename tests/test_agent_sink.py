@@ -219,6 +219,37 @@ class Agent(unittest.TestCase):
                 self.assertEqual(json.loads(sink.summary.read_bytes())["state"], "failed")
                 self.assertFalse(sink.forecast.scopes or sink.forecast.pending)
 
+    def test_exit_during_drain_drops_new_tokenizer_reply_but_scores_old_feedback(self):
+        from unittest.mock import Mock, patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            child = Mock()
+            child.poll.return_value = None
+            with Writer(root) as owner, Sink(owner, child, "r", "m") as sink:
+                def send(event):
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(2)
+                        client.connect(sink.server_address)
+                        client.sendall(json.dumps(event).encode()+b"\n")
+                        sink.handle_request()
+
+                def finish(*args):
+                    sink.drain_at = time.monotonic()
+                    child.poll.return_value = 1
+                    return [1, 2, 3]
+
+                sink.forecast.issue("x"*32, 49, 16, time.monotonic())
+                with patch("kvshadow.agent_sink.tokenize", side_effect=finish):
+                    send(dict(ticket="y"*32, scope="a"*64, model="m", count=3, request=dict(model="m")))
+                self.assertEqual(list(sink.forecast.pending), ["x"*32])
+                self.assertFalse(sink.forecast.scopes)
+                self.assertTrue(sink.draining(None))
+                send(dict(ticket="x"*32, count=49, cached=16))
+                self.assertFalse(sink.draining(None))
+                report = json.loads(sink.summary.read_bytes())
+                self.assertEqual((report["state"], report["scored"], report["skipped"]),
+                                 ("drained", 1, 1))
+
     def test_tokenizer_response_after_detach_cannot_issue_ticket(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

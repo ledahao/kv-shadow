@@ -9,6 +9,36 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_storage_generation_is_separate_from_model_generation(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            for name in ("recompute", "baseline", "candidate"):
+                if name in case:
+                    case[name]["storage_generation"] = "1"*64
+            row = case["candidate"]["requests"][0]
+            for obj in (row, row["prefetch"]):
+                obj["storage_generation"] = "2"*64
+                with self.assertRaises(ValueError):
+                    report(case)
+                obj["storage_generation"] = "1"*64
+            self.assertTrue(report(case)["paired"])
+            case["baseline"]["storage_generation"] = "2"*64
+            result = report(case)
+            self.assertEqual(result["excluded_reason"], "different_storage_generation")
+            del case["baseline"]["storage_generation"]
+            self.assertFalse(report(case)["paired"])
+
+    def test_explicit_cache_source_is_not_an_engine_measurement(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="business")
+            for name in ("baseline", "candidate"):
+                row = case[name]["requests"][0]
+                row["cache_source"] = "estimate"
+                with self.assertRaises(ValueError):
+                    report(case)
+                row["cache_source"] = "engine"
+            self.assertTrue(report(case)["paired"])
+
     def test_arm_cannot_change_window_or_currency(self):
         for key, value in (("currency", "USD"), ("concurrency", True), ("source", "synthetic")):
             with self.subTest(key=key):

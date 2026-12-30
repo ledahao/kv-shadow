@@ -24,6 +24,7 @@ END = re.compile(
 FORK = re.compile(r"a fork of (\w+):")
 COMMON = re.compile(r"\bcommon prefix (\d{1,12}) ids\b")
 MARKER = re.compile(r"kv-agent: restore req=(0|[1-9]\d{0,19}) phase=(start|warm|resume)")
+EVENT = re.compile(r"serve: (?:session \w+ back from disk:|req \d+ (?:restart:|session \w+: prompt ))")
 
 
 def collect(lines):
@@ -43,7 +44,13 @@ def collect(lines):
     epoch = 0
     for line_no, s in enumerate(lines):
         corrupt = s is not None and "blocks read back from the disk differ" in s
-        if (s is None or corrupt or s.startswith(("session store:", "session store's disk tier:"))
+        # A truncated event can hide a new flight for an already used ID.
+        # Do not link across it or price later reads using earlier baselines.
+        restore = s and RESTORE.match(s)
+        start = s and START.match(s)
+        finish = s and END.match(s)
+        gap = s is None or (not (restore or start or finish) and EVENT.match(s))
+        if (gap or corrupt or s.startswith(("session store:", "session store's disk tier:"))
                 or s.startswith("model: ") and "session slots" in s):
             # Request/session IDs can be recycled. Keep observed I/O, but
             # never join flights or price a read across a gap or restart.
@@ -52,10 +59,9 @@ def collect(lines):
             pending.clear()
             reads.clear()
             candidate = marker = None
-            if s is None:
-                continue
             if corrupt:
                 errors += 1
+            if gap or corrupt:
                 continue
         if m := re.match(rf"session store's disk tier: ({NUMBER}) GiB\b", s):
             capacity = float(m[1])
@@ -75,7 +81,7 @@ def collect(lines):
             m = MARKER.fullmatch(s.rstrip("\r\n"))
             marker = m.groups() if m and (m[1] == "0") == (m[2] == "warm") else False
             continue
-        if m := RESTORE.match(s):
+        if m := restore:
             lat.append(float(m[4]))
             loaded += float(m[2])
             candidate = None
@@ -89,9 +95,9 @@ def collect(lines):
             if tag is None or tag[1] == "resume":
                 reads.setdefault(m[1], []).append((line_no, int(m[3]), tag, float(m[4])))
             continue
-        if s.startswith("serve:") and not START.match(s):
+        if s.startswith("serve:") and not start:
             candidate = None
-        if m := START.match(s):
+        if m := start:
             starts[m[1]] = line_no
             pending.pop(m[1], None)
             if candidate and candidate[3] in (None, (m[1], "start")):
@@ -104,7 +110,7 @@ def collect(lines):
                             common and m[2].count("common prefix") == 1 and int(m[3]) <= int(common[1])):
                         pending[m[1]] = (*candidate[:3], bool(fork), int(m[3]), m[4])
             candidate = None
-        if m := END.match(s):
+        if m := finish:
             n, q, ms = int(m[3]), int(m[4]), float(m[6])
             group = epoch, n.bit_length()
             prev = pending.pop(m[1], None)

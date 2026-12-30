@@ -11,6 +11,21 @@ from kvshadow.cold_ab import replay, run
 
 
 class Tests(unittest.TestCase):
+    def test_malformed_restore_breaks_adjacency_and_cold_baseline(self):
+        disk = "serve: session a back from disk: 1 MiB, 100 positions, in 2 ms"
+        start = "serve: req 2 restart: a fork of a: common prefix 96 ids; reused 90 (snapshot)"
+        end = ("serve: req 2 session b: prompt 100, reused 90 (snapshot), prefill 10 ms "
+               "(1000 tok/s), 1 tokens in 1 ms, stop;")
+        cold = end.replace("90 (snapshot)", "0 (cold)").replace("10 ms", "100 ms")
+        for bad in (disk.replace("2 ms", "2..0 ms"), "serve: req 2 restart: truncated",
+                    end.replace("10 ms", "10..0 ms")):
+            d = collect([cold]*5+[disk, start, bad, end])
+            self.assertEqual((d["Matched"], d["Unmatched"], d["EstimatedNetMS"]), (0, 1, None))
+        # Observed I/O must not be reused as an uninstrumented cold baseline.
+        contradictory = ["kv-agent: restore req=2 phase=start", disk, start, cold]
+        d = collect([cold]*4+contradictory+[disk, start, end])
+        self.assertEqual((d["Matched"], d["Modeled"]), (1, 0))
+
     def test_resume(self):
         start = "serve: req 1 restart: no base named; reused 0 (cold)"
         disk = "serve: session a back from disk: 1 MiB, 101 positions, in 2 ms"

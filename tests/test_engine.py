@@ -106,11 +106,7 @@ class OffloadingSpecFactory:
         self.assertTrue((self.offload/"base.py").is_file())
 
     def test_import_uses_exact_tree_and_rejects_changed_spec(self):
-        (self.root/"kv-transfer.json").write_text(json.dumps(
-            dict(kv_connector_extra_config=dict(spec_name="CPUOffloadingSpec"))))
-        (self.root/"kvshadow").mkdir()
-        for path in ("__init__.py", "engine.py", "wire.py", "hardware.py"):
-            shutil.copyfile(SOURCE/"kvshadow"/path, self.root/"kvshadow"/path)
+        self.prepare_import()
         expected = fingerprint(self.offload)["source_sha256"]
         self.assertEqual(probe(self.root, dict(self.cfg, vllm_sha256=expected))["source_sha256"],
                          expected)
@@ -121,6 +117,35 @@ class OffloadingSpecFactory:
         (self.offload/"foreign.py").symlink_to(self.offload/"base.py")
         with self.assertRaises(ValueError):
             fingerprint(self.offload)
+
+    def prepare_import(self):
+        (self.root/"kvshadow").mkdir()
+        for path in ("__init__.py", "engine.py", "wire.py", "hardware.py"):
+            shutil.copyfile(SOURCE/"kvshadow"/path, self.root/"kvshadow"/path)
+        (self.root/"kv-transfer.json").write_text(json.dumps(
+            dict(kv_connector_extra_config=dict(spec_name="CPUOffloadingSpec"))))
+
+    def test_import_verifies_source_instead_of_stale_bytecode(self):
+        import py_compile
+
+        self.prepare_import()
+        factory = self.offload / "factory.py"
+        valid = factory.read_bytes()
+        changed = valid.replace(b"CPUOffloadingSpec", b"BadOffloadingSpec")
+        self.assertEqual(len(valid), len(changed))
+        mtime = factory.stat().st_mtime_ns
+        cached = Path(py_compile.compile(str(factory), doraise=True,
+                     invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP))
+        original = cached.read_bytes()
+        factory.write_bytes(changed)
+        os.utime(factory, ns=(mtime, mtime))
+        expected = fingerprint(self.offload)["source_sha256"]
+        with self.assertRaisesRegex(ValueError, "vLLM check failed"):
+            run_check(self.root, sys.executable, self.engine, expected, "cpu")
+        self.assertEqual(cached.read_bytes(), original)
+        factory.write_bytes(valid)
+        self.assertEqual(run_check(self.root, sys.executable, self.engine,
+                                   fingerprint(self.offload)["source_sha256"], "cpu")["backend"], "cpu")
 
     def test_gb10_does_not_launch_child(self):
         with patch.dict(os.environ, KV_SHADOW_HARDWARE="gb10"), \

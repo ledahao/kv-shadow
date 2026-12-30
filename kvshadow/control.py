@@ -242,6 +242,21 @@ class Control:
         self.projections.clear()
         self.invalidate()
 
+    def touch_scope(self, entries, scope, now):
+        """Keep one admission slot. Prefer retaining expensive, live vectors."""
+        entries.move_to_end(scope)
+        if len(entries) <= 4:
+            return
+
+        def cost(key):
+            seq = self.syntax.get(key)
+            return len(seq.hashes) if seq and seq.fresh(now) else 0
+
+        # A new long vector can arrive one small batch at a time. Give it
+        # a chance to grow. Ties among the previous four use store recency.
+        victim = min((key for key in entries if key != scope), key=cost)
+        del entries[victim]
+
     def ingest(self, event, now):
         name, op = event["backend"], event["op"]
         src = self.sources[name]
@@ -299,9 +314,7 @@ class Control:
                     self.invalidate(name, scope)
             if layout and not group.window:
                 slots = self.projections.setdefault(scope, {})
-                self.projections.move_to_end(scope)
-                if len(self.projections) > 4:
-                    self.projections.popitem(last=False)
+                self.touch_scope(self.projections, scope, now)
                 ns = self.index.namespace(row)
                 slots[name, event["medium"], group.id] = ns, group.tokens // self.size
             # Retain only the syntax of a verified dense input, never evidence
@@ -319,9 +332,7 @@ class Control:
                         self.syntax[key].extend(values)
                     else:
                         prior.replay("", values, now)
-                    self.syntax.move_to_end(key)
-                    if len(self.syntax) > 4:
-                        self.syntax.popitem(last=False)
+                    self.touch_scope(self.syntax, key, now)
                 elif (prior and prior.hashes[-1] == event["parent"]
                       and len(prior.hashes)+len(hashes) <= 16384 and prior.seen.isdisjoint(unique)):
                     prior.extend(values)

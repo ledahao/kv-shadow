@@ -389,6 +389,51 @@ class WireTests(unittest.TestCase):
         with patch("kvshadow.catalog.time.time", return_value=self.now//1000+91):
             self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys, 2048), 0)
 
+    def test_short_scopes_cannot_flush_live_long_vector_or_borrow_its_proofs(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=7, tokens=32), dict(id=9, tokens=8)])
+        for src in cfg["sources"].values():
+            src.update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        _, _, *batch, q, _, _ = events()
+
+        def store(scope, start, stop, groups=(7, 9)):
+            for gid in groups:
+                step = layout.ids[gid].tokens // 8
+                for rank in batch:
+                    ctl.handle(dict(rank, group=gid, layout_id=layout.signature, scope=scope,
+                                    stamp_ms=int(time.time()*1000),
+                                    hashes=self.keys[start+step-1:stop:step],
+                                    parent=self.keys[start-1] if start else ""))
+
+        store(self.scope, 0, 2048)
+        original = ctl.syntax[self.scope]
+        for i in range(32):
+            other = f"{i:064x}"
+            store(other, 0, 16, groups=(9,))
+            self.assertLessEqual(max(len(ctl.syntax), len(ctl.projections)), 4)
+            self.assertIs(ctl.syntax[self.scope], original)
+            self.assertEqual(len(ctl.projections[self.scope]), 2)
+            self.assertEqual(ctl.match("west", "STORAGE", other, self.keys, 16), 0)
+        self.assertEqual(ctl.match("west", "STORAGE", f"{0:064x}", self.keys), 0)
+        # A new short head can grow. An expired long head is no longer protected.
+        store(other, 0, 16)
+        store(other, 16, 1024)
+        self.assertEqual(len(ctl.syntax[other].hashes), 1024)
+        raw = json.dumps(dict(q, hashes=self.keys, input_tokens=16385)).encode()
+        self.assertEqual(decode(raw, ctl.syntax)["hashes"].count, len(self.keys))
+        ctl.handle(dict(batch[2], op="drop", group=7, layout_id=layout.signature,
+                        hashes=[self.keys[511]], stamp_ms=int(time.time()*1000)))
+        self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys, 2048), 508*8)
+        original.stamp -= 90000
+        store("f"*64, 0, 16)
+        self.assertNotIn(self.scope, ctl.syntax)
+        self.assertNotIn(self.scope, ctl.projections)
+        self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), 508*8)
+        self.assertEqual(ctl.match("west", "STORAGE", other, self.keys), 1024*8)
+
     def test_randomized_matches_and_invalidations(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         cfg["block_tokens"] = 8

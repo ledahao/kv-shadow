@@ -238,7 +238,12 @@ child(folder, source, expected, backend, int(fd))
         try:
             os.set_blocking(rx, False)
             os.set_blocking(tx, False)
-            subprocess.run([interpreter, "-I", "-B", "-c", code, str(folder), str(source or ""),
+            # -B prevents writes, but CPython may still read stale timestamp
+            # caches from the engine tree. Give each child a fresh cache
+            # namespace so imported source agrees with the measured files.
+            prefix = "/tmp/kvr-pyc-" + secrets.token_hex(16)
+            subprocess.run([interpreter, "-I", "-B", "-X", "pycache_prefix=" + prefix,
+                            "-c", code, str(folder), str(source or ""),
                             expected or "", mode, str(tx)], pass_fds=(tx,), check=True,
                            timeout=max(0, deadline - time.monotonic()), stdin=subprocess.DEVNULL,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)

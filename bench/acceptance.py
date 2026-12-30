@@ -11,6 +11,9 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    **{f"other_scopes_{case}": ["--profile", "mixed10", "--batch", "128", "--other-scopes", "32", *opts]
+       for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
+                          ("drop", ["--drop", "interior"]))},
     "empty_index": ["--profile", "mixed10", "--new-scope"],
     "empty_index_hex": ["--profile", "mixed10", "--new-scope", "--compact"],
     "expired_index": ["--profile", "mixed10", "--expired"],
@@ -49,12 +52,17 @@ def measure(wire_scan=None):
             fresh = result["fresh"]
             timing = fresh["with_json_ms"]
             renew = options[options.index("--renew")+1] if "--renew" in options else None
+            others = int(options[options.index("--other-scopes")+1]) if "--other-scopes" in options else 0
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
                   and result["input_tokens"] == 131072 and timing["n"] == 100
                   and result["wire_scan"] == bool(wire_scan)
                   and result["new_scope"] == ("--new-scope" in options)
                   and result["expired"] == ("--expired" in options)
                   and result["renew"] == renew
+                  and result["other_scopes"] == others
+                  and (not others or (result["metadata_rows"] == 51190 + 16*others
+                       and result["matched_tokens"] == {"other_scopes_drop": 114688,
+                                                        "other_scopes_fork": 126976}.get(case, 131008)))
                   and (not renew or (result["metadata_rows"] == 51190
                        and result["matched_tokens"] == {"partial": 0, "missing-batch": 65536}.get(renew, 131008)))
                   and (not result["expired"] or (result["metadata_rows"] > 0
@@ -65,6 +73,7 @@ def measure(wire_scan=None):
                        or fresh["native_scans"] == 100)
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"],
+                             other_scopes=others,
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,

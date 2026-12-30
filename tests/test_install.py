@@ -360,6 +360,73 @@ else:
                     self.assertEqual(self.call(*cmd), expected)
         self.assertFalse(list(home.iterdir()))
 
+    def test_offline_absent_custom_prefix_is_idempotent_without_python(self):
+        path = self.home / 'quoted " name and \\ slash'
+        self.call("install", "--prefix", path, "--native", "off")
+        self.call("uninstall", "--prefix", path)
+        for program in ("dirname", "sed"):
+            (self.home / program).symlink_to(shutil.which(program))
+        for args in (("status", "--prefix", path), ("unstall", "--prefix="+str(path)),
+                     ("uninstall", "--dry-run", "--prefix", path),
+                     ("uninstall", "--prefix="+str(path), "--dry-run")):
+            with self.subTest(args=args):
+                expected = self.call(*args)
+                with patch.dict(self.env, PATH=str(self.home), KV_SHADOW_PYTHON=""):
+                    self.assertEqual(self.call(*args), expected)
+        blocked = self.home / "other"
+        blocked.mkdir()
+        (blocked / ".kv-shadow.json").write_text("operator")
+        bad_link = self.home / "redirect"
+        bad_link.symlink_to(path)
+        with patch.dict(self.env, PATH=str(self.home), KV_SHADOW_PYTHON=""):
+            for given in (blocked/"nested", blocked, bad_link, self.home / "missing/child",
+                          self.home / "missing/../test", "relative", self.home):
+                self.call("uninstall", "--prefix", given, fail=True)
+            self.call("uninstall", "--prefix", path, "--prefix", path, fail=True)
+            self.call("status", "--prefix", path, "--dry-run", fail=True)
+        self.assertTrue(bad_link.is_symlink())
+        self.assertFalse(path.exists())
+
+    def test_install_self_test_checks_actual_nexus_measurements(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--native", "off"])
+        normal = manage.run_module
+
+        def corrupt(*cmd):
+            normal(*cmd)
+            path = Path(cmd[-1]) / "nexus.json"
+            d = json.loads(path.read_bytes())
+            if bad == "unavailable":
+                d.update(log_state=bad, records=[])
+            else:
+                d["records"][0]["L1"]["reused_tokens"] = bad
+            path.write_text(json.dumps(d))
+
+        for bad in ("unavailable", 0, 10872.0):
+            with self.subTest(bad=bad), patch.object(manage, "run_module", side_effect=corrupt):
+                with self.assertRaisesRegex(ValueError, "smoke"):
+                    manage.install(self.root, args)
+                self.assertFalse(self.root.exists())
+                self.assertFalse(list(self.home.glob(".kv-stage-*")))
+
+    def test_self_test_cannot_adopt_operator_files_or_edits(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--native", "off"])
+
+        def insert(stage, py):
+            (stage / target).write_text("operator")
+
+        for target in ("run/notes.txt", "notes.txt", "kvshadow/p0.py", manage.RECEIPTS, manage.MARK):
+            with self.subTest(target=target), patch.object(manage, "self_test", side_effect=insert):
+                with self.assertRaises(ValueError):
+                    manage.install(self.root, args)
+                self.assertFalse(self.root.exists())
+                stage, = self.home.glob(".kv-stage-*")
+                self.assertEqual((stage / target).read_text(), "operator")
+                stage.rename(self.home / ("saved-" + target.replace("/", "-")))
+
     def test_offline_python_without_versioned_name(self):
         (self.home / "dirname").symlink_to(shutil.which("dirname"))
         (self.home / "python").symlink_to(sys.executable)

@@ -43,7 +43,9 @@ def verify_echoes(record, owner, fields):
 
 def receipt(arm, row, evidence, success, cached, request, end):
     """Return (consumed, resolved). Missing evidence is unknown."""
-    verify_echoes(evidence, arm, ("generation", "group", "workload"))
+    verify_echoes(evidence, arm, ("generation", "group", "workload", "storage_generation"))
+    if "storage_generation" in evidence:
+        validate(digest(evidence["storage_generation"]))
     verify_echoes(evidence, row, ("pair", "input_tokens", "cached_tokens",
                                   "finish", "output_tokens", "output_digest",
                                   "ttft_ms", "decode_ms", "wall_ms"))
@@ -120,6 +122,8 @@ def measure(arm, data, currency, slo, tickets):
              and digest(arm["group"]))
     if "layout_id" in arm:
         validate(digest(arm["layout_id"]))
+    if "storage_generation" in arm:
+        validate(digest(arm["storage_generation"]))
     rate = arm.get("group_hour")
     if rate is not None:
         amount(rate, True)
@@ -140,9 +144,11 @@ def measure(arm, data, currency, slo, tickets):
     known = reused = covered = 0
     receipt_layout = arm.get("layout_id")
     for row in series:
-        verify_echoes(row, arm, ("generation", "group", "workload", "layout_id"))
+        verify_echoes(row, arm, ("generation", "group", "workload", "layout_id", "storage_generation"))
         if "layout_id" in row:
             validate(digest(row["layout_id"]))
+        if "storage_generation" in row:
+            validate(digest(row["storage_generation"]))
         key = row["pair"]
         validate(digest(key) and key not in indexed and digest(row["input_digest"]))
         indexed[key] = row
@@ -169,6 +175,7 @@ def measure(arm, data, currency, slo, tickets):
             outputs += out
             cached = row.get("cached_tokens")
             if cached is not None:
+                validate(row.get("cache_source", "engine") == "engine")
                 validate(type(cached) is int and 0 <= cached <= n)
                 validate(arm["mode"] != "recompute" or cached == 0)
                 known += 1
@@ -249,6 +256,9 @@ def report(data):
     reason = None
     if any(data[k]["group"] != data["baseline"]["group"] for k in arms):
         reason = "different_replica_group"
+    elif any(data[k].get("storage_generation") != data["baseline"].get("storage_generation")
+             for k in arms):
+        reason = "different_storage_generation"
     elif any(data[k].get("layout_id") != data["baseline"].get("layout_id") for k in arms):
         reason = "different_cache_layout"
     elif any(list(left) != list(right) or any(

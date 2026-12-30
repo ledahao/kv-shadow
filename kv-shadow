@@ -54,21 +54,63 @@ if [ "$1" != install ] && [ -d "$private" ] && [ ! -L "$private" ] && [ -f "$pri
         exec "$private/python/bin/python3" -I -B -S "$base/manage.py" "$@"
     fi
 fi
-if [ -n "${HOME:-}" ] && [ ! -e "$private" ] && [ ! -L "$private" ] &&
-   [ ! -f "$base/.kv-shadow.json" ]; then
-    case "$1:$#:${2:-}" in
-        uninstall:1:|unstall:1:|status:1:|uninstall:2:--dry-run|unstall:2:--dry-run)
-            # Match the Python response even after removing the only
-            # interpreter. Do not infer absence for a user-supplied prefix.
-            case "$HOME" in /*) ;; *) fail "Invalid home directory" ;; esac
-            folder=$(CDPATH='' cd -P "$HOME" && printf '%s/.' "$PWD") ||
-                fail "Cannot resolve home directory"
-            case "$folder" in *[[:cntrl:]]*) fail "Invalid home directory" ;; esac
-            folder=${folder%/.}
-            target=$(printf '%s/.kv-shadow\n' "${folder%/}" | sed 's/\\/\\\\/g; s/"/\\"/g') ||
-                fail "Cannot format default prefix"
-            printf '{"ok":true,"action":"%s","prefix":"%s","installed":false,"changed":false}\n' "$1" "$target"
-            exit 0 ;;
+# Repeating status or teardown from a release after removing its only
+# interpreter must not download Python just to confirm an absent instance.
+# Only handle unambiguous absolute paths. Never load code from the target.
+absent_instance() (
+    action=$1
+    shift
+    given=$private
+    explicit=no
+    dry=no
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --prefix|--prefix=*)
+                [ "$explicit" = no ] || return 1
+                explicit=yes
+                if [ "$1" = --prefix ]; then
+                    [ "$#" -ge 2 ] || return 1
+                    shift
+                    given=$1
+                else
+                    given=${1#--prefix=}
+                fi ;;
+            --dry-run)
+                [ "$action" != status ] && [ "$dry" = no ] || return 1
+                dry=yes ;;
+            *) return 1 ;;
+        esac
+        shift
+    done
+    case "$given" in
+        *[[:cntrl:]]*|*/../*|*/..|*/.|*/) return 1 ;;
+        /*) ;;
+        *) return 1 ;;
+    esac
+    parent=${given%/*}
+    leaf=${given##*/}
+    # Leave a sentinel after the path so command substitution cannot strip
+    # trailing newlines from a symlink destination.
+    physical=$(CDPATH='' cd -P "${parent:-/}" 2>/dev/null && printf '%s/.' "$PWD") || return 1
+    case "$physical" in *[[:cntrl:]]*) return 1 ;; esac
+    folder=${physical%/.}
+    [ -r "$folder" ] && [ -x "$folder" ] || return 1
+    path=${folder%/}/$leaf
+    [ ! -e "$path" ] && [ ! -L "$path" ] || return 1
+    while :; do
+        [ -x "$folder" ] && [ ! -e "$folder/.kv-shadow.json" ] &&
+            [ ! -L "$folder/.kv-shadow.json" ] || return 1
+        [ "$folder" != / ] || break
+        folder=${folder%/*}
+        folder=${folder:-/}
+    done
+    target=$(printf '%s\n' "$path" | sed 's/\\/\\\\/g; s/"/\\"/g') || return 1
+    [ -n "$target" ] || return 1
+    printf '{"ok":true,"action":"%s","prefix":"%s","installed":false,"changed":false}\n' "$action" "$target"
+)
+if [ -n "${HOME:-}" ] && [ ! -f "$base/.kv-shadow.json" ]; then
+    case "$1" in
+        status|uninstall|unstall) if absent_instance "$@"; then exit 0; fi ;;
     esac
 fi
 # Digests from uv 0.11.7's Python distribution metadata. Only unpack a verified archive.

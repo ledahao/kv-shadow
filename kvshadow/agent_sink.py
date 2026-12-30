@@ -203,7 +203,13 @@ class Handler(socketserver.StreamRequestHandler):
                         raise
                     if not srv.can_accept():
                         return
-                    srv.forecast.accept(event, ids)
+                    # Draining can still accept old receipts after losing
+                    # the child. Do not create a new ticket from that pipe.
+                    if srv.drain_at is not None and srv.child is not None and srv.child.poll() is not None:
+                        srv.forecast.stats["skipped"] += 1
+                        srv.forecast.stats["tokenizer_lost_during_drain"] += 1
+                    else:
+                        srv.forecast.accept(event, ids)
         except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, EOFError):
             srv.forecast.stats["skipped"] += 1
         try:

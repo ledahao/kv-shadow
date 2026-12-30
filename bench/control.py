@@ -26,6 +26,8 @@ def main():
     parser.add_argument("--reference", action="store_true", help="standard JSON with ordinary lookup")
     parser.add_argument("--wire-scan", type=Path, help="trusted locally built wire_scan.so")
     parser.add_argument("--new-scope", action="store_true", help="unseen scope on every request")
+    parser.add_argument("--other-scopes", type=int, default=0,
+                        help="insert this many short sessions before querying the retained index")
     parser.add_argument("--expired", action="store_true",
                         help="retain metadata but age every store past its 90 second lifetime")
     parser.add_argument("--renew", choices=("all", "partial", "rolling", "batched", "live-batched",
@@ -53,6 +55,9 @@ def main():
     if not 1 <= args.batch <= 16384:
         parser.error("batch must be 1..16384")
     profile = args.profile
+    if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
+                              or args.new_scope or args.refresh or args.renew or args.expired):
+        parser.error("use 1..128 other scopes with a live mixed10 fixture")
     if args.new_scope and (args.drop or args.refresh or args.fork or args.suffix_tokens is not None):
         parser.error("--new-scope requires an empty index")
     if args.renew and args.expired:
@@ -167,6 +172,15 @@ def main():
                                     stamp_ms=int(time.time()*1000)))
             else:
                 expected = min(expected, pos*unit // alignment * alignment)
+        if args.other_scopes:
+            for i in range(args.other_scopes):
+                # Each new session issues a small, complete TP8 store with
+                # a different scope. None evicts the original index rows.
+                other = hashlib.sha256(f"session-{i}".encode()).hexdigest()
+                for record in batch:
+                    store(dict(record, scope=other), keys[:16], layout_id=layout.signature, group=9)
+            if len(control.index.rows) != 51190 + 16*args.other_scopes or control.index.evictions:
+                raise RuntimeError("unexpected cross-session eviction")
         # A very short common prefix need not justify changing replicas.
         src = config["sources"]["west"]
         score = east["queue_ms"] + config["sources"]["east"]["ms_per_token"]*131072
@@ -219,7 +233,7 @@ def main():
                               compact=args.compact,
                               minify=args.minify, json_style=args.json_style, scope_last=args.scope_last,
                               reference=args.reference, input_tokens=131072, new_scope=args.new_scope,
-                              expired=args.expired, renew=args.renew,
+                              expired=args.expired, renew=args.renew, other_scopes=args.other_scopes,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,
