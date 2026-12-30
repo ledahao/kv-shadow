@@ -86,8 +86,24 @@ case "$parent" in
     /*) ;;
     *) parent="$(pwd -P)/$parent" ;;
 esac
+command -v stat >/dev/null || fail "Supply stat to verify the private staging directory"
 tmp=$(mktemp -d "$parent/kv-bootstrap.XXXXXXXX") || fail "Cannot create private staging directory"
-trap 'rm -rf "$tmp"' EXIT
+bootstrap_identity() {
+    [ -d "$tmp" ] && [ ! -L "$tmp" ] || return 1
+    case "$target" in
+        *-apple-darwin) stat -f '%d:%i:%u:%Lp' "$tmp" ;;
+        *) stat -c '%d:%i:%u:%a' "$tmp" ;;
+    esac
+}
+original=$(bootstrap_identity) || fail "Cannot verify private staging directory"
+[ -n "$original" ] || fail "Cannot verify private staging directory"
+owns_bootstrap() {
+    current=$(bootstrap_identity) && [ "$current" = "$original" ]
+}
+cleanup_bootstrap() {
+    if owns_bootstrap; then rm -rf "$tmp"; fi
+}
+trap cleanup_bootstrap EXIT
 trap 'exit 1' HUP INT TERM
 pkg="cpython-3.12.13+20260414-$target-install_only_stripped.tar.gz"
 asset="python-build-standalone/releases/download/20260414/cpython-3.12.13%2B20260414-$target-install_only_stripped.tar.gz"
@@ -99,25 +115,37 @@ elif [ -f "$base/$pkg" ]; then
     cp "$base/$pkg" "$tmp/runtime.tgz" || fail "Cannot read bundled runtime"
 elif [ "${KV_SHADOW_OFFLINE:-0}" = 1 ]; then
     fail "Offline: supply Python 3.11+ or the verified standalone runtime archive"
-elif command -v curl >/dev/null; then
-    fetch() {
-        curl -q -fsSL --proto '=https' --proto-redir '=https' --max-filesize 80000000 --connect-timeout 12 --max-time 300 -o "$tmp/runtime.tgz" "$1"
-    }
-    fetch "$url" || fetch "$fallback" || fail "Runtime download failed"
-elif command -v wget >/dev/null; then
-    wget --https-only -q -T 30 -t 2 -O "$tmp/runtime.tgz" "$url" ||
-        wget --https-only -q -T 30 -t 2 -O "$tmp/runtime.tgz" "$fallback" || fail "Runtime download failed"
 else
-    fail "Supply curl, wget or KV_SHADOW_RUNTIME_ARCHIVE"
+    command -v curl >/dev/null || command -v wget >/dev/null ||
+        fail "Supply curl, wget or KV_SHADOW_RUNTIME_ARCHIVE"
+    download() {
+        for tool in curl wget; do
+            command -v "$tool" >/dev/null || continue
+            for endpoint in "$url" "$fallback"; do
+                owns_bootstrap || return 1
+                if [ "$tool" = curl ]; then
+                    curl -q -fsSL --proto '=https' --proto-redir '=https' --max-filesize 80000000 \
+                        --connect-timeout 12 --max-time 300 -o "$tmp/runtime.tgz" "$endpoint" && return 0
+                else
+                    wget --https-only -q -T 30 -t 2 -O "$tmp/runtime.tgz" "$endpoint" && return 0
+                fi
+            done
+        done
+        return 1
+    }
+    download || fail "Runtime download failed"
 fi
-cd "$tmp" || fail "Cannot enter private staging directory"
+owns_bootstrap && cd "$tmp" || fail "Cannot enter private staging directory"
 # A minimal host may ship a command stub without its runtime. Fall back
 # only on tool failure. A completed checksum mismatch always stops here.
 got=$(sha256sum runtime.tgz 2>/dev/null) ||
     got=$(shasum -a 256 runtime.tgz 2>/dev/null) ||
     fail "A working SHA-256 verification tool is required"
 [ "${got%% *}" = "$sha" ] || fail "Python runtime checksum mismatch"
+owns_bootstrap || fail "Private staging directory changed"
 tar --no-same-owner -xzf runtime.tgz || fail "Cannot extract runtime with tar"
+owns_bootstrap || fail "Private staging directory changed"
 usable "$tmp/python/bin/python3" || fail "Incompatible private runtime"
 cd - >/dev/null || fail "Cannot return to the installation directory"
+owns_bootstrap || fail "Private staging directory changed"
 "$tmp/python/bin/python3" -I -B -S "$base/manage.py" --bootstrap-runtime "$tmp/python" "$@"

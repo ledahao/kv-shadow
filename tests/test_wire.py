@@ -221,7 +221,11 @@ class WireTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prediction_keys(parsed, 8, 131073, Sequence(self.now), self.now)
         with patch("kvshadow.wire.time.time", return_value=(self.now+90010)/1000):
-            self.assertEqual(decode(raw, self.index), event)
+            expired = decode(raw, self.index)
+            self.assertIsInstance(expired["hashes"], LiteralTail)
+            self.assertEqual(prediction_keys(expired, 8, 131073, self.seq, self.now+90010), self.keys)
+            with self.assertRaises(ValueError):
+                prediction_keys(expired, 8, 131073, self.seq, self.now)
 
     def test_sparse_tail_checks_use_only_needed_positions(self):
         class Dense(list):
@@ -257,6 +261,30 @@ class WireTests(unittest.TestCase):
             self.assertEqual(match(), reference)
         with patch("kvshadow.catalog.time.time", return_value=self.now//1000+91):
             self.assertEqual(match(), 0)
+
+    def test_expired_first_block_skips_projection_and_accepts_refresh(self):
+        class Dense(list):
+            def __getitem__(self, key):
+                if isinstance(key, slice):
+                    raise AssertionError("projected an expired dense vector")
+                return super().__getitem__(key)
+
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=3, tokens=16)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+
+        def write(keys):
+            for rank in range(8):
+                ctl.entry("west", "STORAGE", self.scope, "store", keys, rank, group=layout.groups[0])
+
+        with patch("kvshadow.catalog.time.time", return_value=self.now//1000-100):
+            write(self.keys[1::2])
+        self.assertEqual(ctl.match("west", "STORAGE", self.scope, Dense(self.keys)), 0)
+        write(self.keys[1:13:2])
+        self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), 96)
 
     def test_repair_checks_each_shard_parent_and_timestamp(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())

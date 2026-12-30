@@ -424,6 +424,42 @@ else:
         self.assertFalse(self.root.exists())
         self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
 
+    def test_bootstrap_keeps_replacement_after_checksum_failure(self):
+        archive = self.home / "invalid.tgz"
+        archive.write_bytes(b"invalid")
+        self.env.update(KV_SHADOW_RUNTIME_ARCHIVE=str(archive),
+                        PATH=str(self.home) + ":" + self.env["PATH"])
+        tool = self.home / "sha256sum"
+        tool.write_text('#!/bin/sh\nset -eu\nold="$PWD"\nmv "$old" "$HOME/owned"\n'
+                        'mkdir "$old"\nprintf operator > "$old/notes"\necho invalid\n')
+        tool.chmod(0o700)
+        self.call("install", fail=True)
+        self.assertEqual([p.read_text() for p in self.home.glob("kv-bootstrap.*/notes")],
+                         ["operator"])
+        self.assertFalse(self.root.exists())
+        self.assertEqual(archive.read_bytes(), b"invalid")
+
+    def test_downloader_fallback_is_limited_to_transport_failure(self):
+        # No real network or Python executable is visible in this PATH.
+        for name in ("dirname", "uname", "mktemp", "stat", "rm"):
+            (self.home / name).symlink_to(shutil.which(name))
+        self.env.update(PATH=str(self.home), KV_SHADOW_PYTHON="", KV_SHADOW_OFFLINE="0")
+        for name in ("curl", "wget", "sha256sum"):
+            tool = self.home / name
+            tool.write_text('#!/bin/sh\necho ' + name + ' >> "$HOME/calls"\n' +
+                            ('exit "$FAIL_CURL"\n' if name == "curl" else
+                             "exit 0\n" if name == "wget" else "echo invalid\n"))
+            tool.chmod(0o700)
+        calls = self.home / "calls"
+        for code, expected in (("1", ["curl", "curl", "wget", "sha256sum"]),
+                               ("0", ["curl", "sha256sum"])):
+            self.env["FAIL_CURL"] = code
+            self.assertIn("checksum mismatch", self.call("install", fail=True)["error"])
+            self.assertEqual(calls.read_text().splitlines(), expected)
+            calls.unlink()
+            self.assertFalse(self.root.exists())
+            self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+
     def test_bootstrap_relative_tmpdir_cleanup(self):
         archive = self.home / "invalid.tgz"
         archive.write_bytes(b"invalid")
@@ -676,7 +712,7 @@ else:
                     "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
                     "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md",
                     "kvshadow/engine.py", "kvshadow/readback.py", "kvshadow/wire_scan.c",
-                    "bench/acceptance.py", "bench/control.py"):
+                    "bench/acceptance.py", "bench/control.py", "docs/validation/native-109.json"):
             with self.subTest(rel=rel):
                 f = folder / rel
                 data = f.read_bytes()
@@ -864,6 +900,49 @@ else:
         fcntl.flock(fd, fcntl.LOCK_EX)
         self.call("uninstall", fail=True)
         self.assertTrue(self.root.exists())
+
+    def test_timer_shutdown_preserves_same_target_replacement(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--log", str(LOG), "--systemd", "--native", "off"])
+
+        def replace_link(*cmd):
+            if cmd[0] == "stop":
+                link, target = manage.timer_paths(self.root)[1]
+                new = self.home / "replacement"
+                new.symlink_to(target)
+                new.replace(link)
+
+        with (patch.object(Path, "home", return_value=self.home), patch.object(manage, "check_timer"),
+              patch.object(manage, "ctl") as ctl):
+            manage.install(self.root, args)
+            record = manage.metadata(self.root)
+            ctl.side_effect = replace_link
+            with self.assertRaisesRegex(ValueError, "unit changed"):
+                manage.uninstall(self.root, record, False)
+            self.assertTrue(all(link.is_symlink() for link, _ in manage.timer_paths(self.root)))
+            self.assertEqual(manage.metadata(self.root), record)
+
+    def test_timer_reload_preserves_replaced_installation_marker(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--log", str(LOG), "--systemd", "--native", "off"])
+        mark = self.root / manage.MARK
+
+        def swap(*cmd):
+            if cmd[0] == "daemon-reload":
+                new = self.home / "replacement"
+                new.write_bytes(mark.read_bytes())
+                new.replace(mark)
+
+        with (patch.object(Path, "home", return_value=self.home), patch.object(manage, "check_timer"),
+              patch.object(manage, "ctl") as ctl):
+            manage.install(self.root, args)
+            record = manage.metadata(self.root)
+            ctl.side_effect = swap
+            with self.assertRaisesRegex(ValueError, "installation changed"):
+                manage.uninstall(self.root, record, False)
+            self.assertEqual(manage.metadata(self.root), record)
 
     def test_timer_failure_only_cleans_paths_created_by_this_attempt(self):
         import manage

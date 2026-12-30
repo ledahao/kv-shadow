@@ -57,6 +57,43 @@ class Benefit(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(case)
 
+    def test_missing_request_time_still_has_a_submit_lower_bound(self):
+        case = evidence()
+        arm = case["candidate"]
+        row = arm["requests"][0]
+        proof = row["prefetch"]
+        del proof["request_ms"], proof["ready_ms"], proof["consumed_ticket"]
+        proof.update(tokens=0, pending_to_ready=None, submit_ms=100)
+        self.assertEqual(report(case)["arms"]["candidate"]["unresolved"], 1)
+        proof["submit_ms"] = 101
+        with self.assertRaises(ValueError):
+            report(case)
+        arm["elapsed_s"] = .5
+        next_row = dict(row, pair="8"*64, request_ms=225)
+        del next_row["prefetch"]
+        arm["requests"].append(next_row)
+        with self.assertRaises(ValueError):
+            report(case)
+        next_row["request_ms"] = 226
+        self.assertEqual(report(case)["arms"]["candidate"]["unresolved"], 1)
+
+    def test_conflicting_engine_echo_cannot_credit_a_different_request(self):
+        case = three_arm_evidence()
+        case["source"] = "isolated"
+        row = case["candidate"]["requests"][0]
+        proof = row["prefetch"]
+        for obj, field, value in ((row, "workload", "3"*64), (row, "generation", "4"*64),
+                                  (row, "group", "5"*64), (row, "layout_id", "6"*64),
+                                  (proof, "finish", "length"),
+                                  (proof, "output_digest", "6"*64), (proof, "output_tokens", 8.0)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                obj[field] = value
+                report(case)
+            del obj[field]
+        proof.update(finish=row["finish"], output_tokens=row["output_tokens"],
+                     output_digest=row["output_digest"])
+        self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+
     def test_negative_feedback_requires_identity_window_and_engine(self):
         case = evidence()
         row = case["candidate"]["requests"][0]

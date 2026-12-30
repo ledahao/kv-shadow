@@ -5,11 +5,13 @@ import itertools
 import json
 import os
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from .hardware import require_tier
@@ -137,6 +139,48 @@ def validate(result, expected, backend, hints):
     return fields
 
 
+def native_reference(path, expected):
+    """Compare with a trusted, native-only five-group trace, never a plugin receipt."""
+    from .nexus import read
+
+    data = read(path)
+    required = dict(schema="kv-shadow.native-check.v1", source="synthetic",
+                    source_sha256=expected, live_tree_matches_test=True, backend="vllm-native-fs",
+                    cpu_pool_mib=4, tp_metadata=8, groups=5, chunk_bytes=4096, byte_exact=5,
+                    restored_bytes=20480, initial_primary="MISS", absent_key="MISS",
+                    lookup=["RETRY", "HIT_PENDING", "HIT"],
+                    claim=dict(pending=5, landing=5, missing=0, rejected=0),
+                    pending_work=False, requests_left=0, jobs_left=0,
+                    plugin_in_target_process=False, gpu_inference=False, nvme_measured=False)
+    if (not isinstance(data, dict) or type(data.get("source_files")) is not int
+            or not 1 <= data["source_files"] <= 4096
+            or any(not isinstance(data.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", data[k])
+                   for k in ("python", "vllm"))
+            or json.dumps({k: data.get(k) for k in required}, sort_keys=True) !=
+            json.dumps(required, sort_keys=True)):
+        raise ValueError("incompatible native readback reference")
+    return dict(version=data["vllm"], python=data["python"], source_files=data["source_files"],
+                source_sha256=expected)
+
+
+@contextmanager
+def scratch():
+    """Only clean up the directory this invocation created, including on timeout."""
+    path = Path(tempfile.mkdtemp(dir="/tmp", prefix="kvr-")).resolve(strict=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        def check():
+            if not os.path.samestat(path.lstat(), os.fstat(fd)):
+                raise ValueError("replaced readback scratch")
+        try:
+            yield str(path), check
+        finally:
+            check()
+            shutil.rmtree(path)
+    finally:
+        os.close(fd)
+
+
 def check_files(tmp):
     """Require regular files under the exact, private generation directory."""
     root = Path(tmp).resolve() / "fixture" / "cache" / ("a"*64)
@@ -144,18 +188,22 @@ def check_files(tmp):
         raise ValueError("redirected file tier")
     total = 0
     for path in root.rglob("*"):
-        if path.is_symlink():
-            raise ValueError("unexpected cache link")
-        if path.is_file():
-            total += path.stat().st_size
+        st = path.lstat()
+        if stat.S_ISDIR(st.st_mode):
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError("unexpected cache file")
+        total += st.st_size
     if total < 20480:
         raise ValueError("missing file-tier data")
 
 
-def run_check(folder, interpreter, source, expected, backend, hints=False):
+def run_check(folder, interpreter, source, expected, backend, hints=False, *, reference=None):
     require_tier()
     if backend == "seed":
         raise ValueError("seed is an internal readback phase")
+    if reference is not None and backend != "readback":
+        raise ValueError("native reference requires readback")
     if backend == "readback" or expected is not None:
         if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
             raise ValueError("expected offload SHA-256 required")
@@ -192,21 +240,25 @@ child(folder, source, expected, backend, int(fd))
             os.close(rx)
             os.close(tx)
 
+    target = native_reference(reference, expected) if reference is not None else None
     try:
         # Keep the directory under the supervisor's lifetime even if the
         # engine times out or exits before its own cleanup can run.
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
-        staging = (tempfile.TemporaryDirectory(dir="/tmp", prefix="kvr-")
-                   if backend == "readback" else nullcontext())
-        with staging as tmp:
+        context = scratch() if backend == "readback" else nullcontext()
+        with context as staging:
             deadline = time.monotonic() + 90
-            if tmp:
+            if staging:
+                tmp, check = staging
                 env["TMPDIR"] = tmp
                 written = invoke("seed")
+                check()
+                if target and any(written[k] != v for k, v in target.items()):
+                    raise ValueError("writer differs from reference")
                 check_files(tmp)
             result = invoke(backend)
-            if tmp and any(written[k] != result[k] for k in
-                           ("version", "python", "source_files", "source_sha256")):
+            if staging and any(written[k] != result[k] for k in
+                               ("version", "python", "source_files", "source_sha256")):
                 raise ValueError("writer and reader differ")
             return result
     except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):

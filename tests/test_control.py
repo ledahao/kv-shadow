@@ -460,6 +460,24 @@ class ControlTests(unittest.TestCase):
         self.assertIsNone(reply["consumed"])
         self.assertEqual(ctl.handle(self.stats)["backend_feedback"]["west"]["rated"], 1)
 
+    def test_prefix_change_needs_an_observable_boundary(self):
+        ctl = self.open()
+        ctl.handle(dict(self.query, tool_remaining_ms=300))
+        event = dict(self.feedback, prefix_changed=True)
+        for anchor in (None, False, "short", {}, "f"*63, self.feedback["prefix_anchor"]):
+            with self.subTest(anchor=anchor), self.assertRaises(ValueError):
+                ctl.handle(dict(event, prefix_anchor=anchor))
+        self.assertEqual(ctl.handle(self.stats)["pending"], 1)
+        self.assertFalse(ctl.handle(self.stats)["backend_feedback"].get("west", {}).get("rated"))
+        self.assertTrue(ctl.handle(dict(event, prefix_anchor="0"*64))["prefix_changed"])
+        ctl.handle(dict(self.query, ticket="e"*64, tool_remaining_ms=300))
+        short = dict(event, ticket="e"*64, input_tokens=24, cached_tokens=0)
+        with self.assertRaises(ValueError):
+            ctl.handle(short)
+        del short["prefix_anchor"]
+        self.assertTrue(ctl.handle(short)["prefix_changed"])
+        self.assertEqual(ctl.handle(self.stats)["backend_feedback"]["west"]["rated"], 2)
+
     def test_limits_and_unknown_receipt(self):
         inbox = Inbox(self.agent, "b"*64, 16 * 4096, 4096)
         self.addCleanup(inbox.close)

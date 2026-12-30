@@ -49,6 +49,26 @@ class Live(unittest.TestCase):
         self.assertNotIn("prefix_hit_pct", delta)
         self.assertEqual(delta["counts"]["prefix_cache_queries_total"], 20)
 
+    def test_latency_mean_requires_coverage_of_active_replicas(self):
+        def sample(n, active, other):
+            rows = []
+            for engine, ok in (("a", 1), ("b", active)):
+                tags = f'model_name="m",engine="{engine}"'
+                rows.append(f'vllm:prefix_cache_queries_total{{{tags}}} {n*100}')
+                rows.append(f'vllm:request_success_total{{{tags},finished_reason="stop"}} {ok*n}')
+                for name in ("time_to_first_token", "request_prefill_time"):
+                    count = 1 if engine == "a" else other
+                    if count is not None:
+                        rows.append(f'vllm:{name}_seconds_count{{{tags}}} {count*n}')
+                        rows.append(f'vllm:{name}_seconds_sum{{{tags}}} {count*n*.25}')
+            return dict(parse("\n".join(rows)), at=10*n)
+
+        for active, other, expected in ((1, None, None), (1, 0, None), (1, 1, 250), (0, None, 250)):
+            delta = interval(sample(1, active, other), sample(2, active, other))
+            for name in ("time_to_first_token", "request_prefill_time"):
+                with self.subTest(active=active, other=other, name=name):
+                    self.assertEqual(delta.get(name+"_mean_ms"), expected)
+
     def test_latency_pairs_require_matching_series_and_positive_counts(self):
         def sample(n, at, label, count):
             rows = [f'vllm:prefix_cache_queries_total{{model_name="m"}} {50*n}',

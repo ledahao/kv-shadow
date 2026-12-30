@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -9,11 +11,46 @@ import time
 import unittest
 from pathlib import Path
 
-from kvshadow.agent_sink import Forecast, Sink, tokenize
+from kvshadow.agent_sink import Forecast, Sink, serve, tokenize
 from kvshadow.local import Writer, frame
 
 
 class Agent(unittest.TestCase):
+    def test_failed_readiness_releases_writer_and_marks_only_owned_summary(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        for phase, replaced in (("ready", False), ("ready", True), ("draining", False)):
+            with self.subTest(phase=phase, replaced=replaced), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                root = Path(tmp).resolve()
+                summary = root / "summary.json"
+                tokenizer = root / "vocab"
+                tokenizer.write_bytes(b"fixture")
+                binary = root / "tokenizer"
+                binary.write_text(f"#!{sys.executable}\nimport sys\nsys.stdin.readline()\n")
+                binary.chmod(0o700)
+
+                def notify(state, **fields):
+                    if state == "ready" and phase == "draining":
+                        # Call the handler registered by LocalServer.run.
+                        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+                        return
+                    self.assertEqual(state, phase)
+                    self.assertEqual(json.loads(summary.read_bytes())["state"],
+                                     "running" if state == "ready" else "draining")
+                    if replaced:
+                        summary.unlink()
+                        summary.write_text("operator")
+                    raise BrokenPipeError("Nexus closed")
+
+                with self.assertRaisesRegex(BrokenPipeError, "Nexus closed"):
+                    serve(root, binary, tokenizer, hashlib.sha256(b"fixture").hexdigest(),
+                          "model", notify=notify)
+                with Writer(root):
+                    self.assertFalse((root / "publish.sock").exists())
+                    if replaced:
+                        self.assertEqual(summary.read_text(), "operator")
+                    else:
+                        self.assertEqual(json.loads(summary.read_bytes())["state"], "failed")
+
     def test_partial_writes_do_not_reset_frame_deadline(self):
         from unittest.mock import Mock, patch
         sock = Mock()

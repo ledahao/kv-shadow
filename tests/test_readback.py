@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from bench.native_readback import fingerprint, verify, verify_hook
+from kvshadow.engine import native_reference
 from kvshadow.hints import Channel, Inbox
 from kvshadow.layout import Layout
 
@@ -134,8 +135,11 @@ class ReadbackTests(unittest.TestCase):
     def test_claim_trace(self):
         # Replay the aggregate transitions captured in the native-only check.
         # The keys are synthetic. No plugin or GPU ran in that captured process.
-        trace = json.loads((Path(__file__).resolve().parents[1] /
-                            "docs/validation/native-109.json").read_bytes())
+        path = Path(__file__).resolve().parents[1] / "docs/validation/native-109.json"
+        trace = json.loads(path.read_bytes())
+        self.assertEqual(native_reference(path, trace["source_sha256"]),
+                         dict(version="0.35.0", python="3.14.11", source_files=76,
+                              source_sha256=trace["source_sha256"]))
         self.assertEqual(trace["schema"], "kv-shadow.native-check.v1")
         self.assertEqual(trace["source_sha256"],
                          "59f63ebd7c600a6c290afb14f70b7797608c63451ee2155577fe82697241442f")

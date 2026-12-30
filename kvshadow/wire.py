@@ -256,7 +256,9 @@ def decode(raw, sequences, *, scanner=None):
     scope = binding[1].decode("ascii")
     prior = sequences.get(scope)
     if prior and not prior.fresh(int(time.time()*1000)):
-        return parse(raw)
+        # An expired syntax entry is not proof of a single byte. Re-scan
+        # the complete vector just as we would for a never-seen scope.
+        prior = None
     field = VECTOR.search(header)
     if not field or (field[1] == b"hashes") != bool(field[2]):
         return parse(raw)

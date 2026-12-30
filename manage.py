@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.14"
+VERSION = "1.3.15"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -34,7 +34,7 @@ connector cost decision fast fleet_feed front hardware live long_ab metrics nexu
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
 """.split()
-EXTRAS = ("bench/acceptance.py", "bench/control.py",
+EXTRAS = ("bench/acceptance.py", "bench/control.py", "docs/validation/native-109.json",
           "examples/demo.py", "docs/install.md", "docs/control.md", "examples/control.json.in",
           "examples/kv-tier.json.in", "examples/nexus-asset.example.json.in")
 
@@ -588,10 +588,26 @@ def missing_dirs(root):
     return result
 
 
-def unlink_units(root, created):
-    for link, target in reversed(timer_paths(root)):
-        if link.is_symlink() and os.readlink(link) == str(target):
-            link.unlink()
+def file_stamp(path):
+    st = path.lstat()
+    return st.st_dev, st.st_ino, st.st_ctime_ns
+
+
+def unit_stamp(link, target):
+    require(link.parent.resolve() == link.parent and link.is_symlink()
+            and os.readlink(link) == str(target), "unit changed during timer shutdown")
+    return file_stamp(link)
+
+
+def unlink_units(root, created, owned):
+    paths = timer_paths(root)
+    # A stop callback may recreate even a link with the exact same text.
+    # Check the whole set before removing the first link.
+    require(all(unit_stamp(link, target) == owned[link] for link, target in paths),
+            "unit changed during timer shutdown")
+    for link, target in reversed(paths):
+        require(unit_stamp(link, target) == owned[link], "unit changed during timer shutdown")
+        link.unlink()
     for p in created:
         with contextlib.suppress(OSError):
             p.rmdir()
@@ -637,13 +653,16 @@ def enable(root, created):
 def disable(root, d):
     check_timer(root, True)
     paths = timer_paths(root)
+    owned = {link: unit_stamp(link, target) for link, target in paths}
+    mark = file_stamp(root / MARK)
     ctl("stop", paths[1][0].name, paths[0][0].name)
     check_timer(root, True)
-    require(metadata(root) == d, "installation changed during timer shutdown")
+    require(metadata(root) == d and file_stamp(root / MARK) == mark,
+            "installation changed during timer shutdown")
     validate(root, d)
     allowed = [paths[2][0].parent, paths[0][0].parent,
                Path.home() / ".config/systemd", Path.home() / ".config"]
-    unlink_units(root, [p for p in allowed if str(p) in d["created_dirs"]])
+    unlink_units(root, [p for p in allowed if str(p) in d["created_dirs"]], owned)
     try:
         ctl("daemon-reload")
     except BaseException:
@@ -985,6 +1004,8 @@ def uninstall(root, d, dry):
     with contextlib.ExitStack() as stack:
         stack.enter_context(instance_lock(root, fcntl.LOCK_EX))
         require(identity(root) == d["identity"], "installation replaced")
+        mark = file_stamp(root / MARK)
+        require(metadata(root) == d, "installation changed before uninstall")
         if d["config"]["disk_mib"]:
             fd = stack.enter_context((root / "cache/arena").open("rb"))
             try:
@@ -1000,6 +1021,8 @@ def uninstall(root, d, dry):
         if attached:
             disable(root, d)
         validate(root, d)
+        require(metadata(root) == d and file_stamp(root / MARK) == mark,
+                "installation changed during uninstall")
         # Never traverse or delete any directory recorded in input flags or KV config.
         # The directory inode, owner, inventory, mounts and mutable file types were checked.
         require(shutil.rmtree.avoids_symlink_attacks, "safe recursive removal unavailable")
@@ -1052,6 +1075,8 @@ def parser():
     readback.add_argument("--vllm-python", type=Path, required=True)
     readback.add_argument("--vllm-root", type=Path)
     readback.add_argument("--vllm-sha256", required=True)
+    readback.add_argument("--native-reference", type=Path,
+                          help="also require a matching trusted native-only five-group JSON trace")
     cmds.add_parser("benefit", help="analyse paired JSON from stdin")
     hints = cmds.add_parser("hint-config", help="derive read-only hint overlay from stdin")
     hints.add_argument("--agent-dir", type=Path, required=True)
@@ -1185,7 +1210,8 @@ def run_foreground(args):
     elif args.action == "readback":
         from kvshadow.engine import run_check
 
-        result = run_check(BASE, args.vllm_python, args.vllm_root, args.vllm_sha256, "readback")
+        result = run_check(BASE, args.vllm_python, args.vllm_root, args.vllm_sha256,
+                           "readback", reference=args.native_reference)
         print(json.dumps(dict(ok=True, action="readback", **result), allow_nan=False))
     elif args.action == "hint-config":
         from kvshadow.hardware import detect, require_tier

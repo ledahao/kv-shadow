@@ -156,9 +156,31 @@ class OffloadingSpecFactory:
         self.assertEqual(ok["restored_bytes"], 20480)
         self.assertFalse(ok["nvme_measured"] or ok["gpu_inference"] or ok["pending_work"])
         self.assertEqual(ok["source_sha256"], expected)
+        # Use a synthetic reference bound to the fixture, never claim its
+        # success constitutes verification of the captured target engine.
+        recorded = SOURCE / "docs/validation/native-109.json"
+        reference = self.root / "reference.json"
+        with patch("kvshadow.engine.subprocess.run") as child:
+            with self.assertRaisesRegex(ValueError, "incompatible native"):
+                run_check(SOURCE, sys.executable, self.engine, expected,
+                          "readback", reference=recorded)
+            child.assert_not_called()
+        mock_trace = dict(json.loads(recorded.read_bytes()), node="fixture",
+                          vllm=ok["version"], python=ok["python"], **fingerprint(self.offload))
+        reference.write_text(json.dumps(mock_trace))
+        self.assertEqual(self.cli(*args, expected, "--native-reference", reference), ok)
+        self.cli(*args, expected, "--native-reference", recorded, fail=True)
+        for field, value in (("vllm", "0.0.other"), ("python", "0.0.0"), ("source_files", 99),
+                             ("chunk_bytes", 4096.0), ("initial_primary", "HIT"),
+                             ("plugin_in_target_process", True), ("lookup", ["HIT"])):
+            with self.subTest(field=field):
+                reference.write_text(json.dumps(dict(mock_trace, **{field: value})))
+                self.cli(*args, expected, "--native-reference", reference, fail=True)
         # The standalone benchmark must follow the same two-phase path,
         # including explicit root binding under isolated Python.
+        reference.write_text(json.dumps(mock_trace))
         standalone = subprocess.run([sys.executable, "-B", "-m", "bench.native_readback",
+                                     "--native-reference", reference,
                                      "--expect-sha256", expected, "--vllm-root", self.engine],
                                     cwd=SOURCE, env=self.env, capture_output=True, check=True,
                                     timeout=20)
@@ -170,12 +192,33 @@ class OffloadingSpecFactory:
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
                       "SECONDARY_GROUP_ONLY",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
-                      "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "RAM_ONLY", "SHARED_SPEC",
-                      "SHARED_PROCESS", "WRONG_ROOT", "LINKED_FILE", "SHORT_FILE", "VERSION_DRIFT"):
+                      "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
+                      "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
+                      "SHARED_PROCESS", "WRONG_ROOT", "LINKED_FILE", "HARDLINK", "SHORT_FILE",
+                      "VERSION_DRIFT"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
         self.cli("uninstall")
+
+    def test_interrupted_child_preserves_replaced_scratch(self):
+        def interrupted(command, **kwargs):
+            path = Path(kwargs["env"]["TMPDIR"]).resolve()
+            path.rename(self.root / "moved")
+            path.mkdir()
+            self.addCleanup(path.rmdir)
+            note = path / "operator"
+            self.addCleanup(note.unlink, missing_ok=True)
+            note.write_text("keep")
+            paths.append(note)
+            raise subprocess.TimeoutExpired(command, 90)
+
+        paths = []
+        with patch("kvshadow.engine.require_tier"), \
+                patch("kvshadow.engine.subprocess.run", side_effect=interrupted):
+            with self.assertRaises(ValueError):
+                run_check(SOURCE, sys.executable, self.engine, "a"*64, "readback")
+        self.assertEqual([p.read_text() for p in paths], ["keep"])
 
     def test_interrupted_child_releases_scratch_and_descriptors(self):
         paths, descriptors = [], []
@@ -261,6 +304,8 @@ class SecondaryTierFactory:
                 if os.getenv("KV_TEST_RAM_ONLY"): return
                 spec.file.parent.mkdir(parents=True, exist_ok=True)
                 spec.file.write_bytes(spec.ram[:1] if os.getenv("KV_TEST_SHORT_FILE") else spec.ram)
+                if os.getenv("KV_TEST_HARDLINK"):
+                    os.link(spec.file, spec.file.parent.parent / "other")
                 if os.getenv("KV_TEST_LINKED_FILE"):
                     other = spec.file.rename(spec.file.parent.parent / "other")
                     spec.file.symlink_to(other)
@@ -269,7 +314,8 @@ class SecondaryTierFactory:
             def get_finished_jobs(self):
                 return [NS(job_id=True if os.getenv("KV_TEST_BOOL_ID") else 1,
                            success="false" if os.getenv("KV_TEST_FALSE_ACK") else True)]
-            def shutdown(self): pass
+            def shutdown(self):
+                if os.getenv("KV_TEST_WRITER_DRIFT"): spec.config.parallel.tp_size = 1
         return Writer()
 """,
     "tiering/manager.py": "from types import SimpleNamespace as TieringTransferJob\n",
@@ -293,6 +339,9 @@ class TieringOffloadingSpec:
         if os.getenv("KV_TEST_WRONG_GROUP_SIZE"): cfg.groups[1].tokens_per_block = 512
         if os.getenv("KV_TEST_WRONG_TP"): cfg.parallel.tp_size = 1
         if os.getenv("KV_TEST_FLOAT_TP"): cfg.parallel.tp_size = 8.0
+        if os.getenv("KV_TEST_AGNOSTIC"): cfg.parallel.is_parallelism_agnostic = True
+        if os.getenv("KV_TEST_DISABLE_EVENTS"): cfg.enable_kv_cache_events = False
+        if os.getenv("KV_TEST_WRONG_STRIDE"): cfg.worker_kv_bytes_per_block = 1024
         self.tier = cfg.extra_config["secondary_tiers"][-1]
         root = Path(cfg.extra_config["secondary_tiers"][0]["root_dir"])
         self.file = (root.parent if os.getenv("KV_TEST_WRONG_ROOT") else root) / "fixture.blocks"
@@ -358,6 +407,8 @@ class Manager(ParentManager):
             self.view = memoryview(data)
         self.hook.serve_external_requests(self)
     def has_pending_work(self): return self.hook.has_pending_work()
-    def shutdown(self): self.hook.shutdown()
+    def shutdown(self):
+        self.hook.shutdown()
+        if os.getenv("KV_TEST_READER_DRIFT"): self.spec.config.parallel.data_parallel_index = 1
 """,
 }

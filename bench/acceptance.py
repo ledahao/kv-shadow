@@ -13,6 +13,8 @@ CASES = {
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
     "empty_index": ["--profile", "mixed10", "--new-scope"],
     "empty_index_hex": ["--profile", "mixed10", "--new-scope", "--compact"],
+    "expired_index": ["--profile", "mixed10", "--expired"],
+    "expired_index_hex": ["--profile", "mixed10", "--expired", "--compact"],
     "fork_array": ["--profile", "mixed10", "--batch", "128", "--fork"],
     "fork_hex": ["--profile", "mixed10", "--batch", "128", "--fork", "--compact"],
     "fork_minified": ["--profile", "mixed10", "--batch", "128", "--fork", "--minify", "--scope-last"],
@@ -47,8 +49,12 @@ def measure(wire_scan=None):
                   and result["input_tokens"] == 131072 and timing["n"] == 100
                   and result["wire_scan"] == bool(wire_scan)
                   and result["new_scope"] == ("--new-scope" in options)
+                  and result["expired"] == ("--expired" in options)
+                  and (not result["expired"] or (result["metadata_rows"] > 0
+                                                 and result["matched_tokens"] == 0))
                   and (not result["new_scope"] or result["metadata_rows"] == result["matched_tokens"] == 0)
-                  and (not wire_scan or not (result["new_scope"] or result["suffix_tokens"] >= 4096)
+                  and (not wire_scan or not (result["new_scope"] or result["expired"]
+                                             or result["suffix_tokens"] >= 4096)
                        or fresh["native_scans"] == 100)
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"],

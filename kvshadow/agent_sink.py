@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, OrderedDict
+from contextlib import suppress
 
 from .blocks import chain
 from .local import LocalServer, Writer, frame
@@ -322,7 +323,16 @@ def serve(root, binary, tokenizer, digest, model, *, notify=None, drain_seconds=
                     server.save_summary()
                     if server.failed:
                         raise RuntimeError("tokenizer exited during startup")
-                    server.run(notify)
+                    try:
+                        server.run(notify)
+                    except BaseException:
+                        # A broken readiness/drain pipe must not leave an
+                        # apparently live writer behind. Preserve the first
+                        # error if another owner has replaced the report.
+                        server.failed = server.stopping = True
+                        with suppress(OSError, ValueError):
+                            server.save_summary()
+                        raise
                     if server.failed:
                         raise RuntimeError("shadow sink stopped after tokenizer or summary failure")
                     return server.state, len(server.forecast.pending)

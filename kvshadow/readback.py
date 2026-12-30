@@ -31,10 +31,15 @@ def verify_fixture(spec):
     # the plugin's layout.json with the same spec cannot detect that drift.
     parallel = spec.config.parallel
     expected = dict(rank=0, world_size=8, local_world_size=8, tp_size=8, pp_size=1,
-                    pcp_size=1, dcp_size=1, data_parallel_size=1)
+                    pcp_size=1, dcp_size=1, data_parallel_size=1,
+                    data_parallel_index=0, data_parallel_rank_local=0)
     for name, value in expected.items():
         actual = getattr(parallel, name)
         check(type(actual) is int and actual == value, "unexpected fixture parallelism")
+    check(parallel.is_parallelism_agnostic is False
+          and spec.config.enable_kv_cache_events is True
+          and type(spec.config.worker_kv_bytes_per_block) is int
+          and spec.config.worker_kv_bytes_per_block == 512, "unexpected fixture worker config")
     layout = Layout.from_spec(spec)
     check(layout.unit == 256 and spec.blocks_per_chunk == 1 and
           layout.export() == [dict(id=i, tokens=256, window=2 if i == 0 else None)
@@ -219,9 +224,10 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
         client.close()
 
 
-def verify(expected=None, *, source=None):
+def verify(expected=None, *, source=None, reference=None):
     """Source entry point uses the same supervisor as the packaged CLI."""
-    return run_check(Path(__file__).resolve().parents[1], sys.executable, source, expected, "readback")
+    return run_check(Path(__file__).resolve().parents[1], sys.executable, source, expected,
+                     "readback", reference=reference)
 
 
 def phase(expected, *, scratch, source, write):
@@ -267,6 +273,7 @@ def phase(expected, *, scratch, source, write):
                for i in range(len(groups))]
     if write:
         seed(spec, extra["secondary_tiers"][0], keys, payload)
+        verify_fixture(spec)
         check(info == imported_tree(source), "offload source changed during seed")
         return dict(schema="kv-shadow.seed.v1", version=vllm.__version__,
                     python=sys.version.split()[0], **info)
@@ -274,9 +281,10 @@ def phase(expected, *, scratch, source, write):
     manager = factory(None) if "offloading_parent" in inspect.signature(factory).parameters else factory()
     try:
         result = readback(manager, agent, keys, chunks, payload, spec, options["generation"])
-        tp = verify_fixture(spec)
+        verify_fixture(spec)
     finally:
         manager.shutdown()
+    tp = verify_fixture(spec)
     check(not list(agent.iterdir()), "hint files left behind")
     check(info == imported_tree(source), "offload source changed")
     return dict(schema="kv-shadow.readback.v1", source="synthetic", version=vllm.__version__,

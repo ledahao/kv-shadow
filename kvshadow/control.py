@@ -76,8 +76,9 @@ def prediction_keys(event, size, count, prior, now, *, segmented=False):
     if "hashes_hex" not in event:
         keys = event["hashes"]
         if type(keys) is LiteralTail:
-            # No sequence in this scope. There is no residency proof.
-            check(prior is None and len(keys)*size < count and keys.unique(None, 0))
+            # A fully checked literal carries no prior syntax proof.
+            check((prior is None or not prior.fresh(now)) and len(keys)*size < count
+                  and keys.unique(None, 0))
             return keys if segmented else keys[:]
         if isinstance(keys, Prefix):
             check(keys.sequence is prior and prior.fresh(now)
@@ -388,6 +389,13 @@ class Control:
                 return self.index.window_hit(
                     ns, keys, step, boundary // group.tokens, group.window,
                     (1 << record["ranks"]) - 1, now) * group.tokens
+            # A full-attention chain must start at a live, complete root.
+            # A stale namespace can retain thousands of expired rows.
+            # A fresh lookup of the root also sees subsequent rank repairs.
+            root = self.index.rows.get((ns, keys[step-1]))
+            if (not root or root[0] or root[1] != (1 << record["ranks"]) - 1
+                    or not 0 <= now - root[3] < self.index.ttl):
+                return 0
             index = (step, boundary)
             if index not in segments:
                 segments[index] = keys[step-1:boundary//self.size:step]
@@ -613,7 +621,14 @@ class Control:
         if ticket["tool"] and ticket["hit"]:
             # Tool results can extend the prompt. Match the actual engine
             # prefix at the predicted boundary, not a session handle.
-            if count <= ticket["hit"] or event.get("prefix_anchor") != ticket["anchor"]:
+            anchor = event.get("prefix_anchor")
+            if count > ticket["hit"]:
+                check(digest(anchor))
+            else:
+                # The final token is not reusable. A shorter prompt alone
+                # proves this boundary cannot be used for the prediction.
+                check(anchor is None or (digest(anchor) and anchor != ticket["anchor"]))
+            if count <= ticket["hit"] or anchor != ticket["anchor"]:
                 check(event.get("source") == "engine" and event.get("consumed_ticket") is None
                       and event.get("prefix_changed") is True and event.get("consumed") is None)
                 del self.tickets[key]

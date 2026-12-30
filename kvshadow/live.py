@@ -162,8 +162,11 @@ def interval(a, b, rate=None, currency=None):
     for name in ("time_to_first_token", "request_prefill_time"):
         count, total = name+"_seconds_count", name+"_seconds_sum"
         samples = [g for g in groups.values() if count in g or total in g]
-        if samples and all(count in g and total in g and (g[count] or not g[total])
-                           for g in samples):
+        # A replica can omit the *entire* histogram. Do not present the
+        # remaining subset as the mean for all active replicas.
+        if (samples and all(count in g and total in g and (g[count] or not g[total])
+                            for g in samples)
+                and all(not g.get("ok") or g.get(count) for g in groups.values())):
             result[name+"_mean_ms"] = ratio(d[total], d[count], 1000)
     if "prefix_cache_hits_total" in d and all(
             "prefix_cache_hits_total" in g or not g.get("prefix_cache_queries_total")

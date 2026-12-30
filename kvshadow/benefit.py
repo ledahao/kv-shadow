@@ -34,14 +34,18 @@ def request_time(row, evidence, earliest, end):
     return start if start is not None else nested
 
 
+def verify_echoes(record, owner, fields):
+    for field in fields:
+        if field in record:
+            value = owner.get(field)
+            validate(type(record[field]) is type(value) and record[field] == value)
+
+
 def receipt(arm, row, evidence, success, cached, request, end):
     """Return (consumed, resolved). Missing evidence is unknown."""
-    for owner, fields in ((arm, ("generation", "group", "workload")),
-                          (row, ("pair", "input_tokens", "cached_tokens"))):
-        for field in fields:
-            if field in evidence:
-                value = owner.get(field)
-                validate(type(evidence[field]) is type(value) and evidence[field] == value)
+    verify_echoes(evidence, arm, ("generation", "group", "workload"))
+    verify_echoes(evidence, row, ("pair", "input_tokens", "cached_tokens",
+                                  "finish", "output_tokens", "output_digest"))
     submit, ready = evidence.get("submit_ms"), evidence.get("ready_ms")
     for t in (submit, ready):
         if t is not None:
@@ -133,6 +137,9 @@ def measure(arm, data, currency, slo, tickets):
     known = reused = covered = 0
     receipt_layout = arm.get("layout_id")
     for row in series:
+        verify_echoes(row, arm, ("generation", "group", "workload", "layout_id"))
+        if "layout_id" in row:
+            validate(digest(row["layout_id"]))
         key = row["pair"]
         validate(digest(key) and key not in indexed and digest(row["input_digest"]))
         indexed[key] = row
@@ -174,6 +181,10 @@ def measure(arm, data, currency, slo, tickets):
             tickets.add(evidence["ticket"])
             dispatched += 1
             used, known_result = receipt(arm, row, evidence, success, cached, request, seconds * 1000)
+            # A missing request timestamp cannot establish consumption, but
+            # the foreground request still cannot precede its own dispatch.
+            if request is None and evidence.get("submit_ms") is not None:
+                earliest_start = max(earliest_start, evidence["submit_ms"])
             if "layout_id" in evidence:
                 validate(receipt_layout is None or evidence["layout_id"] == receipt_layout)
                 receipt_layout = evidence["layout_id"]

@@ -95,6 +95,26 @@ class WireScanTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         unpack(raw.replace(b'"]', b'",]'), self.scan)
 
+    def test_expired_scope_scans_every_key_without_reusing_syntax(self):
+        now = int(time.time()*1000)
+        seq = Sequence(now - 100000)
+        seq.extend(self.keys)
+        scope = "d"*64
+        for name in ("hashes", "hashes_hex"):
+            def parse(keys):
+                data = keys if name == "hashes" else "".join(keys)
+                raw = json.dumps(dict(op="predict", scope=scope, **{name: data})).encode()
+                event = decode(raw, {scope: seq}, scanner=self.scan)
+                return prediction_keys(event, 8, 131073, seq, now, segmented=True)
+
+            result = parse(self.keys)
+            self.assertIsInstance(result, LiteralTail)
+            self.assertTrue(result.scanned)
+            self.assertEqual(result[:], self.keys)
+            for replacement in (self.keys[0], "z"*64):
+                with self.assertRaises(ValueError):
+                    parse(self.keys[:-1]+[replacement])
+
     def test_short_fork_scans_and_validates_the_split(self):
         now = int(time.time()*1000)
         seq = Sequence(now)
