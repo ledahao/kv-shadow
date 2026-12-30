@@ -410,6 +410,29 @@ else:
                 self.assertFalse(self.root.exists())
                 self.assertFalse(list(self.home.glob(".kv-stage-*")))
 
+    def test_build_cannot_adopt_or_remove_unexpected_files(self):
+        import manage
+        args = manage.parser().parse_args(["install", "--wire-scan", "auto", "--native", "off"])
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        def build(stage, mode):
+            (stage / name).write_text("operator")
+            if failure:
+                raise OSError("compiler failed")
+            return []
+
+        for i, (name, failure) in enumerate((("notes", False), ("run/notes", True),
+                                             ("kvshadow/p0.py", False), ("interpreter", True),
+                                             (manage.MARK, False), (manage.RECEIPTS, True),
+                                             ("kvshadow/reader.so", False))):
+            with self.subTest(name=name), patch.object(manage, "build_scanner", side_effect=build):
+                with self.assertRaises(ValueError):
+                    manage.install(self.root, args)
+                self.assertFalse(self.root.exists())
+                stage, = self.home.glob(".kv-stage-*")
+                self.assertEqual((stage / name).read_text(), "operator")
+                stage.rename(self.home / f"saved-build-{i}")
+
     def test_self_test_cannot_adopt_operator_files_or_edits(self):
         import manage
 

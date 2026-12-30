@@ -51,8 +51,10 @@ def receipt(arm, row, evidence, success, cached, request, end):
     if "storage_generation" in evidence:
         validate(digest(evidence["storage_generation"]))
     verify_echoes(evidence, row, ("pair", "input_tokens", "cached_tokens",
-                                  "finish", "output_tokens", "output_digest",
+                                  "finish", "output_tokens", "output_digest", "scope",
                                   "ttft_ms", "decode_ms", "wall_ms"))
+    if "scope" in evidence:
+        validate(digest(evidence["scope"]))
     submit, ready = evidence.get("submit_ms"), evidence.get("ready_ms")
     for t in (submit, ready):
         if t is not None:
@@ -158,6 +160,8 @@ def measure(arm, data, currency, slo, tickets):
             validate(digest(row["layout_id"]))
         if "storage_generation" in row:
             validate(digest(row["storage_generation"]))
+        if "scope" in row:
+            validate(digest(row["scope"]))
         key = row["pair"]
         validate(digest(key) and key not in indexed and digest(row["input_digest"]))
         indexed[key] = row
@@ -191,6 +195,9 @@ def measure(arm, data, currency, slo, tickets):
                 covered += n
                 reused += cached
         evidence = row.get("prefetch")
+        if "ticket" in row:
+            validate(evidence is not None and digest(row["ticket"])
+                     and row["ticket"] == evidence["ticket"])
         request = request_time(row, evidence, earliest_start, seconds * 1000)
         if request is not None:
             earliest_start = max(earliest_start, request)
@@ -277,6 +284,8 @@ def report(data):
             or left[k]["input_tokens"] != right[k]["input_tokens"] for k in left)
             for right in others):
         reason = "unpaired_workload"
+    elif any(left[k].get("scope") != right[k].get("scope") for right in others for k in left):
+        reason = "different_request_scope"
     elif any(v["successful"] != v["requests"] for v in arms.values()):
         reason = "failed_requests"
     elif any(any(left[k][f] != right[k][f] for f in ("output_digest", "output_tokens", "finish"))

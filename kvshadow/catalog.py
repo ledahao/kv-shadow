@@ -334,7 +334,11 @@ class Index:
                                 run, low, high = info
                                 first, last = min(first, oldest), max(last, newest)
                                 self.runs[ns] = run, min(low, oldest), max(high, newest)
-                            elif not prev:
+                            elif not prev and (not info or len(hashes) >= len(info[0])):
+                                # Only one run per namespace. An unrelated
+                                # short root is still indexed, but must not
+                                # replace a longer, live proof. Reparenting
+                                # and expiry already discarded invalid runs.
                                 self.runs[ns] = [h], oldest, newest
                                 self.run_ids[ns] = object()
                     elif not self.counts[ns]:

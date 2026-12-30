@@ -28,8 +28,13 @@ def main():
     parser.add_argument("--new-scope", action="store_true", help="unseen scope on every request")
     parser.add_argument("--other-scopes", type=int, default=0,
                         help="insert this many short sessions before querying the retained index")
-    parser.add_argument("--gpu-branch", action="store_true",
-                        help="store an unrelated short GPU prefix under the same scope")
+    order = parser.add_mutually_exclusive_group()
+    order.add_argument("--gpu-branch", action="store_true",
+                       help="store an unrelated short GPU prefix under the same scope")
+    order.add_argument("--storage-branch", action="store_true",
+                       help="store an unrelated short prefix in the same storage namespace")
+    order.add_argument("--reverse-batches", action="store_true",
+                       help="deliver each group's store batches from tail to head")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -59,10 +64,12 @@ def main():
     if not 1 <= args.batch <= 16384:
         parser.error("batch must be 1..16384")
     profile = args.profile
-    if (args.gpu_branch or args.legacy_peer) and profile != "mixed10":
-        parser.error("GPU branch and legacy peer require mixed10")
-    if args.gpu_branch and (args.other_scopes or args.expired or args.new_scope or args.renew):
-        parser.error("GPU branch requires a live mixed10 fixture")
+    competing = args.gpu_branch or args.storage_branch
+    if (competing or args.reverse_batches or args.legacy_peer) and profile != "mixed10":
+        parser.error("branch, reverse batches and legacy peer require mixed10")
+    if (competing or args.reverse_batches) and (args.other_scopes or args.expired
+                                                or args.new_scope or args.renew):
+        parser.error("branch and reverse batches require a live mixed10 fixture")
     if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
                               or args.new_scope or args.refresh or args.renew or args.expired):
         parser.error("use 1..128 other scopes with a live mixed10 fixture")
@@ -105,7 +112,8 @@ def main():
         split = len(keys)
 
     def store(record, hashes, **fields):
-        for i in range(0, len(hashes), args.batch):
+        positions = range(0, len(hashes), args.batch)
+        for i in reversed(positions) if args.reverse_batches else positions:
             event = dict(record, stamp_ms=int(time.time()*1000), **fields,
                          parent=hashes[i-1] if i else "", hashes=hashes[i:i+args.batch])
             control.handle(json.loads(json.dumps(event)))
@@ -182,12 +190,13 @@ def main():
                                     stamp_ms=int(time.time()*1000)))
             else:
                 expected = min(expected, pos*unit // alignment * alignment)
-        if args.gpu_branch:
+        if competing:
             branch = [hashlib.sha256(f"gpu-0-{i}".encode()).hexdigest() for i in range(16)]
             for record in batch:
-                store(dict(record, medium="GPU"), branch, layout_id=layout.signature, group=9)
+                store(dict(record, medium="GPU" if args.gpu_branch else "STORAGE"), branch,
+                      layout_id=layout.signature, group=9)
             if len(control.index.rows) != 51206 or control.index.evictions:
-                raise RuntimeError("unexpected GPU branch eviction")
+                raise RuntimeError("unexpected branch eviction")
         if args.other_scopes:
             for i in range(args.other_scopes):
                 # Each new session issues a small, complete TP8 store with
@@ -251,6 +260,7 @@ def main():
                               reference=args.reference, input_tokens=131072, new_scope=args.new_scope,
                               expired=args.expired, renew=args.renew, other_scopes=args.other_scopes,
                               gpu_branch=args.gpu_branch, legacy_peer=args.legacy_peer,
+                              storage_branch=args.storage_branch, reverse_batches=args.reverse_batches,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

@@ -9,6 +9,46 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_pair_requires_consistent_request_scope_and_ticket(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            for name in ("baseline", "candidate", "recompute"):
+                if name in case:
+                    case[name]["requests"][0]["scope"] = "a"*64
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            row["ticket"] = proof["ticket"]
+            proof["scope"] = row["scope"]
+            result = report(case)
+            self.assertTrue(result.get("comparisons", {}).get(
+                "demand_to_candidate", result)["prefetch_attributable"])
+            for field, value in (("scope", "b"*64), ("ticket", "9"*64)):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    row[field] = value
+                    report(case)
+                row[field] = proof[field]
+            for name in ("baseline", "recompute"):
+                if name not in case:
+                    continue
+                other = case[name]["requests"][0]
+                for scope in (None, "8"*64):
+                    if scope is None:
+                        del other["scope"]
+                    else:
+                        other["scope"] = scope
+                    result = report(case)
+                    self.assertEqual(result["excluded_reason"], "different_request_scope")
+                    for comparison in result.get("comparisons", {"two": result}).values():
+                        self.assertIsNone(comparison["effective_prefill_saving_pct"])
+                        self.assertIsNone(comparison["cost_saving_pct"])
+                        self.assertFalse(comparison["prefetch_attributable"])
+                other["scope"] = proof["scope"]
+            for key, value in (("ticket", None), ("scope", None), ("scope", "tenant")):
+                row[key] = value
+                with self.assertRaises(ValueError):
+                    report(case)
+                row[key] = proof[key]
+
     def test_candidate_cannot_claim_credit_from_another_engine_boot_or_estimate(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

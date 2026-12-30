@@ -216,7 +216,7 @@ class OffloadingSpecFactory:
                       "ALREADY_LANDING", "RELEASE_HIT", "RELEASE_MISS", "EARLY_MISS",
                       "EARLY_RETRY", "POSITION_ONLY", "FALSE_ACK", "BOOL_ID", "GROUP_ONLY",
                       "SECONDARY_GROUP_ONLY", "SORT_KEYS", "SUBSET_ONLY", "RECLAIM_HOT",
-                      "ORPHAN_REQ", "ORPHAN_JOB",
+                      "ORPHAN_REQ", "ORPHAN_JOB", "COLD_LEAK", "COLD_EARLY_MISS",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -401,6 +401,14 @@ class Manager(ParentManager):
         self.retried = set()
         self.view = None
     def lookup(self, key, req):
+        if req.req_id == "kvshadow-"+"e"*64:
+            if os.getenv("KV_TEST_COLD_EARLY_MISS") and key[-1] == 2: return L.MISS
+            if key not in self.spec.keys and key not in self.retried:
+                self.retried.add(key)
+                return L.RETRY
+            return L.HIT_PENDING if key in self.spec.keys else L.MISS
+        if os.getenv("KV_TEST_COLD_LEAK") and req.req_id == "after-cold-miss" and key[-1] == 2:
+            return L.HIT
         if (os.getenv("KV_TEST_RECLAIM_HOT") and self.view is not None and
                 req.req_id == "kvshadow-"+"c"*64 and not getattr(self, "reclaimed", False)):
             self.reclaimed = True
@@ -424,7 +432,7 @@ class Manager(ParentManager):
         if req.req_id.startswith("kvshadow-") and key not in self.retried:
             self.retried.add(key)
             return L.RETRY
-        return L.MISS if req.req_id == "before" else L.HIT_PENDING
+        return L.MISS if req.req_id in ("before", "after-cold-miss") else L.HIT_PENDING
     def prepare_load(self, keys, req):
         if os.getenv("KV_TEST_BAD_SLOT"): return NS(chunk_ids=[i+.5 for i in range(len(keys))])
         if os.getenv("KV_TEST_NEGATIVE_SLOT"): return NS(chunk_ids=range(-len(keys)-1, -1))

@@ -174,6 +174,24 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
     try:
         probe("before", empty=True)
         message = dict(layout=profile["layout_id"], chunks=chunks)
+        # All earlier negative cases had resident siblings. Exercise the
+        # actual cold lookup path before any promotion populates primary.
+        partial = dict(message, chunks=chunks[:-1] + [[chunks[-1][0], "f"*64]])
+        deadline = time.monotonic()+2
+        check(client.submit(profile["generation"], "e"*64, partial, deadline), "cold miss submit failed")
+        while time.monotonic() < deadline:
+            advance()
+            check(not list(client.receipts()), "false ready on partial cold prefix")
+            if hook.inbox.stats["miss"]:
+                break
+            time.sleep(.002)
+        else:
+            raise TimeoutError("cold miss not observed")
+        check(not hook.inbox.claimed and hook.inbox.miss_index == len(keys)-1,
+              "premature miss or partial promotion")
+        probe("after-cold-miss", empty=True)
+        settled()
+        time.sleep(.26)
         ticket = "b"*64
         deadline = time.monotonic()+2
         check(client.submit(profile["generation"], ticket, message, deadline), "submit failed")
@@ -242,7 +260,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             while time.monotonic() < deadline:
                 advance()
                 check(not list(client.receipts()), "false positive on missing key")
-                if hook.inbox.stats["miss"] == attempt:
+                if hook.inbox.stats["miss"] == attempt + 1:
                     break
                 time.sleep(.002)
             else:
@@ -252,7 +270,7 @@ def readback(manager, agent, keys, chunks, payload, spec, generation):
             # A failed promotion must not discard or overwrite resident siblings.
             probe(f"after-miss-{group}")
             settled()
-        check(hook.inbox.stats["accepted"] == 2 + len(keys) and hook.inbox.stats["miss"] == len(keys)
+        check(hook.inbox.stats["accepted"] == 3 + len(keys) and hook.inbox.stats["miss"] == 1 + len(keys)
               and hook.inbox.stats["ready"] == 2, "unexpected hint counters")
         return dict(api=profile["api"], groups=len(keys), restored_bytes=sum(map(len, payload)),
                     initially_empty=True, byte_exact=True, miss_rejected=True,

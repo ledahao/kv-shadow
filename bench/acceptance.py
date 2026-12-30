@@ -11,6 +11,11 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    **{f"{mode}_{case}": ["--profile", "mixed10", "--batch", "128",
+                          "--"+mode.replace("_", "-"), *opts]
+       for mode in ("reverse_batches", "storage_branch")
+       for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
+                          ("drop", ["--drop", "interior"]))},
     **{f"gpu_branch_{case}": ["--profile", "mixed10", "--batch", "128", "--gpu-branch", *opts]
        for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
                           ("drop", ["--drop", "interior"]))},
@@ -59,6 +64,8 @@ def measure(wire_scan=None):
             timing = fresh["with_json_ms"]
             renew = options[options.index("--renew")+1] if "--renew" in options else None
             others = int(options[options.index("--other-scopes")+1]) if "--other-scopes" in options else 0
+            branch = "--storage-branch" in options
+            reverse = "--reverse-batches" in options
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
                   and result["input_tokens"] == 131072 and timing["n"] == 100
                   and result["wire_scan"] == bool(wire_scan)
@@ -68,6 +75,10 @@ def measure(wire_scan=None):
                   and result["other_scopes"] == others
                   and result["gpu_branch"] == ("--gpu-branch" in options)
                   and result["legacy_peer"] == ("--legacy-peer" in options)
+                  and result["storage_branch"] == branch and result["reverse_batches"] == reverse
+                  and (not (reverse or branch) or (result["metadata_rows"] == 51190 + 16*branch
+                       and result["matched_tokens"] == (114688 if "--drop" in options else
+                                                         126976 if "--fork" in options else 131008)))
                   and (not result["gpu_branch"] or (result["metadata_rows"] == 51206
                        and result["matched_tokens"] == {"gpu_branch_drop": 114688,
                                                        "gpu_branch_fork": 126976}.get(case, 131008)))
@@ -88,6 +99,7 @@ def measure(wire_scan=None):
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"],
                              other_scopes=others, gpu_branch=result["gpu_branch"], legacy_peer=result["legacy_peer"],
+                             storage_branch=branch, reverse_batches=reverse,
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,

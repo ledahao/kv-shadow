@@ -130,6 +130,62 @@ class Hybrid(unittest.TestCase):
             ctl.handle(fb)
         self.assertTrue(ctl.handle(dict(fb, cached_tokens=512))["consumed"])
 
+    def test_split_claim_waits_for_every_group_and_rechecks_budget(self):
+        inbox = Inbox(self.root, "b"*64, 16 << 20, 4096, self.layout)
+        client = Channel(self.root)
+        self.addCleanup(inbox.close)
+        self.addCleanup(client.close)
+        chunks = [[g, "a"*64] for g in (2, 7, 9)]
+        msg = dict(layout=self.layout.signature, chunks=chunks)
+        for i, outcome in enumerate(("MISS", "HIT", "expired")):
+            parent = Mock()
+            parent.is_landing.return_value = False
+            now = time.monotonic()
+            deadline = now + 2
+            inbox.next_at = 0
+            ticket = str(i)*64
+            self.assertTrue(client.submit("b"*64, ticket, msg, deadline))
+            state = "RETRY"
+
+            def lookup(key, req):
+                return NS(name=state if key == 9 else "HIT_PENDING")
+
+            def claim(keys, req, *, promote):
+                self.assertEqual(keys, [2, 7])
+                parent.is_landing.return_value = True
+                return NS(job=None, pending_keys=keys, missing_keys=[], rejected_keys=[])
+
+            parent.lookup.side_effect = lookup
+            parent.claim_hits.side_effect = claim
+
+            def poll():
+                inbox.poll(parent, NS, lambda h, g: g, NS)
+
+            poll()
+            parent.claim_hits.assert_not_called()
+            self.assertTrue(inbox.pending())
+            self.assertFalse(list(client.receipts()))
+            if outcome == "expired":
+                state = "HIT"
+                with patch("kvshadow.hints.time.monotonic", side_effect=[now, deadline]):
+                    poll()
+                self.assertEqual(inbox.stats["expired"], 1)
+            else:
+                state = outcome
+                poll()
+            if outcome == "HIT":
+                parent.claim_hits.assert_called_once()
+                parent.lookup.side_effect = None
+                parent.lookup.return_value = NS(name="HIT")
+                poll()
+                receipt, = client.receipts()
+                self.assertEqual(receipt[::2], [ticket, True])
+            else:
+                parent.claim_hits.assert_not_called()
+                self.assertFalse(list(client.receipts()))
+            self.assertFalse(inbox.pending())
+            parent.on_request_finished.assert_called_once()
+
     def test_manager_positions_and_drop(self):
         codec = NS(make_offload_key=lambda raw,g: (g,raw), get_offload_group_idx=lambda k:k[0],
                    get_offload_block_hash=lambda k:k[1])

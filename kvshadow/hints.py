@@ -207,17 +207,21 @@ class Inbox(Channel):
                 # On split-phase engines lookup discovers a secondary hit.
                 # Only claim secondary hits not already landing in primary.
                 pending = False
+                retry = False
                 need = []
                 for position, key in enumerate(keys):
                     state = parent.lookup(key, req).name
                     if state == "MISS":
                         self.stats["miss"] += 1
+                        self.miss_index = position
                         # The isolated negative probe must show that every
                         # preceding key hit, without retaining any key data.
                         self.hits_before_miss = None if pending else position
                         break
                     if state in ("HIT_PENDING", "RETRY"):
-                        if state == "HIT_PENDING":
+                        if state == "RETRY":
+                            retry = True
+                        else:
                             if job_result is None:
                                 self.waited = True
                             elif not parent.is_landing(key, req):
@@ -228,7 +232,13 @@ class Inbox(Channel):
                     elif state != "HIT":
                         raise ValueError("unknown native lookup state")
                 else:
-                    if need:
+                    # A slow secondary lookup may yet return MISS. Resolve
+                    # the whole slice before requesting any promotions.
+                    if need and time.monotonic() >= deadline:
+                        self.stats["expired"] += 1
+                    elif retry:
+                        return
+                    elif need:
                         result = parent.claim_hits(need, req, promote=True)
                         # A concurrent hit can cause a job pin, including on
                         # partial rejection. Always give it back via JobResult.
@@ -246,10 +256,12 @@ class Inbox(Channel):
                             raise ValueError("inconsistent native promotion receipt")
                         self.claimed.update(promoted)
                         self.waited = bool(self.claimed)
-                    if pending:
-                        # No pins. Recheck the full prefix in the same callback.
                         return
-                    ready = True
+                    elif pending:
+                        # Recheck the entire prefix on the next callback.
+                        return
+                    else:
+                        ready = True
         except Exception:
             self.stats["failed"] += 1
         self.active = None

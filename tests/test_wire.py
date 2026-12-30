@@ -389,6 +389,68 @@ class WireTests(unittest.TestCase):
         with patch("kvshadow.catalog.time.time", return_value=self.now//1000+91):
             self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys, 2048), 0)
 
+    def test_reverse_store_batches_require_live_contiguous_shards(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=2, tokens=16), dict(id=9, tokens=8)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        _, _, *batch, q, _, _ = events()
+        raw = json.dumps(dict(q, hashes=self.keys, input_tokens=16385)).encode()
+        for fault, blocks in ((None, 2048), ("drop", 1492), ("reparent", 1492),
+                              ("expired", 1024), ("clear", 1024), ("rank", 1024)):
+            with self.subTest(fault=fault), patch("time.time", return_value=10000) as clock:
+                ctl = Control(cfg)
+                self.addCleanup(ctl.close)
+
+                def emit(gid, hashes, parent="", ranks=batch, op="store"):
+                    for item in ranks:
+                        ctl.handle(dict(item, stamp_ms=int(clock.return_value*1000), op=op,
+                                        group=gid, layout_id=layout.signature,
+                                        hashes=hashes, parent=parent))
+
+                emit(9, self.keys[1536:], self.keys[1535])
+                emit(9, self.keys[1024:1536], self.keys[1023],
+                     batch[1:] if fault == "rank" else batch)
+                if fault == "expired":
+                    clock.return_value += 90
+                if fault in ("drop", "clear", "reparent"):
+                    emit(9, self.keys[1493:1494], "f"*64, batch[3:4],
+                         "store" if fault == "reparent" else fault)
+                emit(2, self.keys[1025::2], self.keys[1023])
+                emit(2, self.keys[1:1024:2])
+                emit(9, self.keys[:512])
+                emit(9, self.keys[512:1024], self.keys[511])
+                vector = decode(raw, ctl.syntax)["hashes"]
+                self.assertEqual(ctl.match("west", "STORAGE", self.scope, vector, vector.count),
+                                 blocks*8)
+                if not fault:
+                    self.assertEqual(vector.count, 2048)
+                    self.assertEqual(sorted(n for _, n in vector.sequence.verified.values()), [1024, 2048])
+                    self.assertFalse(ctl.index.tails)
+                    emit(9, ["e"*64, "b"*64])
+                    with patch.object(ctl.index, "apply", side_effect=AssertionError("rescanned")):
+                        self.assertEqual(ctl.match("west", "STORAGE", self.scope, vector, 2048), 16384)
+                    emit(9, self.keys[1599:1600], ranks=batch[2:3], op="drop")
+                    self.assertEqual(ctl.match("west", "STORAGE", self.scope, vector, 2048), 1598*8)
+                ctl.reset(0)
+                self.assertFalse(ctl.index.tails)
+
+    def test_reorder_memory_bound_and_namespace_isolation(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        _, _, *batch, _, _, _ = events()
+        for i in range(1030):
+            ctl.handle(dict(batch[0], backend="east", storage_generation=cfg["generation"],
+                            parent=self.keys[i], hashes=[self.keys[i+1]], stamp_ms=int(time.time()*1000)))
+        self.assertEqual(len(ctl.index.tails), 1024)
+        for item in batch:
+            ctl.handle(dict(item, hashes=self.keys[:12], stamp_ms=int(time.time()*1000)))
+        self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), 12*16)
+        self.assertEqual(ctl.syntax[self.scope].hashes, self.keys[:12])
+        ctl.close()
+        self.assertFalse(ctl.index.tails)
+
     def test_competing_tier_keeps_longer_live_vector_until_another_run_is_proven(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         cfg["block_tokens"] = 8

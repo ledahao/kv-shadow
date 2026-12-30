@@ -105,24 +105,29 @@ class Forecast(Receipts):
         if "ticket" in event:
             self.validate_ticket(event["ticket"])
 
-    def accept(self, event, ids):
+    def accept(self, event, ids, *, can_commit=None):
         self.validate_event(event)
         scope, n = event["scope"], event["count"]
         if (not isinstance(ids, list) or n != len(ids)
                 or any(type(i) is not int or not 0 <= i < 2**31 for i in ids)):
             raise ValueError("invalid identity or token count")
-        now = time.monotonic()
-        while self.scopes and now - next(iter(self.scopes.values()))[0] >= 1800:
-            self.scopes.popitem(last=False)
-        prior = self.scopes.pop(scope, None)
         keys = list(chain("spark", self.revision, scope, ids, 16))
+        now = time.monotonic()
+        prior = self.scopes.get(scope)
         matched = 0
-        if prior:
-            self.stats["repeat_scope"] += 1
+        if prior and now - prior[0] < 1800:
             for old, new in zip(prior[1], keys[:(n-1)//16]):
                 if old != new:
                     break
                 matched += 16
+        # No updates until token validation, hashing and comparison are
+        # complete. The writer or its drain budget can be lost during CPU work.
+        if can_commit is not None and not can_commit():
+            return None
+        while self.scopes and now - next(iter(self.scopes.values()))[0] >= 1800:
+            self.scopes.popitem(last=False)
+        if self.scopes.pop(scope, None):
+            self.stats["repeat_scope"] += 1
         self.scopes[scope] = now, keys
         while len(self.scopes) > 128 or sum(len(v[1]) for v in self.scopes.values()) > 65536:
             self.scopes.popitem(last=False)
@@ -201,19 +206,8 @@ class Handler(socketserver.StreamRequestHandler):
                         srv.stopping = True
                         srv.failed = True
                         raise
-                    if not srv.can_accept():
-                        return
-                    # Draining can still accept old receipts after losing
-                    # the child. Do not create a new ticket from that pipe.
-                    if srv.drain_at is not None and srv.remaining() <= 0:
-                        # No feedback can be accepted after the deadline.
-                        srv.forecast.stats["skipped"] += 1
-                        srv.forecast.stats["late_during_drain"] += 1
-                    elif srv.drain_at is not None and srv.child is not None and srv.child.poll() is not None:
-                        srv.forecast.stats["skipped"] += 1
-                        srv.forecast.stats["tokenizer_lost_during_drain"] += 1
-                    else:
-                        srv.forecast.accept(event, ids)
+                    if srv.can_commit():
+                        srv.forecast.accept(event, ids, can_commit=srv.can_commit)
         except (ValueError, TypeError, KeyError, OSError, AttributeError, RecursionError, EOFError):
             srv.forecast.stats["skipped"] += 1
         try:
@@ -284,6 +278,21 @@ class Sink(LocalServer):
         self.forecast.expire()
         if len(self.forecast.pending) != before:
             self.save_summary()
+
+    def can_commit(self):
+        if not self.can_accept():
+            return False
+        if self.drain_at is None:
+            return True
+        # Old receipts can still arrive after the tokenizer exits.
+        if self.remaining() <= 0:
+            self.forecast.stats["late_during_drain"] += 1
+        elif self.child is not None and self.child.poll() is not None:
+            self.forecast.stats["tokenizer_lost_during_drain"] += 1
+        else:
+            return True
+        self.forecast.stats["skipped"] += 1
+        return False
 
     def draining(self, notify):
         if self.state == "running":

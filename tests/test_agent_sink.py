@@ -191,6 +191,41 @@ class Agent(unittest.TestCase):
                 self.assertEqual((summary["state"], summary["late_during_drain"], summary["skipped"]),
                                  ("drained", 1, 1))
 
+    def test_commit_rechecks_drain_and_owner_after_long_prefix_hashing(self):
+        from unittest.mock import patch
+        from kvshadow.blocks import chain
+        for lost in ("deadline", "listener"):
+            with self.subTest(lost=lost), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                with Writer(root) as owner, Sink(owner, None, "r", "m", drain_seconds=1) as sink:
+                    scope = "a"*64
+                    event = dict(scope=scope, model="m", count=33, request=dict(model="m"))
+                    sink.forecast.accept(event, list(range(33)))
+                    before = sink.forecast.scopes[scope]
+
+                    def interrupt(*args):
+                        yield from chain(*args)
+                        sink.drain_at = time.monotonic()
+                        if lost == "deadline":
+                            sink.drain_at -= 2
+                        else:
+                            Path(sink.server_address).unlink()
+
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(2)
+                        client.connect(sink.server_address)
+                        client.sendall(json.dumps(dict(event, ticket="x"*32)).encode()+b"\n")
+                        with patch("kvshadow.agent_sink.chain", side_effect=interrupt), \
+                                patch("kvshadow.agent_sink.tokenize", return_value=[7]*33):
+                            sink.handle_request()
+                    self.assertFalse(sink.forecast.pending)
+                    self.assertIs(sink.forecast.scopes[scope], before)
+                    self.assertEqual(sink.forecast.stats["verified"], 1)
+                    self.assertEqual(sink.forecast.stats["repeat_scope"], 0)
+                    self.assertEqual(sink.failed, lost == "listener")
+                    if lost == "deadline":
+                        self.assertEqual(sink.forecast.stats["late_during_drain"], 1)
+
     def test_ready_callback_losing_listener_stops_before_accept(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

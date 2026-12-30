@@ -124,6 +124,55 @@ class ControlIndex(Index):
     def __init__(self):
         super().__init__(None, limit=65536, ttl=90)
 
+    def reload(self):
+        super().reload()
+        self.tails = OrderedDict()
+
+    def join_batches(self, ns, row, now):
+        """Join out-of-order store batches without retaining a second vector.
+
+        Only endpoints are remembered. A hint is never a proof: follow the
+        current rows backwards, checking every shard, parent and timestamp.
+        Losing an endpoint only costs a normal lookup.
+        """
+        hashes, parent = row["hashes"], row["parent"]
+        last = hashes[-1]
+        info = self.runs.get(ns)
+        full = (1 << row["ranks"]) - 1
+        if not info or info[0][-1] != last:
+            if info and len(info[0]) == self.counts.get(ns):
+                return  # every row is already accounted for
+            if parent and (entry := self.rows.get((ns, last))) and entry[1] == full:
+                key = ns, parent
+                self.tails[key] = last, len(hashes), now
+                self.tails.move_to_end(key)
+                if len(self.tails) > 1024:
+                    self.tails.popitem(last=False)
+            return
+        run, low, high = info
+        if not high <= now < low + self.ttl:
+            return
+        while batch := self.tails.pop((ns, run[-1]), None):
+            key, size, stamp = batch
+            if len(run) + size > 16384 or not stamp <= now < stamp + self.ttl:
+                break
+            tail = []
+            oldest, newest = low, high
+            for _ in range(size):
+                current = self.rows.get((ns, key))
+                if (not current or current[1] != full
+                        or not current[4] <= now < current[3] + self.ttl):
+                    return
+                tail.append(self.canonical.get(key, key))
+                oldest, newest = min(oldest, current[3]), max(newest, current[4])
+                key = current[0]
+            if key != run[-1]:
+                break
+            run.extend(reversed(tail))
+            low, high = oldest, newest
+            self.runs[ns] = run, low, high
+            self.renewals.pop(ns, None)
+
 
 class Control:
     def __init__(self, config, dispatch=False, nexus_dir=None):
@@ -320,6 +369,8 @@ class Control:
                 self.touch_scope(self.projections, scope, now)
                 ns = self.index.namespace(row)
                 slots[name, event["medium"], group.id] = ns, group.tokens // self.size
+                if op == "store":
+                    self.index.join_batches(ns, row, now//1000)
             # Retain only the syntax of a verified dense input, never evidence
             # of residency. Every prediction still checks all native groups.
             if op == "store" and hashes and group.tokens == self.size:
@@ -342,19 +393,17 @@ class Control:
                       and len(prior.hashes)+len(hashes) <= 16384 and prior.seen.isdisjoint(unique)):
                     prior.extend(values)
                 elif prior:
-                    # A distinct branch can itself become the longest. Use
-                    # only an independently assembled, live run in THIS
-                    # namespace, not a speculative head or a cached suffix.
-                    run = self.index.runs.get(ns) if not group.window else None
-                    if (run and len(prior.hashes) < len(run[0]) <= 16384
-                            and run[0][-1] == values[-1] and run[0][0] != prior.hashes[0]
-                            and run[2] <= now//1000 < run[1]+self.index.ttl
-                            and len(set(run[0])) == len(run[0])):
-                        self.syntax[key] = Sequence(run[1]*1000)
-                        self.syntax[key].extend(run[0])
-                        self.touch_scope(self.syntax, key, now)
-                    else:
-                        prior.replay(event["parent"], values, now)
+                    prior.replay(event["parent"], values, now)
+                # The arriving batch may close a gap rather than be the
+                # tail. Only a complete, live run can replace the syntax.
+                prior = self.syntax.get(key)
+                run = self.index.runs.get(ns) if not group.window else None
+                if (run and (not prior or len(prior.hashes) < len(run[0])) and len(run[0]) <= 16384
+                        and run[2] <= now//1000 < run[1]+self.index.ttl
+                        and len(set(run[0])) == len(run[0])):
+                    self.syntax[key] = Sequence(run[1]*1000)
+                    self.syntax[key].extend(run[0])
+                    self.touch_scope(self.syntax, key, now)
             sequence = self.syntax.get(scope)
             if sequence:
                 if group.tokens == self.size and op == "store":

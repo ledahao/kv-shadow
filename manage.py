@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.19"
+VERSION = "1.3.20"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -939,6 +939,15 @@ def install(root, args):
     staged = identity(stage)
     sealed = None
     marker = None
+    compiling = None
+
+    def verify_build():
+        require(not stage.is_symlink() and not stage.is_mount() and identity(stage) == staged
+                and not any(os.path.lexists(stage / path) for path in (MARK, RECEIPTS, "cache"))
+                and identity(stage / "run") == run_id and not (stage / "run").is_symlink()
+                and not (stage / "run").is_mount() and not any((stage / "run").iterdir()),
+                "staging directory changed during compilation")
+        require(inventory(stage) == compiling, "staging files changed during compilation")
 
     def verify_stage():
         require(not stage.is_symlink() and not stage.is_mount() and identity(stage) == staged,
@@ -957,19 +966,41 @@ def install(root, args):
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copy(BASE / name, target)
             require(sha(target) == src[name], "source changed during installation")
-        if private:
-            runtime = args.bootstrap_runtime.resolve()
-            require(runtime == Path(sys.base_prefix).resolve() and runtime.name == "python",
-                    "untrusted runtime path")
-            shutil.copytree(runtime, stage / "python", symlinks=True)
-        else:
+        if not private:
             (stage / "interpreter").write_text(sys.executable + "\n")
         (stage / "run").mkdir()
         if c["kv_policy"] == "native_nvme_only":
             from kvshadow.hardware import MARKER
             (stage / "kvshadow" / MARKER.name).write_text(c["hardware"] + "\n")
-        native = build(stage, c["native"])
-        native.extend(build_scanner(stage, c["wire_scan"]))
+        native = []
+        if c["native"] != "off" or c["wire_scan"] != "off":
+            # Only compiler outputs explicitly reported by their build
+            # step may join the manifest. Keep the private runtime out of
+            # this small, temporary inventory.
+            run_id = identity(stage / "run")
+            compiling = inventory(stage)
+            for builder, mode, outputs in (
+                (build, c["native"], {"prefix": "kvshadow/prefix.so",
+                                      "reader": "kvshadow/nvme/reader.so"}),
+                (build_scanner, c["wire_scan"], {"wire_scan": "kvshadow/wire_scan.so"}),
+            ):
+                if mode == "off":
+                    continue
+                for name in builder(stage, mode):
+                    path = outputs[name]
+                    file = stage / path
+                    require(path not in compiling and file.is_file() and file.resolve() == file
+                            and file.stat().st_nlink == 1 and not file.is_mount(),
+                            "unexpected compiler output")
+                    compiling[path] = sha(file)
+                    native.append(name)
+                verify_build()
+            compiling = None
+        if private:
+            runtime = args.bootstrap_runtime.resolve()
+            require(runtime == Path(sys.base_prefix).resolve() and runtime.name == "python",
+                    "untrusted runtime path")
+            shutil.copytree(runtime, stage / "python", symlinks=True)
         if c["disk_mib"]:
             tier(stage, root, c)
         elif c["generation"]:
@@ -1024,6 +1055,8 @@ def install(root, args):
     finally:
         if (stage.is_dir() and not stage.is_symlink() and not stage.is_mount()
                 and identity(stage) == staged):
+            if compiling is not None:
+                verify_build()
             if sealed is not None:
                 verify_stage()
             shutil.rmtree(stage)
