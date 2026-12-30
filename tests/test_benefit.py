@@ -85,13 +85,16 @@ class Benefit(unittest.TestCase):
         for obj, field, value in ((row, "workload", "3"*64), (row, "generation", "4"*64),
                                   (row, "group", "5"*64), (row, "layout_id", "6"*64),
                                   (proof, "finish", "length"),
+                                  (proof, "wall_ms", row["wall_ms"] + 1),
+                                  (proof, "ttft_ms", row["ttft_ms"] + 1),
+                                  (proof, "decode_ms", row["decode_ms"] + 1),
                                   (proof, "output_digest", "6"*64), (proof, "output_tokens", 8.0)):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 obj[field] = value
                 report(case)
             del obj[field]
-        proof.update(finish=row["finish"], output_tokens=row["output_tokens"],
-                     output_digest=row["output_digest"])
+        proof.update({k: row[k] for k in ("finish", "output_tokens", "output_digest",
+                                          "wall_ms", "ttft_ms", "decode_ms")})
         self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
 
     def test_negative_feedback_requires_identity_window_and_engine(self):

@@ -15,6 +15,8 @@ CASES = {
     "empty_index_hex": ["--profile", "mixed10", "--new-scope", "--compact"],
     "expired_index": ["--profile", "mixed10", "--expired"],
     "expired_index_hex": ["--profile", "mixed10", "--expired", "--compact"],
+    **{f"renew_{mode}{suffix}": ["--profile", "mixed10", "--batch", "128", "--renew", mode, *opts]
+       for mode in ("all", "partial", "rolling") for suffix, opts in (("", []), ("_hex", ["--compact"]))},
     "fork_array": ["--profile", "mixed10", "--batch", "128", "--fork"],
     "fork_hex": ["--profile", "mixed10", "--batch", "128", "--fork", "--compact"],
     "fork_minified": ["--profile", "mixed10", "--batch", "128", "--fork", "--minify", "--scope-last"],
@@ -45,11 +47,15 @@ def measure(wire_scan=None):
             result = json.loads(out.stdout)
             fresh = result["fresh"]
             timing = fresh["with_json_ms"]
+            renew = options[options.index("--renew")+1] if "--renew" in options else None
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
                   and result["input_tokens"] == 131072 and timing["n"] == 100
                   and result["wire_scan"] == bool(wire_scan)
                   and result["new_scope"] == ("--new-scope" in options)
                   and result["expired"] == ("--expired" in options)
+                  and result["renew"] == renew
+                  and (not renew or (result["metadata_rows"] == 51190
+                       and result["matched_tokens"] == (0 if renew == "partial" else 131008)))
                   and (not result["expired"] or (result["metadata_rows"] > 0
                                                  and result["matched_tokens"] == 0))
                   and (not result["new_scope"] or result["metadata_rows"] == result["matched_tokens"] == 0)
@@ -58,7 +64,7 @@ def measure(wire_scan=None):
                        or fresh["native_scans"] == 100)
                   and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"],
-                             matched_tokens=result["matched_tokens"],
+                             matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,
                 python=platform.python_version(), os=platform.system(), machine=platform.machine(),

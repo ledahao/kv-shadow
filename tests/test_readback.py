@@ -17,9 +17,51 @@ from kvshadow.layout import Layout
 
 class ReadbackTests(unittest.TestCase):
     def test_no_gb10_cpu_fixtures(self):
+        from bench.source_readback import measure
+
         with patch.dict(os.environ, KV_SHADOW_HARDWARE="gb10"):
             with self.assertRaisesRegex(ValueError, "NVMe"):
                 verify()
+            with self.assertRaisesRegex(ValueError, "NVMe"):
+                measure(Path("unused"))
+
+    def test_source_check_rejects_different_tree_before_import(self):
+        from bench.source_readback import OFFLOAD, measure
+
+        with tempfile.TemporaryDirectory() as home:
+            root = Path(home)
+            (root / OFFLOAD).mkdir(parents=True)
+            (root / OFFLOAD / "base.py").write_text("raise RuntimeError('unexpected import')")
+            with patch("bench.source_readback.require_tier"), patch("bench.source_readback.run_check") as child:
+                with self.assertRaisesRegex(ValueError, "unexpected 109"):
+                    measure(root)
+                child.assert_not_called()
+
+    def test_109_source_result_is_not_an_engine_receipt(self):
+        from bench.source_readback import DIGEST, OFFLOAD, SUPPORT, UPSTREAM
+        from kvshadow.engine import validate
+
+        docs = Path(__file__).resolve().parents[1] / "docs/validation"
+        path = docs / "offload-source-109-1.3.16.json"
+        result = json.loads(path.read_bytes())
+        ref = native_reference(docs / "native-109.json", DIGEST)
+        self.assertEqual(result["schema"], "kv-shadow.offload-source.v1")
+        self.assertEqual(result["upstream"], UPSTREAM)
+        for field in ("source_sha256", "source_files"):
+            self.assertEqual(result[field], ref[field])
+        self.assertEqual(result["adapted_modules"], sorted(SUPPORT))
+        self.assertFalse(any(Path(k).is_relative_to(OFFLOAD) for k in SUPPORT))
+        self.assertEqual((result["api"], result["groups"], result["restored_bytes"]),
+                         ("claim", 5, 20480))
+        for key in ("byte_exact", "pending_to_ready", "miss_rejected", "initially_empty",
+                    "plugin_in_source_test"):
+            self.assertIs(result[key], True)
+        for key in ("target_image_tested", "gpu_inference", "nvme_measured", "pending_work"):
+            self.assertIs(result[key], False)
+        with self.assertRaises(ValueError):
+            native_reference(path, DIGEST)
+        with self.assertRaises(ValueError):
+            validate(result, DIGEST, "readback", False)
 
     def test_fingerprint_tracks_nested_engine_code(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -68,6 +68,83 @@ class Catalog(unittest.TestCase):
             self.assertNotIn(ns, idx.run_ids)
             self.assertEqual(hit(), 320*16)
 
+    def test_full_replay_renews_a_run_only_after_all_ranks(self):
+        idx = Index(None, ttl=90)
+        x = dict(request(8), hashes=[str(i) for i in range(640)])
+        ns = idx.namespace(x)
+        with patch("kvshadow.catalog.time.time", return_value=10000):
+            for rank in range(8):
+                idx.apply(dict(x, op="store", rank=rank))
+        with patch("kvshadow.catalog.time.time", return_value=10100):
+            for rank in (7, 0, 1, 6, 4, 3, 5):
+                idx.apply(dict(x, op="store", rank=rank))
+                self.assertEqual(idx.apply(x, validated_lookup=True), 0)
+            idx.apply(dict(x, op="store", rank=2, hashes=x["hashes"][:128]))
+            self.assertEqual(idx.apply(x, validated_lookup=True), 128*16)
+            idx.apply(dict(x, op="store", rank=2, hashes=x["hashes"][128:], parent="127"))
+            idx.recent.clear()
+            self.assertEqual(idx.apply(x, validated_lookup=True), 640*16)
+            self.assertEqual(idx.runs[ns], (x["hashes"], 10100, 10100))
+
+    def test_refresh_before_expiry_renews_only_complete_chains(self):
+        idx = Index(None, ttl=90)
+        x = dict(request(2), hashes=["a", "b", "c"])
+        ns = idx.namespace(x)
+        with patch("kvshadow.catalog.time.time", return_value=10000):
+            for rank in range(2):
+                idx.apply(dict(x, op="store", rank=rank))
+        with patch("kvshadow.catalog.time.time", return_value=10060):
+            idx.apply(dict(x, op="store", rank=1))
+            self.assertEqual(idx.runs[ns][1], 10000)
+            idx.apply(dict(x, op="store", hashes=["a", "b"]))
+            self.assertEqual(idx.runs[ns][1], 10000)
+        with patch("kvshadow.catalog.time.time", return_value=10090):
+            self.assertEqual(idx.apply(x, validated_lookup=True), 32)
+        with patch("kvshadow.catalog.time.time", return_value=10065):
+            idx.apply(dict(x, op="store", parent="b", hashes=["c"]))
+            self.assertEqual(idx.runs[ns][1:], (10060, 10065))
+        with patch("kvshadow.catalog.time.time", return_value=10149):
+            self.assertEqual(idx.apply(x, validated_lookup=True), 48)
+        with patch("kvshadow.catalog.time.time", return_value=10150):
+            self.assertEqual(idx.apply(x, validated_lookup=True), 0)
+
+    def test_interleaved_refresh_or_drop_cannot_promote_old_bounds(self):
+        idx = Index(None, ttl=90)
+        x = dict(request(1), hashes=["a", "b", "c", "d"])
+        ns = idx.namespace(x)
+        with patch("kvshadow.catalog.time.time", return_value=10000):
+            idx.apply(dict(x, op="store"))
+        with patch("kvshadow.catalog.time.time", return_value=10060):
+            idx.apply(dict(x, op="store", hashes=["a", "b"]))
+            self.assertIn(ns, idx.renewals)
+            idx.apply(dict(x, op="store", hashes=["d"], parent="c"))
+            self.assertNotIn(ns, idx.renewals)
+            idx.apply(dict(x, op="store", hashes=["a", "b"]))
+            idx.apply(dict(x, op="drop", hashes=["d"]))
+            self.assertNotIn(ns, idx.renewals)
+            self.assertEqual(idx.runs[ns][1], 10000)
+        with patch("kvshadow.catalog.time.time", return_value=10090):
+            self.assertEqual(idx.apply(x, validated_lookup=True), 32)
+
+    def test_future_rank_must_not_confirm_full_or_window_hit(self):
+        for db in (None, ":memory:"):
+            idx = Index(db, ttl=90)
+            if idx.db:
+                self.addCleanup(idx.db.close)
+            x = dict(request(2), hashes=["a", "b"])
+            with patch("kvshadow.catalog.time.time", return_value=10000):
+                idx.apply(dict(x, rank=0, op="store"))
+            with patch("kvshadow.catalog.time.time", return_value=10010):
+                idx.apply(dict(x, rank=1, op="store"))
+            if idx.db:
+                idx.reload()
+            with patch("kvshadow.catalog.time.time", return_value=10005):
+                for window in (None, 1):
+                    with self.subTest(db=db, window=window):
+                        self.assertEqual(idx.apply(dict(x, window=window), validated_lookup=True), 0)
+            with patch("kvshadow.catalog.time.time", return_value=10010):
+                self.assertEqual(idx.apply(x, validated_lookup=True), 32)
+
     def test_clock_rollback_during_rank_refresh_does_not_keep_expired_row(self):
         idx = Index(None, ttl=90)
         x = dict(request(1), hashes=["a", "b", "c"])

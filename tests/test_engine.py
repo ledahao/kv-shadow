@@ -195,7 +195,7 @@ class OffloadingSpecFactory:
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
                       "SHARED_PROCESS", "WRONG_ROOT", "LINKED_FILE", "HARDLINK", "SHORT_FILE",
-                      "VERSION_DRIFT"):
+                      "VERSION_DRIFT", "STALE_BYTES", "REWRITE"):
             with self.subTest(fault=fault), patch.dict(self.env, {"KV_TEST_"+fault: "1"}):
                 self.cli(*args, expected, fail=True)
         self.assertCountEqual(list(self.prefix.iterdir()), before)
@@ -356,6 +356,7 @@ class Manager(ParentManager):
 
     def __init__(self, spec):
         self.spec = spec
+        assert spec.config.extra_config["secondary_tiers"][0]["access_mode"] == "read"
         if os.getenv("KV_TEST_VERSION_DRIFT"):
             import vllm
             vllm.__version__ = "0.0.other"
@@ -402,6 +403,10 @@ class Manager(ParentManager):
         if os.getenv("KV_TEST_MUTATE_WORLD"): self.spec.config.parallel.world_size = 1
         if self.landing:
             data = self.spec.ram if os.getenv("KV_TEST_RAM_ONLY") else self.spec.file.read_bytes()
+            if os.getenv("KV_TEST_STALE_BYTES"):
+                import hashlib
+                data = b"".join(hashlib.shake_256(f"kv-shadow/group/{i}".encode()).digest(4096)
+                                for i in range(5))
             if os.getenv("KV_TEST_CORRUPT"): data = data[::-1]
             if os.getenv("KV_TEST_NEGATIVE_SLOT"): data += bytes(4096)
             self.view = memoryview(data)
@@ -409,6 +414,7 @@ class Manager(ParentManager):
     def has_pending_work(self): return self.hook.has_pending_work()
     def shutdown(self):
         self.hook.shutdown()
+        if os.getenv("KV_TEST_REWRITE"): self.spec.file.unlink()
         if os.getenv("KV_TEST_READER_DRIFT"): self.spec.config.parallel.data_parallel_index = 1
 """,
 }

@@ -230,7 +230,7 @@ def verify(expected=None, *, source=None, reference=None):
                      "readback", reference=reference)
 
 
-def phase(expected, *, scratch, source, write):
+def phase(expected, *, scratch, source, write, fixture_id):
     """Run one side in a fresh target interpreter. Share only the file tier."""
     require_tier()
     import vllm
@@ -250,6 +250,8 @@ def phase(expected, *, scratch, source, write):
     options = dict(backend="fs", agent_dir=str(agent), generation="a"*64,
                    cache_root=str(directory/"cache"), cpu_mib=4)
     extra = connector(options)["kv_connector_extra_config"]
+    if not write:
+        extra["secondary_tiers"][0]["access_mode"] = "read"
     groups = tuple(c.OffloadingGroupConfig(tokens_per_block=256, layer_names=(f"layer.{i}",),
                                            group_id=i, sliding_window_size_in_chunks=2 if i == 0 else None)
                    for i in range(5))
@@ -265,11 +267,13 @@ def phase(expected, *, scratch, source, write):
     width = spec.kv_bytes_per_chunk
     # One prefix at the same token boundary must produce independent KV
     # keys across groups. Distinct input hashes would hide a lost group ID.
-    prefix = hashlib.sha256(b"kv-shadow/shared-prefix").hexdigest()
+    # Both processes share a fresh fixture ID. Bytes or keys cached from
+    # any previous probe cannot stand in for this round's file-tier load.
+    prefix = hashlib.sha256(f"kv-shadow/shared-prefix/{fixture_id}".encode()).hexdigest()
     chunks = [[i, prefix] for i in range(len(groups))]
     keys = [base.make_offload_key(bytes.fromhex(h), gid) for gid, h in chunks]
     check(len(set(keys)) == len(groups), "aliased offload group keys")
-    payload = [hashlib.shake_256(f"kv-shadow/group/{i}".encode()).digest(width)
+    payload = [hashlib.shake_256(f"kv-shadow/group/{fixture_id}/{i}".encode()).digest(width)
                for i in range(len(groups))]
     if write:
         seed(spec, extra["secondary_tiers"][0], keys, payload)

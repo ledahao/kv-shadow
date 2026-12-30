@@ -28,6 +28,8 @@ def main():
     parser.add_argument("--new-scope", action="store_true", help="unseen scope on every request")
     parser.add_argument("--expired", action="store_true",
                         help="retain metadata but age every store past its 90 second lifetime")
+    parser.add_argument("--renew", choices=("all", "partial", "rolling"),
+                        help="replay all ranks or just seven, after or before mixed10 store expiry")
     parser.add_argument("--gate-ms", type=float, help="fail unless fresh P95 including JSON is below this")
     branch = parser.add_mutually_exclusive_group()
     branch.add_argument("--fork", action="store_true", help="replace a 4K suffix each time")
@@ -52,9 +54,11 @@ def main():
     profile = args.profile
     if args.new_scope and (args.drop or args.refresh or args.fork or args.suffix_tokens is not None):
         parser.error("--new-scope requires an empty index")
-    if args.expired and (args.new_scope or args.drop or args.refresh or args.fork
+    if args.renew and args.expired:
+        parser.error("--renew cannot be combined with --expired")
+    if (args.expired or args.renew) and (args.new_scope or args.drop or args.refresh or args.fork
                          or args.suffix_tokens is not None or profile != "mixed10"):
-        parser.error("--expired requires an unmodified mixed10 index")
+        parser.error("expiry tests require an unmodified mixed10 index")
     if (args.drop or args.refresh) and profile != "mixed10":
         parser.error("--drop and --refresh require --profile mixed10")
     config = json.loads(Path("examples/control.json.in").read_text())
@@ -89,8 +93,9 @@ def main():
             event = dict(record, stamp_ms=int(time.time()*1000), **fields,
                          parent=hashes[i-1] if i else "", hashes=hashes[i:i+args.batch])
             control.handle(json.loads(json.dumps(event)))
-    def populate():
-        for record in (() if args.new_scope else batch):
+
+    def populate(records):
+        for record in records:
             if layout:
                 for group in layout.groups:
                     stride = group.tokens // unit
@@ -100,18 +105,24 @@ def main():
     try:
         if args.new_scope:
             split = expected = 0
-        if args.expired:
+        if args.expired or args.renew:
             from unittest.mock import patch
             # Shift ingestion only, including each rank's stored time. No
             # simulated clock or synthetic TTL inside the timed decision.
             old_clock = time.time
             with patch("time.time", new=lambda: old_clock() - 100):
-                populate()
+                populate(batch)
             if not control.index.rows or not control.syntax:
                 raise RuntimeError("missing expired fixture")
-            expected = 0
+            if args.renew == "rolling":
+                with patch("time.time", new=lambda: old_clock() - 30):
+                    populate(batch)
+            elif args.renew:
+                populate(batch if args.renew == "all" else batch[:-1])
+            if args.renew not in ("all", "rolling"):
+                expected = 0
         else:
-            populate()
+            populate(() if args.new_scope else batch)
         if args.refresh:
             for group in layout.groups:
                 if args.refresh != "all" and group.id != (9 if args.refresh == "dense" else 4):
@@ -187,7 +198,7 @@ def main():
                               compact=args.compact,
                               minify=args.minify, json_style=args.json_style, scope_last=args.scope_last,
                               reference=args.reference, input_tokens=131072, new_scope=args.new_scope,
-                              expired=args.expired,
+                              expired=args.expired, renew=args.renew,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

@@ -923,6 +923,29 @@ else:
             self.assertTrue(all(link.is_symlink() for link, _ in manage.timer_paths(self.root)))
             self.assertEqual(manage.metadata(self.root), record)
 
+    def test_timer_shutdown_keeps_replaced_output_receipts(self):
+        import manage
+
+        args = manage.parser().parse_args(["install", "--log", str(LOG), "--systemd", "--native", "off"])
+        receipt = self.root / manage.RECEIPTS
+
+        def swap(*cmd):
+            if cmd[0] == "stop":
+                new = self.home / "new"
+                new.write_bytes(receipt.read_bytes())
+                new.replace(receipt)
+
+        with (patch.object(Path, "home", return_value=self.home), patch.object(manage, "check_timer"),
+              patch.object(manage, "ctl") as ctl):
+            manage.install(self.root, args)
+            record = manage.metadata(self.root)
+            original = receipt.read_bytes()
+            ctl.side_effect = swap
+            with self.assertRaisesRegex(ValueError, "installation changed"):
+                manage.uninstall(self.root, record, False)
+            self.assertEqual(receipt.read_bytes(), original)
+            self.assertTrue(all(link.is_symlink() for link, _ in manage.timer_paths(self.root)))
+
     def test_timer_reload_preserves_replaced_installation_marker(self):
         import manage
 

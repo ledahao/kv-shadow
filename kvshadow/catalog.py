@@ -34,6 +34,7 @@ class Index:
         self.recent = OrderedDict()
         self.runs = {}
         self.run_ids = {}
+        self.renewals = {}
         self.canonical = {}
         self.counts = {}
         self.payload = 0
@@ -43,7 +44,8 @@ class Index:
         for ns, h, p, b, t in self.db.execute("select * from logical order by rowid"):
             self.payload += len(t)
             mask = int.from_bytes(b, "little")
-            self.rows[ns, h] = (p, mask, t, min(v for (v,) in struct.iter_unpack("<I", t)))
+            times = struct.unpack(f"<{len(t)//4}I", t)
+            self.rows[ns, h] = (p, mask, t, min(times), max(times))
             self.counts[ns] = self.counts.get(ns, 0) + 1
 
     @staticmethod
@@ -71,7 +73,7 @@ class Index:
             first = max(0, stop - window)
             for idx in range(stop - 1, first - 1, -1):
                 row = rows.get((ns, hashes[(idx + 1)*step - 1]))
-                if (not row or row[1] != full or not 0 <= now - row[3] < self.ttl
+                if (not row or row[1] != full or not row[4] <= now < row[3] + self.ttl
                         or (not idx and row[0])
                         or (idx > first and row[0] != hashes[idx*step - 1])):
                     stop = idx
@@ -79,6 +81,30 @@ class Index:
             else:
                 return stop
         return 0
+
+    def forget_run(self, ns):
+        self.runs.pop(ns, None)
+        self.run_ids.pop(ns, None)
+        self.renewals.pop(ns, None)
+
+    def refresh_run(self, ns, h, oldest, newest):
+        """Replace conservative bounds only after an exact ordered replay.
+
+        One cursor per active run, with no second copy of the hashes. Any
+        intervening write outside the replay keeps the conservative bounds.
+        """
+        run, low, high = self.runs[ns]
+        pos, start, end = self.renewals.pop(ns, (0, oldest, newest))
+        if h == run[0]:
+            pos, start, end = 0, oldest, newest
+        if h == run[pos]:
+            start, end = min(start, oldest), max(end, newest)
+            pos += 1
+            if pos == len(run):
+                self.runs[ns] = run, start, end
+                return
+            self.renewals[ns] = pos, start, end
+        self.runs[ns] = run, min(low, oldest), max(high, newest)
 
     def truncate_run(self, ns, removed):
         """Keep the complete prefix before the first explicitly removed key."""
@@ -96,11 +122,12 @@ class Index:
                 return
         if cut:
             del run[cut:]
+            self.renewals.pop(ns, None)
             # Older time bounds may make the proof expire early, never late.
             # A new identity invalidates all previously attested lengths.
             self.run_ids[ns] = object()
         else:
-            del self.runs[ns], self.run_ids[ns]
+            self.forget_run(ns)
 
     def extend_run(self, ns, hashes, step):
         """Rejoin an existing suffix once the missing shard has been stored.
@@ -117,12 +144,12 @@ class Index:
             h = hashes[i]
             row = self.rows.get((ns, h))
             if (not row or row[0] != parent or row[1] != full
-                    or not 0 <= now - row[3] < self.ttl):
+                    or not row[4] <= now < row[3] + self.ttl):
                 break
             run.append(h)
             parent = h
             oldest = min(oldest, row[3])
-            newest = max(newest, now)
+            newest = max(newest, row[4])
         self.runs[ns] = run, oldest, newest
         return len(run)
 
@@ -201,15 +228,16 @@ class Index:
                         parent = run[pos-1]
             for h in (hashes[hit // n:] if hit else hashes):
                 row = rows.get((ns, h))
-                if not row or row[0] != parent or row[1] != full or not 0 <= now - row[3] < self.ttl:
+                if (not row or row[0] != parent or row[1] != full
+                        or not row[4] <= now < row[3] + self.ttl):
                     break
                 hit += n
                 parent = h
                 if validated_lookup:
                     if row[3] < oldest:
                         oldest = row[3]
-                    if row[3] > newest:
-                        newest = row[3]
+                    if row[4] > newest:
+                        newest = row[4]
             if validated_lookup and not x.get("parent") and hit and len(hashes) <= 8192:
                 self.recent[ns] = (hashes[:hit // n], oldest, newest)
                 self.recent.move_to_end(ns)
@@ -225,20 +253,18 @@ class Index:
                 self.truncate_run(ns, hashes)
             elif op == "clear":
                 # Every complete row in this namespace loses one rank.
-                self.runs.pop(ns, None)
-                self.run_ids.pop(ns, None)
+                self.forget_run(ns)
             with db if db is not None else nullcontext():
                 for h in hashes:
                     key = (ns, h)
-                    prev, mask, stamps, _ = rows.get(key, ("", 0, b"", 0))
+                    prev, mask, stamps, _, _ = rows.get(key, ("", 0, b"", 0, 0))
                     # Repeated storage acknowledgements can update a rank's
                     # timestamp without changing chain membership. A new
                     # parent, however, invalidates the entire existing proof.
                     refresh = op == "store" and mask == full and prev == parent
                     if db is None and op == "store" and mask == full and not refresh:
                         self.reparents += 1
-                        self.runs.pop(ns, None)
-                        self.run_ids.pop(ns, None)
+                        self.forget_run(ns)
                     if op == "store":
                         if prev != parent:
                             mask, stamps = 0, b""
@@ -258,13 +284,14 @@ class Index:
                         self.payload -= len(old[2])
                         self.counts[ns] -= 1
                     if mask:
-                        oldest = (
-                            min(t for (t,) in struct.iter_unpack("<I", times))
-                            if mask == full
-                            else 0
-                        )
+                        oldest = newest = 0
+                        if mask == full:
+                            observed = struct.unpack(f"<{ranks}I", times)
+                            oldest, newest = min(observed), max(observed)
+                            if newest == now:
+                                newest = now  # share one timestamp per batch
                         self.payload += len(times)
-                        rows[key] = (prev, mask, bytes(times), oldest)
+                        rows[key] = (prev, mask, bytes(times), oldest, newest)
                         self.counts[ns] = self.counts.get(ns, 0) + 1
                         if db is None and mask == full:
                             # Identical hashes may share an immutable string.
@@ -273,18 +300,23 @@ class Index:
                                 self.canonical.clear()
                             h = self.canonical.setdefault(h, h)
                             info = self.runs.get(ns)
-                            if refresh and info:
-                                # Keep conservative bounds even on clock
-                                # rollback. One fresh rank cannot renew peers.
-                                run, low, high = info
-                                self.runs[ns] = run, min(low, oldest), max(high, now)
-                            elif not prev:
-                                self.runs[ns] = [h], oldest, now
-                                self.run_ids[ns] = object()
+                            # A complete replay can revive an expired chain.
+                            # Never inherit its old bounds, or grant one
+                            # refreshed rank the right to renew its peers.
+                            if info and not info[2] <= now < info[1] + self.ttl:
+                                self.forget_run(ns)
+                                info = None
+                            if not newest <= now < oldest + self.ttl:
+                                self.forget_run(ns)
                             elif info and info[0][-1] == prev:
                                 run, low, high = info
                                 run.append(h)
-                                self.runs[ns] = run, min(low, oldest), max(high, now)
+                                self.runs[ns] = run, min(low, oldest), max(high, newest)
+                            elif refresh and info:
+                                self.refresh_run(ns, h, oldest, newest)
+                            elif not prev:
+                                self.runs[ns] = [h], oldest, newest
+                                self.run_ids[ns] = object()
                     elif not self.counts[ns]:
                         del self.counts[ns]
                     if db is not None:
@@ -293,8 +325,7 @@ class Index:
                         expired, item = rows.popitem(last=False)
                         self.evictions += 1
                         self.recent.pop(expired[0], None)
-                        self.runs.pop(expired[0], None)
-                        self.run_ids.pop(expired[0], None)
+                        self.forget_run(expired[0])
                         self.counts[expired[0]] -= 1
                         if not self.counts[expired[0]]:
                             del self.counts[expired[0]]
@@ -313,7 +344,7 @@ class Index:
                         (*key, p, m.to_bytes((ranks + 7) // 8, "little"), ts)
                         for key in dirty
                         if key in rows
-                        for p, m, ts, _ in [rows[key]]
+                        for p, m, ts, _, _ in [rows[key]]
                     ),
                 )
         except Exception:

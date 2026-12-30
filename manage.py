@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.15"
+VERSION = "1.3.16"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -650,14 +650,18 @@ def enable(root, created):
         raise
 
 
-def disable(root, d):
+def lifecycle_stamp(root, d):
+    return file_stamp(root / MARK), (file_stamp(root / RECEIPTS) if d.get("tracks_outputs") else None)
+
+
+def disable(root, d, original):
     check_timer(root, True)
     paths = timer_paths(root)
     owned = {link: unit_stamp(link, target) for link, target in paths}
-    mark = file_stamp(root / MARK)
+    require(lifecycle_stamp(root, d) == original, "installation changed before timer shutdown")
     ctl("stop", paths[1][0].name, paths[0][0].name)
     check_timer(root, True)
-    require(metadata(root) == d and file_stamp(root / MARK) == mark,
+    require(metadata(root) == d and lifecycle_stamp(root, d) == original,
             "installation changed during timer shutdown")
     validate(root, d)
     allowed = [paths[2][0].parent, paths[0][0].parent,
@@ -1004,7 +1008,7 @@ def uninstall(root, d, dry):
     with contextlib.ExitStack() as stack:
         stack.enter_context(instance_lock(root, fcntl.LOCK_EX))
         require(identity(root) == d["identity"], "installation replaced")
-        mark = file_stamp(root / MARK)
+        original = lifecycle_stamp(root, d)
         require(metadata(root) == d, "installation changed before uninstall")
         if d["config"]["disk_mib"]:
             fd = stack.enter_context((root / "cache/arena").open("rb"))
@@ -1019,9 +1023,9 @@ def uninstall(root, d, dry):
         if dry:
             return dict(plan="uninstall", changed=False, **status(root, d))
         if attached:
-            disable(root, d)
+            disable(root, d, original)
         validate(root, d)
-        require(metadata(root) == d and file_stamp(root / MARK) == mark,
+        require(metadata(root) == d and lifecycle_stamp(root, d) == original,
                 "installation changed during uninstall")
         # Never traverse or delete any directory recorded in input flags or KV config.
         # The directory inode, owner, inventory, mounts and mutable file types were checked.

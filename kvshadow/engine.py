@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -97,7 +98,7 @@ def child(folder, source, expected, backend, fd):
         from .readback import phase
 
         result = phase(expected, scratch=Path(os.environ["TMPDIR"]), source=source,
-                       write=backend == "seed")
+                       write=backend == "seed", fixture_id=os.environ["KV_SHADOW_FIXTURE_ID"])
     else:
         info = imported_tree(source)
         if expected and expected != info["source_sha256"]:
@@ -182,20 +183,26 @@ def scratch():
 
 
 def check_files(tmp):
-    """Require regular files under the exact, private generation directory."""
+    """Track the small private fixture across reader startup and shutdown."""
     root = Path(tmp).resolve() / "fixture" / "cache" / ("a"*64)
     if root.resolve(strict=True) != root:
         raise ValueError("redirected file tier")
     total = 0
+    manifest = {}
     for path in root.rglob("*"):
         st = path.lstat()
         if stat.S_ISDIR(st.st_mode):
             continue
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise ValueError("unexpected cache file")
+        if len(manifest) >= 4096:
+            raise ValueError("unexpected file count")
+        manifest[path.relative_to(root)] = (st.st_dev, st.st_ino, st.st_size,
+                                            st.st_mtime_ns, st.st_ctime_ns)
         total += st.st_size
     if total < 20480:
         raise ValueError("missing file-tier data")
+    return manifest
 
 
 def run_check(folder, interpreter, source, expected, backend, hints=False, *, reference=None):
@@ -251,15 +258,20 @@ child(folder, source, expected, backend, int(fd))
             if staging:
                 tmp, check = staging
                 env["TMPDIR"] = tmp
+                env["KV_SHADOW_FIXTURE_ID"] = secrets.token_hex(16)
                 written = invoke("seed")
                 check()
                 if target and any(written[k] != v for k, v in target.items()):
                     raise ValueError("writer differs from reference")
-                check_files(tmp)
+                manifest = check_files(tmp)
             result = invoke(backend)
-            if staging and any(written[k] != result[k] for k in
-                               ("version", "python", "source_files", "source_sha256")):
-                raise ValueError("writer and reader differ")
+            if staging:
+                check()
+                if manifest != check_files(tmp):
+                    raise ValueError("file tier changed during native readback")
+                if any(written[k] != result[k] for k in
+                       ("version", "python", "source_files", "source_sha256")):
+                    raise ValueError("writer and reader differ")
             return result
     except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):
         raise ValueError("vLLM check failed, verify dependencies, offload source and API") from None

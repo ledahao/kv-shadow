@@ -312,18 +312,21 @@ class Control:
                 prior = self.syntax.get(key)
                 if not event.get("parent"):
                     # A repaired head may be just one shard of the first
-                    # chunk. Keep the longer, exact syntax without refreshing
-                    # its lifetime. Residency is re-attested below.
+                    # chunk. Renew the longer syntax only on full replay.
                     if not (prior and prior.fresh(now) and len(values) < len(prior.hashes)
                             and values == prior.hashes[:len(values)]):
                         self.syntax[key] = Sequence(now)
                         self.syntax[key].extend(values)
+                    else:
+                        prior.replay("", values, now)
                     self.syntax.move_to_end(key)
                     if len(self.syntax) > 4:
                         self.syntax.popitem(last=False)
                 elif (prior and prior.hashes[-1] == event["parent"]
                       and len(prior.hashes)+len(hashes) <= 16384 and prior.seen.isdisjoint(unique)):
                     prior.extend(values)
+                elif prior:
+                    prior.replay(event["parent"], values, now)
             sequence = self.syntax.get(scope)
             if layout and sequence:
                 if group.tokens == self.size and op == "store":
@@ -375,7 +378,7 @@ class Control:
                         ranks = 1 if src.get("evidence") == "engine_group" else src["ranks"]
                         if (not row or row[1] != (1 << ranks) - 1
                                 or row[0] != (keys[n*step-1] if n else "")
-                                or not 0 <= now - row[3] < self.index.ttl):
+                                or not row[4] <= now < row[3] + self.index.ttl):
                             return n*group.tokens
                     elif ns not in self.index.counts:
                         return 0
@@ -394,7 +397,7 @@ class Control:
             # A fresh lookup of the root also sees subsequent rank repairs.
             root = self.index.rows.get((ns, keys[step-1]))
             if (not root or root[0] or root[1] != (1 << record["ranks"]) - 1
-                    or not 0 <= now - root[3] < self.index.ttl):
+                    or not root[4] <= now < root[3] + self.index.ttl):
                 return 0
             index = (step, boundary)
             if index not in segments:
@@ -485,15 +488,24 @@ class Control:
             overlap = min(wait, read_ms * warm / (hit - offset))
             plan = choose(total, hit, queue, rate, wait_ms=overlap, read_ms=read_ms,
                           install_ms=install_ms, probability=probability,
+                          min_gain_ms=self.cost_gate,
                           overhead_ms=src["overhead_ms"], miss_penalty_ms=src["miss_penalty_ms"])
             # Compare against the best usable on-demand path, not just cold prefill.
             expected = plan["selected_cost_ms"]
             if plan["action"] == "prefetch" and best["estimated_ttft_ms"] - expected > self.cost_gate:
-                best.update(action="prefetch", medium=medium, estimated_ttft_ms=expected,
+                best = dict(best, action="prefetch", medium=medium, estimated_ttft_ms=expected,
                             predicted_gain_ms=cold - expected, matched_tokens=hit,
-                            warm_tokens=warm, warm_offset=offset, _hint=hint)
+                            warm_tokens=warm, warm_offset=offset, _hint=hint, _demand=best)
         check(0 < best["estimated_ttft_ms"] <= 600000)
         return best
+
+    def select(self, choices, base):
+        first = choices[base]
+        score = first["estimated_ttft_ms"]
+        threshold = min(score - max(self.cost_gate, 5), score * .95)
+        eligible = (c for c in choices.values() if c["matched_tokens"]
+                    and c["estimated_ttft_ms"] <= threshold)
+        return min(eligible, key=lambda c: c["estimated_ttft_ms"], default=first)
 
     def decide(self, event, now):
         started = time.monotonic()
@@ -525,11 +537,17 @@ class Control:
             del self.published[key]
         if base not in choices:
             return dict(action="fallback", reason="base_unavailable", submitted=False)
-        first = choices[base]
-        score = first["estimated_ttft_ms"]
-        eligible = [c for c in choices.values() if c["matched_tokens"]
-                    and c["estimated_ttft_ms"] <= min(score - max(self.cost_gate, 5), score * .95)]
-        best = min(eligible, key=lambda c: c["estimated_ttft_ms"], default=first)
+        best = self.select(choices, base)
+        if best["action"] == "prefetch":
+            # Reapply the same routing rules with all hints disabled. A
+            # cheap device hit elsewhere may erase the local I/O benefit.
+            demand = self.select({k: c.get("_demand", c) for k, c in choices.items()}, base)
+            gain = demand["estimated_ttft_ms"] - best["estimated_ttft_ms"]
+            if gain <= self.cost_gate:
+                best = demand
+            else:
+                best.pop("_demand")
+                best["prefetch_gain_ms"] = gain
         name, src = best["backend"], self.sources[best["backend"]]
         hint = best.pop("_hint", None)
         stamp = min(event["stamp_ms"], *(c["stamp_ms"] for c in choices.values()))

@@ -286,6 +286,20 @@ class WireTests(unittest.TestCase):
         write(self.keys[1:13:2])
         self.assertEqual(ctl.match("west", "STORAGE", self.scope, self.keys), 96)
 
+    def test_partial_refresh_cannot_extend_syntax_lifetime(self):
+        earlier = self.seq.stamp
+        now = earlier + 60000
+        for parent, tail in (("f"*64, self.keys[128:]),
+                             (self.keys[127], self.keys[128:-1]+["e"*64]),
+                             (self.keys[255], self.keys[256:])):
+            self.seq.replay("", self.keys[:128], now)
+            self.seq.replay(parent, tail, now)
+            self.assertEqual(self.seq.stamp, earlier)
+        self.seq.replay("", self.keys[:128], now)
+        self.seq.replay(self.keys[127], self.keys[128:], now+200)
+        self.assertEqual(self.seq.stamp, now)
+        self.assertFalse(self.seq.fresh(now+90000))
+
     def test_repair_checks_each_shard_parent_and_timestamp(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         cfg["block_tokens"] = 8

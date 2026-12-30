@@ -49,6 +49,23 @@ class Sequence:
     array: bytearray = field(default_factory=bytearray)
     dense: bytearray = field(default_factory=bytearray)
     verified: dict = field(default_factory=dict)
+    replayed: int = 0
+    replay_start: int = 0
+
+    def replay(self, parent, values, now):
+        """Renew syntax only when every key was compared again, in order."""
+        if not parent:
+            self.replayed, self.replay_start = 0, now
+        pos = self.replayed
+        end = pos + len(values)
+        if ((parent and (not pos or self.hashes[pos-1] != parent))
+                or self.hashes[pos:end] != values):
+            self.replayed = 0
+        elif end == len(self.hashes):
+            self.stamp = self.replay_start
+            self.replayed = 0
+        else:
+            self.replayed = end
 
     def attest(self, index, ns, step):
         """Bind an exact projection to a complete rank run at ingestion.
@@ -74,6 +91,7 @@ class Sequence:
         return 0 <= now - self.stamp < 90000
 
     def extend(self, values):
+        self.replayed = 0
         if self.hashes:
             self.array.extend(b'", "')
             self.dense.extend(b'","')

@@ -169,6 +169,29 @@ class Agent(unittest.TestCase):
                 self.assertEqual(sink.forecast.stats["rejected_during_drain"], 1)
                 self.assertFalse(sink.forecast.pending)
 
+    def test_exited_tokenizer_cannot_issue_ticket_while_serving(self):
+        from unittest.mock import Mock, patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            child = Mock()
+            child.poll.return_value = None
+            with Writer(root) as owner, Sink(owner, child, "r", "m") as sink:
+                def exit_during_tokenization(*args):
+                    child.poll.return_value = 1
+                    return [1, 2, 3]
+
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.settimeout(2)
+                    client.connect(sink.server_address)
+                    event = dict(ticket="x"*32, scope="a"*64, model="m", count=3,
+                                 request=dict(model="m"))
+                    client.sendall(json.dumps(event).encode()+b"\n")
+                    with patch("kvshadow.agent_sink.tokenize", side_effect=exit_during_tokenization):
+                        sink.handle_request()
+                self.assertTrue(sink.failed and sink.stopping)
+                self.assertEqual(json.loads(sink.summary.read_bytes())["state"], "failed")
+                self.assertFalse(sink.forecast.scopes or sink.forecast.pending)
+
     def test_tokenizer_response_after_detach_cannot_issue_ticket(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

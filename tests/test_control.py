@@ -232,6 +232,33 @@ class ControlTests(unittest.TestCase):
             self.assertNotEqual(result["action"], "prefetch")
         self.assertFalse(ctl.channels)
 
+    def test_prefetch_must_beat_the_best_eligible_demand_replica(self):
+        # west is much faster than cold east, but a third replica already
+        # has a nearly complete device hit. Extra I/O buys less than 5 ms.
+        self.cfg["sources"]["near"] = dict(self.cfg["sources"]["east"])
+        ctl = self.open(True)
+        ctl.handle(dict(self.batch[0], backend="near"))
+        store = dict(self.batch[2], backend="near", medium="GPU",
+                     storage_generation=self.cfg["generation"], hashes=self.query["hashes"][:28])
+        ctl.handle(store)
+        query = dict(self.query, tool_remaining_ms=500)
+        near = ctl.handle(query)
+        self.assertEqual((near["action"], near["backend"]), ("demand", "near"))
+        self.assertFalse(near["submitted"] or ctl.channels)
+        ctl.handle(dict(store, op="drop", hashes=store["hashes"][24:]))
+        west = ctl.handle(dict(query, key="1"*64))
+        self.assertEqual((west["action"], west["backend"]), ("prefetch", "west"))
+        self.assertAlmostEqual(west["prefetch_gain_ms"], 2 + (512-384)*.2 - west["estimated_ttft_ms"])
+        self.assertGreater(west["prefetch_gain_ms"], self.cfg["min_gain_ms"])
+
+    def test_prefetch_respects_sub_two_ms_local_threshold(self):
+        self.cfg.update(min_gain_ms=1)
+        self.src.update(ms_per_token=.01, install_ms=1.5, probability=1, overhead_ms=1.5)
+        ctl = self.open()
+        result = ctl.handle(dict(self.query, base="west", tool_remaining_ms=500))
+        self.assertEqual(result["action"], "prefetch")
+        self.assertAlmostEqual(result["prefetch_gain_ms"], 1.8)
+
     def test_expensive_disk_and_low_probability(self):
         self.src.update(read_ms=200, probability=.02)
         ctl = self.open()

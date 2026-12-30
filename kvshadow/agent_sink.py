@@ -250,7 +250,7 @@ class Sink(LocalServer):
         # blocking reads and tokenization, before mutating the forecast.
         try:
             self.check_summary()
-            if self.owns_listener():
+            if self.owns_listener() and not self.tokenizer_exited():
                 return True
             self.failed = self.stopping = True
             self.save_summary()

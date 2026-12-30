@@ -45,7 +45,8 @@ def receipt(arm, row, evidence, success, cached, request, end):
     """Return (consumed, resolved). Missing evidence is unknown."""
     verify_echoes(evidence, arm, ("generation", "group", "workload"))
     verify_echoes(evidence, row, ("pair", "input_tokens", "cached_tokens",
-                                  "finish", "output_tokens", "output_digest"))
+                                  "finish", "output_tokens", "output_digest",
+                                  "ttft_ms", "decode_ms", "wall_ms"))
     submit, ready = evidence.get("submit_ms"), evidence.get("ready_ms")
     for t in (submit, ready):
         if t is not None:
