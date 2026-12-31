@@ -16,6 +16,7 @@ from .native import private_dir
 from .wire import parse
 
 LIMIT = 128
+MAX_WAIT_MS = 3000
 DATAGRAM = 12288
 
 
@@ -161,7 +162,7 @@ class Inbox(Channel):
             else:
                 raise ValueError()
             if (generation != self.generation or not digest(ticket) or ticket in self.seen
-                    or type(deadline) not in (float, int) or not 0 < deadline - now <= 3
+                    or type(deadline) not in (float, int) or not 0 < deadline - now <= MAX_WAIT_MS / 1000
                     or deadline <= self.reset_at or not 0 < len(keys) <= self.limit
                     or len(set(keys)) != len(keys)):
                 raise ValueError()

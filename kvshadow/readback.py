@@ -396,18 +396,27 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
         check(shared == 9 and len(order) == 10, "unexpected shared prefix")
         probe("foreground-shared", active, foreground=True, peer=order, cancel_peer=True)
         settled()
+        # The longer cancelled request owns five unique chunks. Keep the
+        # preceding turn's old window head pinned while releasing those five.
+        probe("foreground-keep-short", order, foreground=True, peer=active, cancel_peer=True)
+        settled()
         # Both requests now prepare and complete a load. Exercise each
         # completion order with the other reader still holding its plan.
         probe("foreground-long", active, foreground=True, peer=order[::-1])
         settled()
         probe("foreground-short", order, foreground=True, peer=active[::-1])
         settled()
+        # Recheck every byte after both readers have released their pins.
+        # There has been no pressure, new promotion or eviction in between.
+        probe("post-release", range(len(all_keys)-1, -1, -1))
+        settled()
         return dict(api=profile["api"], groups=groups, restored_bytes=sum(map(len, payload[:groups])),
                     continuation_bytes=sum(map(len, payload[groups:2*groups])),
                     window_bytes=sum(map(len, payload[2*groups:])), window_chunks=len(active),
                     foreground_host_chunks=len(active), cancel_released=True, load_released=True,
                     shared_chunks=shared, peer_cancel_isolated=True,
-                    peer_load_orders=2, shared_slots_stable=True,
+                    peer_load_orders=2, peer_cancel_orders=2, shared_slots_stable=True,
+                    post_release_chunks=len(all_keys),
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
     finally:

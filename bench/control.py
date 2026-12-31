@@ -47,6 +47,8 @@ def main():
                         help="with --interleave-groups, deliver odd ranges then even ranges then the head")
     parser.add_argument("--shuffle-seed", type=int,
                         help="shuffle non-head ranges with a fixed 32-bit seed before delivering the head")
+    parser.add_argument("--partial-before-close", action="store_true",
+                        help="with interleaved batches of 8, leave the 112K dense batch at 7/8 ranks")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -92,6 +94,11 @@ def main():
         parser.error("--interleave-groups requires a delayed range and a multiple of 8 dense blocks")
     if args.repeat_ack and not args.interleave_groups:
         parser.error("--repeat-ack requires --interleave-groups")
+    if args.partial_before_close and (not args.interleave_groups or args.batch != 8
+                                      or (args.late_range or 0) >= 1792 or args.repeat_ack
+                                      or args.refresh or args.drop):
+        parser.error("--partial-before-close needs interleaved batches of 8, a gap before 112K "
+                     "and no repeated ACKs, refresh or drop")
     if args.odd_first and not args.interleave_groups:
         parser.error("--odd-first requires --interleave-groups")
     if args.shuffle_seed is not None and (not args.interleave_groups or args.odd_first
@@ -186,6 +193,8 @@ def main():
         records = [*batch, batch[-1]] if args.repeat_ack else batch
         for group, hashes, i, width in ranges():
             for rank, record in enumerate(records):
+                if args.partial_before_close and group.id == 9 and i == 14336 and rank == len(batch)-1:
+                    continue
                 if (args.renew == "missing-batch" and group.id == 9 and rank == 3
                         and i <= 8192 < i + width):
                     continue
@@ -206,6 +215,8 @@ def main():
             split = expected = 0
         if delayed:
             replay_batches()
+            if args.partial_before_close:
+                expected = min(expected, 114688)
         elif args.expired or args.renew:
             from unittest.mock import patch
             # Shift ingestion only, including each rank's stored time. No
@@ -328,6 +339,7 @@ def main():
                               late_head=args.late_head, interleave_groups=args.interleave_groups,
                               repeated_acks=repeated_acks, odd_first=args.odd_first,
                               shuffle_seed=args.shuffle_seed,
+                              partial_before_close=args.partial_before_close,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

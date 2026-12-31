@@ -31,7 +31,9 @@ class WireTests(unittest.TestCase):
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (34, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (38, 4))
+        self.assertEqual(len(bench.SUITES["partial"]), 4)
+        self.assertLess(set(bench.SUITES["partial"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["gap"]), 5)
         self.assertLess(set(bench.SUITES["gap"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["shuffled"]), 5)
@@ -49,9 +51,12 @@ class WireTests(unittest.TestCase):
 
         def runner(cmd, **kwargs):
             drop, fork = "--drop" in cmd, "--fork" in cmd
+            partial = "--partial-before-close" in cmd
             result = dict(schema="kv-shadow.control-bench.v1", source="synthetic", reference=False,
-                          input_tokens=131072, wire_scan=False, profile="mixed10", batch=8, wire_bytes=100,
-                          fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100),
+                          input_tokens=131072, wire_scan="--wire-scan" in cmd, profile="mixed10",
+                          batch=8, wire_bytes=100,
+                          fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100,
+                                     native_scans=100 if "--wire-scan" in cmd else 0),
                           compact="--compact" in cmd, drop="interior" if drop else None,
                           suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
                           storage_branch=False, late_head="--late-head" in cmd, reverse_batches=False,
@@ -62,12 +67,15 @@ class WireTests(unittest.TestCase):
                           shuffle_seed=int(cmd[cmd.index("--shuffle-seed")+1]) if "--shuffle-seed" in cmd else None,
                           repeated_acks=20479 if "--repeat-ack" in cmd else 0,
                           new_scope=False, expired=False, renew=None, other_scopes=0,
-                          metadata_rows=51190, matched_tokens=114688 if drop else 126976 if fork else 131008,
+                          partial_before_close=partial, metadata_rows=51190,
+                          matched_tokens=114688 if partial or drop else 126976 if fork else 131008,
                           peak_rss_mib=10)
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap"):
-            for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
+        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap", "partial"):
+            for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop="tail"),
+                        dict(partial_before_close=suite != "partial"), dict(partial_before_close=1),
+                        dict(matched_tokens=131008),
                         dict(profile="hybrid5"), dict(late_head=suite == "gap"), dict(reference=True),
                         dict(late_range=True), dict(late_range=33), dict(closing_store_cpu_ms=False),
                         dict(interleave_groups=suite == "late-head"),
@@ -79,6 +87,11 @@ class WireTests(unittest.TestCase):
                     self.assertFalse(report["full_matrix"])
                     self.assertEqual(len(report["rows"]), 3*len(bench.SUITES[suite]))
                     self.assertEqual(report["passed"], not bad)
+        with patch.object(bench.subprocess, "run", side_effect=runner):
+            bad = {}
+            self.assertTrue(bench.measure(Path(__file__), suite="partial")["passed"])
+            bad = dict(fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100, native_scans=99))
+            self.assertFalse(bench.measure(Path(__file__), suite="partial")["passed"])
 
     def setUp(self):
         self.keys = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(2048)]
@@ -644,8 +657,11 @@ class WireTests(unittest.TestCase):
                                      912 if fault == "expired" else 1000, 1003 if fault == "future" else 1001)
                 idx.join_batches(ns, dict(hashes=self.keys[:1], parent="", ranks=8),
                                  1002, dense=fault != "sparse")
-                self.assertEqual(idx.runs[ns], (self.keys[:1], 1002, 1002) if fault else
-                                 (self.keys, 1000, 1002))
+                if fault in ("expired", "future", "missing"):
+                    self.assertEqual(idx.runs[ns], (self.keys[:512], 1000, 1002))
+                else:
+                    self.assertEqual(idx.runs[ns], (self.keys[:1], 1002, 1002) if fault else
+                                     (self.keys, 1000, 1002))
 
     def test_shuffled_interior_tip_never_proves_a_missing_shard(self):
         from kvshadow.control import ControlIndex
@@ -701,10 +717,56 @@ class WireTests(unittest.TestCase):
                     # The tip still has a valid shorter path through key 62.
                     # Do not manufacture the missing edge from key 63.
                     self.assertEqual(idx.runs[ns], (self.keys[:63]+self.keys[64:], 995, 1004))
+                elif fault in ("expired", "future", "partial"):
+                    self.assertEqual(idx.runs[ns], (self.keys[:64], 1001, 1002))
                 else:
                     self.assertEqual(idx.runs[ns], (self.keys[:32], 1001, 1002) if fault else
                                      (self.keys, 995, 1004))
                 self.assertFalse(idx.latest or idx.tails)
+
+    def test_partial_chain_repair_stops_at_each_rank_and_respects_strided_groups(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=2, tokens=32), dict(id=9, tokens=8)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        _, _, *ranks, q, _, _ = events()
+        def write(gid, rank, start, stop, op="store"):
+            keys = self.keys if gid == 9 else self.keys[3::4]
+            ctl.handle(dict(ranks[rank], stamp_ms=int(time.time()*1000), op=op,
+                            layout_id=layout.signature, group=gid,
+                            hashes=keys[start:stop], parent=keys[start-1] if start else ""))
+        def expect(n):
+            raw = json.dumps(dict(q, hashes=self.keys, input_tokens=16385)).encode()
+            vec = decode(raw, ctl.syntax)["hashes"]
+            self.assertIsInstance(vec, Prefix)
+            for keys, length in ((vec, vec.count), (self.keys, 0)):
+                ctl.index.recent.clear()
+                self.assertEqual(ctl.match("west", "STORAGE", self.scope, keys, length), n//4*32)
+        for r in range(8):
+            write(2, r, 0, 512)
+        # Leave two incomplete blocks, with their final ACKs arriving in
+        # reverse order. Retain no adjoining hint at the delayed head.
+        for start, stop in ((1601, 2048), (1600, 1601), (706, 1600), (705, 706), (1, 705)):
+            for r in range(7 if start in (705, 1600) else 8):
+                write(9, r, start, stop)
+        ctl.index.tails.clear()
+        ctl.index.latest.clear()
+        write(9, 7, 2047, 2048)
+        for r in range(8):
+            write(9, r, 0, 1)
+        self.assertEqual(ctl.syntax[self.scope].hashes, self.keys[:705])
+        expect(705)
+        write(9, 7, 1600, 1601)
+        expect(705)
+        write(2, 0, 300, 301, "drop")
+        write(9, 7, 705, 706)
+        expect(1200)
+        write(2, 0, 300, 301)
+        expect(2048)
+        write(9, 2, 0, 1, "drop")
+        expect(0)
 
     def test_pending_tips_are_evicted_with_their_only_hint(self):
         from kvshadow.control import ControlIndex

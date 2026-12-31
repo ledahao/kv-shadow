@@ -81,6 +81,16 @@ class ReadbackTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "wrong source harness"):
                     source.measure(root)
 
+    def test_source_report_cannot_switch_plugin_during_readback(self):
+        from bench import source_readback as source
+
+        result = dict(version="source-test." + source.UPSTREAM[:12], probe_bundle_sha256="a"*64)
+        with (patch.object(source, "require_tier"), patch.object(source, "prepare"),
+              patch.object(source, "probe_identity", side_effect=["a"*64, "b"*64]),
+              patch.object(source, "run_check", return_value=result)):
+            with self.assertRaisesRegex(ValueError, "wrong source harness"):
+                source.measure(Path("unused"))
+
     def test_fingerprint_tracks_nested_engine_code(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)

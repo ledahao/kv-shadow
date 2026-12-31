@@ -8,7 +8,7 @@ from collections import Counter, OrderedDict
 from .catalog import Index
 from .decision import choose
 from .hardware import is_gb10, restricted
-from .hints import LIMIT, Channel, digest
+from .hints import LIMIT, MAX_WAIT_MS, Channel, digest
 from .layout import Group, Layout
 from .local import Writer
 from .metrics import ratio
@@ -150,11 +150,12 @@ class ControlIndex(Index):
         return batch
 
     def join_dense(self, ns, count, full, now):
-        """Prove and append a complete unbranched remainder in one row scan."""
+        """Prove one unbranched path, appending only its live, complete prefix."""
         if count > 16384:
             return False
         run, low, high = self.runs[ns]
         children = {}
+        blocked = set()
         # The eviction order of the OrderedDict is immaterial. Iterate
         # directly, checking the row while it is already in hand. Avoid
         # a second lookup of every (large namespace, hash) tuple.
@@ -162,13 +163,14 @@ class ControlIndex(Index):
             if scope != ns:
                 continue
             parent, mask, _, oldest, newest = entry
-            if mask != full or not newest <= now < oldest + self.ttl:
-                return False
-            if oldest < low:
-                low = oldest
-            if newest > high:
-                high = newest
             children[parent] = key
+            if mask != full or not newest <= now < oldest + self.ttl:
+                blocked.add(key)
+            else:
+                if oldest < low:
+                    low = oldest
+                if newest > high:
+                    high = newest
         # Each child has one authoritative parent. A duplicate parent
         # means a branch. Consume each edge at most once and publish
         # nothing unless the path from the live prefix accounts for all
@@ -184,6 +186,25 @@ class ControlIndex(Index):
             tail.append(self.canonical.get(key, key))
         if key in children:
             return False
+        if blocked:
+            # The first bad edge in *path* order is the boundary, even
+            # when the last ACK arrived for some much later range. Reject
+            # damage inside the existing run. Do not borrow TTL bounds
+            # from any rows beyond the cut.
+            if not blocked.isdisjoint(run):
+                return False
+            _, low, high = self.runs[ns]
+            for i, key in enumerate(tail):
+                if key in blocked:
+                    del tail[i:]
+                    break
+                entry = self.rows[ns, key]
+                if entry[3] < low:
+                    low = entry[3]
+                if entry[4] > high:
+                    high = entry[4]
+            if not tail:
+                return False
         run.extend(tail)
         self.runs[ns] = run, low, high
         self.renewals.pop(ns, None)
@@ -392,13 +413,17 @@ class Control:
         row = self.record(name, medium, scope, op, hashes, rank, parent, group)
         return self.index.apply(row, validated_lookup=op == "lookup")
 
+    def withdraw_key(self, key):
+        if isinstance(key, str) and key in self.published:
+            withdraw(self.writer, key, self.published[key][0])
+            del self.published[key]
+
     def invalidate(self, backend=None, scope=None):
         if not self.published:
             return
-        for key, (stamp, names, tenant) in list(self.published.items()):
+        for key, (_, names, tenant) in list(self.published.items()):
             if (backend is None or backend in names) and (scope is None or tenant == scope):
-                withdraw(self.writer, key, stamp)
-                del self.published[key]
+                self.withdraw_key(key)
 
     def reset(self, now):
         # A lost eviction cannot be repaired by the next health sample.
@@ -604,8 +629,8 @@ class Control:
             return lookup(self.single, end) if end else 0
         # Solve for the same endpoint in all groups. Moving the endpoint
         # back requires checking each sliding window again.
-        for group in layout.groups:
-            if not group.window and end:
+        for group in layout.history:
+            if end:
                 end = lookup(group, end)
                 end -= end % layout.alignment
         for _ in range(32):
@@ -724,7 +749,7 @@ class Control:
         keys = prediction_keys(event, self.size, count, prior, now, segmented=True)
         vector = event.get("hashes")
         verified = vector.count if isinstance(vector, Prefix) else 0
-        wait = number(event.get("tool_remaining_ms", 0), 3000)
+        wait = number(event.get("tool_remaining_ms", 0), MAX_WAIT_MS)
         base = event["base"]
         check(base in self.sources)
         if wait:
@@ -738,18 +763,16 @@ class Control:
             # may continue even when a collector provides no feedback.
             victim = next((k for k, v in self.tickets.items() if not v["submitted"]), None)
             if victim is None:
-                if not wait and key in self.published:
-                    withdraw(self.writer, key, self.published[key][0])
-                    del self.published[key]
+                if not wait:
+                    self.withdraw_key(key)
                 self.stats["ticket_limit"] += 1
                 return dict(action="fallback", reason="ticket_limit", submitted=False)
         choices = {name: row for name, src in self.sources.items()
                    if (row := self.candidate(name, src, event, keys, now, verified))}
         publishable = (self.writer and not wait and base in choices and len(choices) > 1
                        and all(c["rank_count"] in (1, 8) for c in choices.values()))
-        if not wait and not publishable and key in self.published:
-            withdraw(self.writer, key, self.published[key][0])
-            del self.published[key]
+        if not wait and not publishable:
+            self.withdraw_key(key)
         if base not in choices:
             return dict(action="fallback", reason="base_unavailable", submitted=False)
         best = self.select(choices, base)
@@ -940,9 +963,18 @@ class Control:
                     self.health.pop(event["backend"], None)
                     self.invalidate(event["backend"])
                 raise
-        check(event["model"] == self.model and event["generation"] == self.generation)
         if op == "predict":
-            return self.decide(event, now)
+            try:
+                check(event["model"] == self.model and event["generation"] == self.generation)
+                return self.decide(event, now)
+            except (KeyError, TypeError, ValueError, OSError, OverflowError, AttributeError):
+                # A rejected final retry must not leave a still-fresh route
+                # for the same key. Tool forecasts never own a final route.
+                wait = event.get("tool_remaining_ms", 0)
+                if not (type(wait) in (int, float) and 0 < wait <= MAX_WAIT_MS):
+                    self.withdraw_key(event.get("key"))
+                raise
+        check(event["model"] == self.model and event["generation"] == self.generation)
         check(op == "feedback")
         return self.feedback(event)
 

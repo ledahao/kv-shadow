@@ -11,6 +11,10 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    **{f"partial_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
+                           "--shuffle-seed", "42", "--partial-before-close", *opts]
+       for case, opts in (("head", ["--late-head"]), ("hex", ["--late-head", "--compact"]),
+                          ("fork", ["--late-head", "--fork"]), ("gap", ["--late-range", "1"]))},
     **{f"gap_{case}": ["--profile", "mixed10", "--batch", "8", "--late-range", str(pos),
                        "--interleave-groups", "--shuffle-seed", "42", *opts]
        for case, pos, opts in (("array", 1, []), ("hex", 1, ["--compact"]),
@@ -70,7 +74,9 @@ CASES = {
 GATE_MS = 5
 SUITES = {"full": tuple(CASES),
           "reorder": tuple(k for k in CASES if k.startswith(
-              ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_", "shuffled_", "gap_"))),
+              ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_", "shuffled_",
+               "gap_", "partial_"))),
+          "partial": tuple(k for k in CASES if k.startswith("partial_")),
           "gap": tuple(k for k in CASES if k.startswith("gap_")),
           "shuffled": tuple(k for k in CASES if k.startswith("shuffled_")),
           "odd-first": tuple(k for k in CASES if k.startswith("odd_first_")),
@@ -103,6 +109,7 @@ def measure(wire_scan=None, suite="full"):
             branch = "--storage-branch" in options
             reverse = "--reverse-batches" in options
             delayed = "--late-head" in options
+            partial = "--partial-before-close" in options
             interleaved = "--interleave-groups" in options
             seed = int(options[options.index("--shuffle-seed")+1]) if "--shuffle-seed" in options else None
             gap = int(options[options.index("--late-range")+1]) if "--late-range" in options else None
@@ -128,13 +135,15 @@ def measure(wire_scan=None, suite="full"):
                   and (type(closing) in (float, int) and 0 < closing < float("inf")
                        if interleaved else closing is None)
                   and result["interleave_groups"] is interleaved
+                  and result["partial_before_close"] is partial
+                  and (not partial or fresh["native_scans"] == (100 if wire_scan else 0))
                   and result["odd_first"] is ("--odd-first" in options)
                   and type(result["shuffle_seed"]) is type(seed) and result["shuffle_seed"] == seed
                   and type(result["repeated_acks"]) is int
                   and result["repeated_acks"] == (20479 if "--repeat-ack" in options else 0)
                   and ("--batch" not in options or result["batch"] == int(options[options.index("--batch")+1]))
                   and (not (reverse or branch or delayed or gap) or (result["metadata_rows"] == 51190 + 16*branch
-                       and result["matched_tokens"] == (114688 if "--drop" in options else
+                       and result["matched_tokens"] == (114688 if partial or "--drop" in options else
                                                          126976 if "--fork" in options else 131008)))
                   and (not result["gpu_branch"] or (result["metadata_rows"] == 51206
                        and result["matched_tokens"] == {"gpu_branch_drop": 114688,
@@ -159,7 +168,7 @@ def measure(wire_scan=None, suite="full"):
                              storage_branch=branch, reverse_batches=reverse, late_head=delayed,
                              late_range=result["late_range"], closing_store_cpu_ms=closing,
                              interleave_groups=interleaved, repeated_acks=result["repeated_acks"],
-                             odd_first=result["odd_first"],
+                             odd_first=result["odd_first"], partial_before_close=result["partial_before_close"],
                              shuffle_seed=result["shuffle_seed"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))

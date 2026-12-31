@@ -33,6 +33,10 @@ class Layout:
         self.alignment = math.lcm(*(g.tokens for g in self.groups))
         if self.alignment > 131072:
             raise ValueError("no common chunk boundary")
+        # Check the dense proof before projecting any strided groups.
+        # Keep protocol serialization and hint order in group-id order.
+        self.history = tuple(sorted((g for g in self.groups if not g.window),
+                                    key=lambda g: g.tokens))
         self.signature = hashlib.sha256(json.dumps(
             [unit, self.export()], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 

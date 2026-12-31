@@ -50,7 +50,7 @@ if [ -z "${KV_SHADOW_RUNTIME_ARCHIVE:-}" ] || [ "$1" != install ]; then
         if [ -n "$py" ] && usable "$py"; then exec "$py" -I -B -S "$base/manage.py" "$@"; fi
     done
     if command -v uv >/dev/null; then
-        py=$(uv --no-config --offline --no-cache python find '>=3.11' 2>/dev/null || true)
+        py=$(uv --no-config --offline --no-cache python find '>=3.11' </dev/null 2>/dev/null || true)
         if [ -n "$py" ] && usable "$py"; then exec "$py" -I -B -S "$base/manage.py" "$@"; fi
     fi
 fi
@@ -117,8 +117,19 @@ absent_instance() (
         folder=${folder%/*}
         folder=${folder:-/}
     done
-    target=$(printf '%s\n' "$path" | sed 's/\\/\\\\/g; s/"/\\"/g') || return 1
-    [ -n "$target" ] || return 1
+    # A removed private Python may have been the only executable
+    # available to the supervisor. Escape JSON using POSIX sh alone.
+    target=
+    while :; do
+        case "$path" in
+            *['"\']*)
+                leading=${path%%['"\']*}
+                path=${path#"$leading"}
+                target="$target$leading\\${path%"${path#?}"}"
+                path=${path#?} ;;
+            *) target="$target$path"; break ;;
+        esac
+    done
     printf '{"ok":true,"action":"%s","prefix":"%s","installed":false,"changed":false}\n' "$action" "$target"
 )
 if [ -n "${HOME:-}" ] && [ ! -f "$base/.kv-shadow.json" ]; then

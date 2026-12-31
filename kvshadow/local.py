@@ -167,9 +167,14 @@ class LocalServer(socketserver.UnixStreamServer):
                 if not self.owns_listener():
                     self.listener_lost()
                     break
-                if not ready and notify:
+                if not ready and notify and self.drain_at is None:
                     if not self.ready_to_serve():
                         break
+                    if self.drain_at is not None:
+                        # SIGTERM arrived while ownership was being checked.
+                        # Enter the normal feedback drain without advertising
+                        # a new writer to the supervisor.
+                        continue
                     notify("ready")
                     ready = True
                     if not self.owns_listener():

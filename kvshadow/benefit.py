@@ -2,7 +2,7 @@
 import math
 import re
 
-from .hints import digest
+from .hints import MAX_WAIT_MS, digest
 from .metrics import economics, ratio, summarize
 from .vllm_events import prefill_counts
 
@@ -68,12 +68,15 @@ def receipt(arm, row, evidence, success, cached, request, end):
         if t is not None:
             validate(amount(t) <= end + .001)
     if submit is not None:
-        validate((ready is None or submit <= ready) and (request is None or submit <= request))
+        # Even legacy receipts without an explicit deadline cannot have
+        # been acknowledged at or after the transport's maximum lifetime.
+        validate((ready is None or 0 <= ready - submit < MAX_WAIT_MS)
+                 and (request is None or submit <= request))
     if "deadline_ms" in evidence:
         # Same monotonic origin as submit_ms. The tool can return before
         # or after its estimate, but the engine never acknowledges at expiry.
         deadline = amount(evidence["deadline_ms"])
-        validate(submit is not None and 0 < deadline - submit <= 3000
+        validate(submit is not None and 0 < deadline - submit <= MAX_WAIT_MS
                  and (ready is None or ready < deadline))
     if "ready" in evidence:
         validate(evidence["ready"] is (ready is not None))

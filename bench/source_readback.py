@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from kvshadow.engine import fingerprint, native_reference, run_check
+from kvshadow.engine import fingerprint, native_reference, probe_identity, run_check
 from kvshadow.hardware import require_tier
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -125,21 +125,23 @@ def measure(checkout):
 
     probe = PROJECT / "kvshadow/readback.py"
     probe_digest = hashlib.sha256(probe.read_bytes()).hexdigest()
+    bundle = probe_identity()
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="kvs-source-") as tmp:
         dst = Path(tmp).resolve()
         prepare(checkout, dst)
         result = run_check(PROJECT, sys.executable, dst, DIGEST, "readback")
     if (result["version"] != "source-test." + UPSTREAM[:12]
-            or hashlib.sha256(probe.read_bytes()).hexdigest() != probe_digest):
+            or hashlib.sha256(probe.read_bytes()).hexdigest() != probe_digest
+            or result.get("probe_bundle_sha256") != bundle or probe_identity() != bundle):
         raise ValueError("wrong source harness")
     fields = ("source_files", "source_sha256", "tp_metadata", "api", "groups", "restored_bytes",
               "continuation_bytes", "window_bytes", "window_chunks",
               "foreground_host_chunks", "cancel_released", "load_released",
               "shared_chunks", "peer_cancel_isolated",
-              "peer_load_orders", "shared_slots_stable",
+              "peer_load_orders", "peer_cancel_orders", "shared_slots_stable", "post_release_chunks",
               "initially_empty", "byte_exact", "miss_rejected", "pending_to_ready", "pending_work")
     return dict(schema="kv-shadow.offload-source.v1", source="synthetic", upstream=UPSTREAM,
-                reference="native-109.json", probe_sha256=probe_digest,
+                reference="native-109.json", probe_sha256=probe_digest, probe_bundle_sha256=bundle,
                 python=result["python"], os=platform.system(),
                 machine=platform.machine(), numpy=version("numpy"),
                 typing_extensions=version("typing-extensions"), adapted_modules=sorted(SUPPORT),

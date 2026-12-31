@@ -347,10 +347,8 @@ else:
         self.call("uninstall")
 
     def test_absent_default_instance_without_python_has_canonical_nexus_reply(self):
-        home = self.home / 'quote" and \\ path'
+        home = self.home / '路径*?[] "quote" and \\ path'
         home.mkdir()
-        for program in ("dirname", "sed"):
-            (self.home / program).symlink_to(shutil.which(program))
         self.env["HOME"] = str(home)
         for cmd in (("status",), ("uninstall",), ("unstall",), ("uninstall", "--dry-run"),
                     ("unstall", "--dry-run")):
@@ -361,11 +359,9 @@ else:
         self.assertFalse(list(home.iterdir()))
 
     def test_offline_absent_custom_prefix_is_idempotent_without_python(self):
-        path = self.home / 'quoted " name and \\ slash'
+        path = self.home / 'quoted " name and \\ slash\\\\\"'
         self.call("install", "--prefix", path, "--native", "off")
         self.call("uninstall", "--prefix", path)
-        for program in ("dirname", "sed"):
-            (self.home / program).symlink_to(shutil.which(program))
         for args in (("status", "--prefix", path), ("unstall", "--prefix="+str(path)),
                      ("uninstall", "--dry-run", "--prefix", path),
                      ("uninstall", "--prefix="+str(path), "--dry-run")):
@@ -386,6 +382,18 @@ else:
             self.call("status", "--prefix", path, "--dry-run", fail=True)
         self.assertTrue(bad_link.is_symlink())
         self.assertFalse(path.exists())
+
+    def test_offline_python_discovery_cannot_consume_nexus_input(self):
+        from examples.demo import three_arm_evidence
+        uv = self.home / "uv"
+        uv.write_text('#!/bin/sh\nIFS= read -r ignored || :\nprintf "%s\\n" "$PROBE_PYTHON"\n')
+        uv.chmod(0o700)
+        self.env.update(PATH=str(self.home), KV_SHADOW_PYTHON="", PROBE_PYTHON=sys.executable)
+        proc = subprocess.run([REPO / "kv-shadow", "benefit"], env=self.env, cwd=self.home,
+                              input=json.dumps(three_arm_evidence())+"\n", capture_output=True,
+                              text=True, timeout=10, check=True)
+        self.assertTrue(json.loads(proc.stdout)["paired"])
+        self.assertFalse(proc.stderr)
 
     def test_doctor_and_repeat_install_cannot_report_success_after_a_probe_edit(self):
         import manage

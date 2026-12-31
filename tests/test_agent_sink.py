@@ -300,6 +300,28 @@ class Agent(unittest.TestCase):
                         sink.run(lambda state: Path(sink.server_address).unlink())
                 self.assertTrue(sink.failed and sink.stopping)
 
+    def test_drain_before_or_during_ready_check_skips_ready(self):
+        from unittest.mock import patch
+        for phase in ("before", "during"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                states = []
+                with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                    sink.save_summary()
+                    def drain():
+                        sink.drain_at = time.monotonic()
+                        return True
+                    if phase == "before":
+                        drain()
+                    with (patch.object(sink, "handle_request", side_effect=AssertionError),
+                          patch.object(sink, "ready_to_serve", side_effect=drain) as check):
+                        sink.run(lambda state, **kw: states.append((state, kw)))
+                    self.assertEqual(check.call_count, int(phase == "during"))
+                    self.assertEqual(states, [("draining", {"pending": 0})])
+                    self.assertEqual(json.loads(sink.summary.read_text())["state"], "drained")
+                with Writer(root):
+                    self.assertFalse((root/"publish.sock").exists())
+
     def test_ready_rechecks_summary_before_notifying_and_accepting(self):
         from unittest.mock import patch
         for phase in ("before", "during"):

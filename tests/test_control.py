@@ -103,6 +103,35 @@ class ControlTests(unittest.TestCase):
                 ctl.handle(dict(self.batch[1], **change))
             self.assertFalse((self.root / q["key"]).exists())
 
+    def test_rejected_final_retry_withdraws_only_the_owned_route(self):
+        ctl = self.open()
+        q = self.query
+        keep = self.root / ("9"*64)
+        route = self.root / q["key"]
+        self.assertTrue(ctl.handle(dict(q, key=keep.name))["published"])
+        for i, invalid in enumerate((dict(generation="a"), dict(model="other"),
+                                     dict(hashes=["bad"]), dict(scope=None),
+                                     dict(tool_remaining_ms=False), dict(stamp_ms=0))):
+            self.assertTrue(ctl.handle(dict(q, ticket=f"{i:064x}"))["published"])
+            with self.assertRaises(ValueError):
+                ctl.handle(dict(q, ticket="f"*64, **invalid))
+            self.assertFalse(route.exists())
+            self.assertNotIn(q["key"], ctl.published)
+            self.assertTrue(keep.exists())
+        self.assertTrue(ctl.handle(q)["published"])
+        with self.assertRaises(ValueError):
+            ctl.handle(dict(q, tool_remaining_ms=100))
+        self.assertTrue(route.exists())
+        replacement = self.root / "other"
+        replacement.write_bytes(b"operator")
+        replacement.replace(route)
+        with self.assertRaises(ValueError):
+            ctl.handle(q)
+        self.assertEqual(route.read_bytes(), b"operator")
+        self.assertNotIn(q["key"], ctl.published)
+        self.assertIn(q["key"], ctl.tickets)
+        self.assertTrue(ctl.handle(self.feedback)["ok"])
+
     def test_store_refresh_reparent_and_cross_scope_capacity_eviction(self):
         ctl = self.open()
         original = self.root / self.query["key"]

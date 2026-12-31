@@ -161,6 +161,23 @@ class OffloadingSpecFactory:
         self.assertIsNone(self.cli("status")["engine_check"])
         self.cli("uninstall")
 
+    def test_probe_identity_includes_plugin_package_entry(self):
+        code = self.root / "kvshadow"
+        shutil.copytree(SOURCE / "kvshadow", code, ignore=shutil.ignore_patterns("__pycache__"))
+        entry = self.root / "kvshadow_hint" / "__init__.py"
+        entry.parent.mkdir()
+        original = SOURCE / "kvshadow_hint" / "__init__.py"
+        entry.write_bytes(original.read_bytes())
+        expected = probe_identity()
+        with patch("kvshadow.engine.__file__", str(code / "engine.py")):
+            self.assertEqual(probe_identity(), expected)
+            entry.write_bytes(entry.read_bytes() + b"\n")
+            self.assertNotEqual(probe_identity(), expected)
+            entry.unlink()
+            entry.symlink_to(original)
+            with self.assertRaisesRegex(ValueError, "plugin entry"):
+                probe_identity()
+
     def test_offline_comparison_rejects_partial_evidence(self):
         native = SOURCE / "docs/validation/native-109.json"
         source = native.with_name("offload-source-109-1.3.26.json")
@@ -201,11 +218,13 @@ class OffloadingSpecFactory:
         self.assertEqual(ok["shared_chunks"], 9)
         self.assertIs(ok["peer_cancel_isolated"], True)
         self.assertEqual(ok["peer_load_orders"], 2)
+        self.assertEqual(ok["peer_cancel_orders"], 2)
+        self.assertEqual(ok["post_release_chunks"], 15)
         self.assertIs(ok["shared_slots_stable"], True)
         fields = {k: v for k, v in ok.items() if k not in ("ok", "action")}
         for field in ("window_bytes", "window_chunks", "foreground_host_chunks",
                       "cancel_released", "load_released", "shared_chunks", "peer_cancel_isolated",
-                      "peer_load_orders", "shared_slots_stable"):
+                      "peer_load_orders", "peer_cancel_orders", "post_release_chunks", "shared_slots_stable"):
             for bad in (None, False, float(ok[field]), ok[field]-1):
                 result = dict(fields)
                 if bad is None:
@@ -283,6 +302,7 @@ class OffloadingSpecFactory:
                       "FOREGROUND_MISS", "COMMIT_SHORT", "COMMIT_DEVICE", "COMMIT_UNPINNED",
                       "CANCEL_PIN", "LOAD_PIN", "LOAD_UNPINNED", "COMMIT_STALE",
                       "PEER_LEAK", "PEER_CLEAR", "PEER_SHARED", "PEER_SKIP", "PEER_OVERWRITE",
+                      "LONG_CANCEL_LEAK", "LONG_CANCEL_HEAD", "CORRUPT_RELEASE",
                       "DUAL_UNPIN", "DUAL_LEAK", "DUAL_RELOCATE", "DUAL_REORDER", "DUAL_SHORT",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
@@ -447,9 +467,12 @@ class Manager(ParentManager):
         if req.req_id == "foreground-cancel" and not os.getenv("KV_TEST_CANCEL_PIN"):
             self.pinned.clear()
         if req.req_id == "foreground-peer":
+            if os.getenv("KV_TEST_LONG_CANCEL_LEAK") and len(self.peer) == 14: return
             if os.getenv("KV_TEST_PEER_CLEAR"): self.pinned.clear()
             elif os.getenv("KV_TEST_PEER_SHARED"): self.pinned.difference_update(self.peer)
             elif not os.getenv("KV_TEST_PEER_LEAK"): self.pinned.difference_update(self.peer - self.held)
+            if os.getenv("KV_TEST_LONG_CANCEL_HEAD") and len(self.peer) == 14:
+                self.pinned.discard(self.spec.keys[0])
             if os.getenv("KV_TEST_PEER_OVERWRITE"):
                 self.view = memoryview(bytearray(self.view))
                 self.view[4096] ^= 1
@@ -567,6 +590,9 @@ class Manager(ParentManager):
             return NS(chunk_ids=range(len(keys)))
         return NS(chunk_ids=[self.spec.keys.index(k) for k in keys])
     def complete_load(self, keys, req):
+        if os.getenv("KV_TEST_CORRUPT_RELEASE") and req.req_id == "foreground-short":
+            self.view = memoryview(bytearray(self.view))
+            self.view[-1] ^= 1
         if req.req_id == "foreground-peer-load":
             if os.getenv("KV_TEST_DUAL_LEAK"): return
             if os.getenv("KV_TEST_DUAL_UNPIN") or (os.getenv("KV_TEST_DUAL_SHORT") and len(keys) == 14):

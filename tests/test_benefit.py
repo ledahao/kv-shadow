@@ -260,6 +260,19 @@ class Benefit(unittest.TestCase):
         proof["deadline_ms"] = 110
         self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
 
+    def test_legacy_receipt_cannot_exceed_transport_lifetime(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            candidate = case["candidate"]
+            candidate["elapsed_s"] = 5
+            proof = candidate["requests"][0]["prefetch"]
+            proof.update(ready_ms=3049.99, request_ms=4000)
+            self.assertEqual(report(case)["arms"]["candidate"]["resolution_pct"], 100)
+            for ready in (3050, 3500):
+                proof["ready_ms"] = ready
+                with self.subTest(ready=ready), self.assertRaises(ValueError):
+                    report(case)
+
     def test_pair_requires_consistent_request_scope_and_ticket(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

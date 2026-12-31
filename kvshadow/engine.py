@@ -31,6 +31,14 @@ def probe_identity():
         digest.update(path.name.encode("ascii") + b"\0")
         with path.open("rb") as f:
             digest.update(hashlib.file_digest(f, "sha256").digest())
+    # vLLM imports the adapter through this separate package. Its search
+    # path is part of the probe, even when the target module is unchanged.
+    entry = folder.parent / "kvshadow_hint/__init__.py"
+    if entry.resolve(strict=True) != entry or not entry.is_file():
+        raise ValueError("unexpected plugin entry path")
+    digest.update(b"kvshadow_hint/__init__.py\0")
+    with entry.open("rb") as f:
+        digest.update(hashlib.file_digest(f, "sha256").digest())
     return digest.hexdigest()
 
 
@@ -147,7 +155,8 @@ def validate(result, expected, backend, hints):
                           window_bytes=20480, window_chunks=14, initially_empty=True,
                           foreground_host_chunks=14, cancel_released=True, load_released=True,
                           shared_chunks=9, peer_cancel_isolated=True,
-                          peer_load_orders=2, shared_slots_stable=True,
+                          peer_load_orders=2, peer_cancel_orders=2, shared_slots_stable=True,
+                          post_release_chunks=15,
                           byte_exact=True, miss_rejected=True, pending_to_ready=True, pending_work=False)
         if any(not isinstance(result.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", result[k])
                for k in ("python", "version")):
