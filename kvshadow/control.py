@@ -18,6 +18,8 @@ from .publish import publish_reply, withdraw
 from .vllm_events import check_prefill
 from .wire import HEX_TABLE, MAX_LINE, PAGE, LiteralTail, Prefix, Sequence, decode
 
+MAX_TICKETS = 512
+
 
 def check(value):
     if not value:
@@ -138,7 +140,7 @@ class ControlIndex(Index):
             del self.latest[key[0]]
         return batch
 
-    def join_batches(self, ns, row, now):
+    def join_batches(self, ns, row, now, *, dense=False):
         """Join out-of-order store batches without retaining a second vector.
 
         Only endpoints are remembered. A hint is never a proof: follow the
@@ -190,13 +192,28 @@ class ControlIndex(Index):
         run, low, high = info
         if not high <= now < low + self.ttl:
             return
-        while batch := self.pop_tail((ns, run[-1])):
-            key, size, stamp = batch
-            if len(run) + size > 16384 or not stamp <= now < stamp + self.ttl:
+        while len(run) < 16384:
+            batch = self.pop_tail((ns, run[-1]))
+            if batch:
+                key, size, stamp = batch
+                limit = size
+            else:
+                # Separated ranges can overflow the 1024 hints before
+                # any adjacent segments arrive. On completion of a dense
+                # head, try one surviving tip of this namespace once.
+                # Its length says nothing about the missing interval.
+                tip = self.latest.get(ns) if dense and not parent else None
+                limit = min(16384, self.counts.get(ns, 0)) - len(run)
+                if not tip or limit <= 1024:
+                    break
+                key, _, stamp = self.pop_tail(tip)
+                size = None
+            if len(run) + limit > 16384 or not stamp <= now < stamp + self.ttl:
                 break
             tail = []
             oldest, newest = low, high
-            for _ in range(size):
+            # The row count also bounds cycles or unrelated branches.
+            while key and key != run[-1] and len(tail) < limit:
                 current = self.rows.get((ns, key))
                 if (not current or current[1] != full
                         or not current[4] <= now < current[3] + self.ttl):
@@ -204,12 +221,14 @@ class ControlIndex(Index):
                 tail.append(self.canonical.get(key, key))
                 oldest, newest = min(oldest, current[3]), max(newest, current[4])
                 key = current[0]
-            if key != run[-1]:
+            if key != run[-1] or not tail or (size is not None and len(tail) != size):
                 break
             run.extend(reversed(tail))
             low, high = oldest, newest
             self.runs[ns] = run, low, high
             self.renewals.pop(ns, None)
+            if size is None:
+                break
 
 
 class Control:
@@ -326,6 +345,8 @@ class Control:
         self.health.clear()
         self.health_marks = dict.fromkeys(self.sources, now)
         self.watermarks = {(n, r): now for n, s in self.sources.items() for r in range(s["ranks"])}
+        for key in self.tickets:
+            self.remember(key)
         self.tickets.clear()
         self.index.reload()
         self.syntax.clear()
@@ -408,7 +429,7 @@ class Control:
                 ns = self.index.namespace(row)
                 slots[name, event["medium"], group.id] = ns, group.tokens // self.size
                 if op == "store":
-                    self.index.join_batches(ns, row, now//1000)
+                    self.index.join_batches(ns, row, now//1000, dense=group.tokens == self.size)
             # Retain only the syntax of a verified dense input, never evidence
             # of residency. Every prediction still checks all native groups.
             if op == "store" and hashes and group.tokens == self.size:
@@ -623,6 +644,14 @@ class Control:
                     and c["estimated_ttft_ms"] <= threshold)
         return min(eligible, key=lambda c: c["estimated_ttft_ms"], default=first)
 
+    def remember(self, ticket):
+        # Late settlement needs a replay window measured from settlement,
+        # even if many newer requests have already been observed.
+        self.recent_tickets[ticket] = None
+        self.recent_tickets.move_to_end(ticket)
+        if len(self.recent_tickets) > MAX_TICKETS:
+            self.recent_tickets.popitem(last=False)
+
     def decide(self, event, now):
         started = time.monotonic()
         key, count = event["key"], event["input_tokens"]
@@ -643,6 +672,17 @@ class Control:
             if not wait:
                 raise ValueError("expired tool prediction")
             event = dict(event, tool_remaining_ms=wait)
+        victim = None
+        if len(self.tickets) >= MAX_TICKETS:
+            # Never strand an in-flight transfer. Advisory-only traffic
+            # may continue even when a collector provides no feedback.
+            victim = next((k for k, v in self.tickets.items() if not v["submitted"]), None)
+            if victim is None:
+                if not wait and key in self.published:
+                    withdraw(self.writer, key, self.published[key][0])
+                    del self.published[key]
+                self.stats["ticket_limit"] += 1
+                return dict(action="fallback", reason="ticket_limit", submitted=False)
         choices = {name: row for name, src in self.sources.items()
                    if (row := self.candidate(name, src, event, keys, now, verified))}
         publishable = (self.writer and not wait and base in choices and len(choices) > 1
@@ -693,16 +733,15 @@ class Control:
         self.stats["submitted"] += int(submitted)
         self.stats["predictions"] += 1
         hit = best["matched_tokens"]
+        if victim is not None:
+            del self.tickets[victim]
+            self.remember(victim)
+            self.stats["advice_evicted"] += 1
         self.tickets[ticket] = dict(key=key, backend=name, scope=event["scope"], count=count, start=start,
                                     deadline=deadline, submitted=submitted, hit=hit, tool=bool(wait),
                                     warm=best["warm_tokens"], offset=best["warm_offset"],
                                     anchor=keys[hit // self.size - 1] if hit else None)
-        if len(self.tickets) > 512:
-            self.tickets.popitem(last=False)
-            self.stats["expired"] += 1
-        self.recent_tickets[ticket] = None
-        if len(self.recent_tickets) > 512:
-            self.recent_tickets.popitem(last=False)
+        self.remember(ticket)
         params = {}
         if (not wait and best["action"] != "native" and src.get("load_cap_supported") is True
                 and src["backend"] in ("cpu", "fs", "arena", "gds") and not restricted()):
@@ -752,8 +791,10 @@ class Control:
         check(cached is None or (event.get("source") == "engine"
                                  and event.get("cache_source", "engine") == "engine"))
         claimed = event.get("consumed_ticket") is not None
+        if "output_tokens" in event:
+            check(type(event["output_tokens"]) is int and event["output_tokens"] >= 0)
         check_prefill(count, cached, event, consumed=ticket["warm"] if claimed else None,
-                      offset=ticket["offset"] if claimed else None)
+                      offset=ticket["offset"] if claimed else None, output=event.get("output_tokens"))
         if event.get("consumed_ticket") is None and event.get("consumed_tokens") is not None:
             check(type(event["consumed_tokens"]) is int and event["consumed_tokens"] == 0)
         if ticket["tool"] and ticket["hit"]:
@@ -770,6 +811,7 @@ class Control:
                 check(event.get("source") == "engine" and event.get("consumed_ticket") is None
                       and event.get("prefix_changed") is True and event.get("consumed") is None)
                 del self.tickets[key]
+                self.remember(key)
                 self.stats["feedback"] += 1
                 self.stats["changed_prefix"] += 1
                 self.history[ticket["backend"]]["rated"] += 1
@@ -795,6 +837,7 @@ class Control:
             consumed = False
         check(event.get("consumed", consumed) is consumed)
         del self.tickets[key]
+        self.remember(key)
         self.stats["feedback"] += 1
         self.stats["resolved"] += int(consumed is not None)
         self.stats["consumed"] += int(consumed is True)
@@ -811,7 +854,7 @@ class Control:
         check(not self.closed)
         self.receipts()
         while self.tickets and time.monotonic() - next(iter(self.tickets.values()))["start"] > 600:
-            self.tickets.popitem(last=False)
+            self.remember(self.tickets.popitem(last=False)[0])
             self.stats["expired"] += 1
         op = event.get("op") if isinstance(event, dict) else None
         if op not in ("stats", "health", "store", "drop", "clear", "reset", "predict", "feedback"):

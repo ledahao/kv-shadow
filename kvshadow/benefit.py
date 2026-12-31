@@ -263,7 +263,7 @@ def measure(arm, data, currency, slo, tickets):
         if success:
             proof = evidence or {}
             claimed = proof.get("consumed_ticket") is not None
-            external.append(check_prefill(n, cached, row, proof,
+            external.append(check_prefill(n, cached, row, proof, output=out,
                                           consumed=proof.get("tokens") if claimed else None,
                                           offset=proof.get("warm_offset") if claimed else None))
         # A serial arm must accommodate uninstrumented requests before,

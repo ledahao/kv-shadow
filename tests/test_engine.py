@@ -187,9 +187,11 @@ class OffloadingSpecFactory:
         self.assertEqual((ok["window_bytes"], ok["window_chunks"]), (20480, 14))
         self.assertEqual(ok["foreground_host_chunks"], 14)
         self.assertTrue(ok["cancel_released"] and ok["load_released"])
+        self.assertEqual(ok["shared_chunks"], 9)
+        self.assertIs(ok["peer_cancel_isolated"], True)
         fields = {k: v for k, v in ok.items() if k not in ("ok", "action")}
         for field in ("window_bytes", "window_chunks", "foreground_host_chunks",
-                      "cancel_released", "load_released"):
+                      "cancel_released", "load_released", "shared_chunks", "peer_cancel_isolated"):
             for bad in (None, False, float(ok[field]), ok[field]-1):
                 result = dict(fields)
                 if bad is None:
@@ -241,6 +243,7 @@ class OffloadingSpecFactory:
                       "WINDOW_MISS", "WINDOW_LEAK", "WINDOW_ALIAS", "WINDOW_OLD",
                       "FOREGROUND_MISS", "COMMIT_SHORT", "COMMIT_DEVICE", "COMMIT_UNPINNED",
                       "CANCEL_PIN", "LOAD_PIN", "LOAD_UNPINNED", "COMMIT_STALE",
+                      "PEER_LEAK", "PEER_CLEAR", "PEER_SHARED", "PEER_SKIP", "PEER_OVERWRITE",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -403,6 +406,13 @@ class Manager(ParentManager):
     def on_request_finished(self, req):
         if req.req_id == "foreground-cancel" and not os.getenv("KV_TEST_CANCEL_PIN"):
             self.pinned.clear()
+        if req.req_id == "foreground-peer":
+            if os.getenv("KV_TEST_PEER_CLEAR"): self.pinned.clear()
+            elif os.getenv("KV_TEST_PEER_SHARED"): self.pinned.difference_update(self.peer)
+            elif not os.getenv("KV_TEST_PEER_LEAK"): self.pinned.difference_update(self.peer - self.held)
+            if os.getenv("KV_TEST_PEER_OVERWRITE"):
+                self.view = memoryview(bytearray(self.view))
+                self.view[4096] ^= 1
         if os.getenv("KV_TEST_ORPHAN_REQ"): self._req_state = {req.req_id: req}
         if os.getenv("KV_TEST_ORPHAN_JOB"): self._jobs = {999: req}
         if ((os.getenv("KV_TEST_RELEASE_HIT") and req.req_id == "kvshadow-"+"b"*64)
@@ -480,6 +490,9 @@ class Manager(ParentManager):
         return key not in self.pinned if key in self.resident else None
     def commit_hits(self, keys, req):
         from vllm.v1.metrics.cache_hit_source import CacheHitSource
+        if req.req_id == "foreground-peer":
+            self.held, self.peer = set(self.pinned), set(keys)
+            if os.getenv("KV_TEST_PEER_SKIP"): return dict.fromkeys(keys, CacheHitSource.HOST)
         self.pinned.update(keys)
         if os.getenv("KV_TEST_COMMIT_UNPINNED"): self.pinned.clear()
         if os.getenv("KV_TEST_COMMIT_STALE"): self.pinned.add(self.spec.keys[0])

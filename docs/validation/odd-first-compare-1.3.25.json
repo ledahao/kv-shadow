@@ -1,0 +1,191 @@
+{
+  "schema": "kv-shadow.odd-first-compare.v1",
+  "source": "synthetic",
+  "commit": "0b9b37726da00b1fa2c200565c4fb54e22d96cd1",
+  "python": "3.12.13",
+  "machine": "x86_64",
+  "os": "Darwin",
+  "change": "Change only store order to odd batches then positive even batches then head. Fork and preparation runs also print per-group index lengths before constructing queries.",
+  "trials_per_case": 1,
+  "cases": {
+    "array": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": false,
+      "suffix_tokens": 0,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 131008,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 53.9529,
+          "p95": 59.165
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 54.9788,
+          "p95": 60.0228
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 54.7013,
+          "p95": 58.8662
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 55.6802,
+          "p95": 59.7033
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 121.1
+    },
+    "fork": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 57.5658,
+          "p95": 66.8009
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 58.4661,
+          "p95": 68.1621
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 56.2031,
+          "p95": 64.4383
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 57.2129,
+          "p95": 66.5004
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 124.8
+    }
+  },
+  "preparation": {
+    "unit": "process_time seconds from bench.control.main entry to first Control.decide, including synthesis, ingestion, instrumentation and decoding",
+    "input": "array",
+    "order": "before then after, three times",
+    "before": [
+      {
+        "prepare_cpu_s": 10.0525,
+        "max_endpoints": 1024,
+        "remaining": 1024,
+        "dense_keys": 8,
+        "projections": 9,
+        "rows": 51190
+      },
+      {
+        "prepare_cpu_s": 11.5156,
+        "max_endpoints": 1024,
+        "remaining": 1024,
+        "dense_keys": 8,
+        "projections": 9,
+        "rows": 51190
+      },
+      {
+        "prepare_cpu_s": 11.5553,
+        "max_endpoints": 1024,
+        "remaining": 1024,
+        "dense_keys": 8,
+        "projections": 9,
+        "rows": 51190
+      }
+    ],
+    "after": [
+      {
+        "prepare_cpu_s": 10.2493,
+        "max_endpoints": 1024,
+        "remaining": 1023,
+        "dense_keys": 16376,
+        "projections": 9,
+        "rows": 51190
+      },
+      {
+        "prepare_cpu_s": 11.4257,
+        "max_endpoints": 1024,
+        "remaining": 1023,
+        "dense_keys": 16376,
+        "projections": 9,
+        "rows": 51190
+      },
+      {
+        "prepare_cpu_s": 11.0293,
+        "max_endpoints": 1024,
+        "remaining": 1023,
+        "dense_keys": 16376,
+        "projections": 9,
+        "rows": 51190
+      }
+    ]
+  }
+}

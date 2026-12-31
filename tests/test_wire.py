@@ -31,7 +31,9 @@ class WireTests(unittest.TestCase):
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (20, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (24, 4))
+        self.assertEqual(len(bench.SUITES["odd-first"]), 4)
+        self.assertLess(set(bench.SUITES["odd-first"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["repeat-ack"]), 4)
         self.assertLess(set(bench.SUITES["repeat-ack"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["interleaved"]), 4)
@@ -50,16 +52,18 @@ class WireTests(unittest.TestCase):
                           suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
                           storage_branch=False, late_head=True, reverse_batches=False,
                           interleave_groups="--interleave-groups" in cmd,
+                          odd_first="--odd-first" in cmd,
                           repeated_acks=20479 if "--repeat-ack" in cmd else 0,
                           new_scope=False, expired=False, renew=None, other_scopes=0,
                           metadata_rows=51190, matched_tokens=114688 if drop else 126976 if fork else 131008,
                           peak_rss_mib=10)
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for suite in ("late-head", "interleaved", "repeat-ack"):
+        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first"):
             for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
                         dict(profile="hybrid5"), dict(late_head=False), dict(reference=True),
                         dict(interleave_groups=suite == "late-head"),
+                        dict(odd_first=suite != "odd-first"), dict(odd_first=0),
                         dict(repeated_acks=0 if suite == "repeat-ack" else 1), dict(repeated_acks=False)):
                 with self.subTest(suite=suite, bad=bad), patch.object(bench.subprocess, "run", side_effect=runner):
                     report = bench.measure(suite=suite)
@@ -602,6 +606,37 @@ class WireTests(unittest.TestCase):
                 self.assertEqual(ctl.syntax[self.scope].hashes, self.keys)
             ctl.reset(0)
             self.assertFalse(ctl.index.latest or ctl.index.tails)
+
+    def test_dense_head_can_bridge_evicted_hints_but_never_a_gap(self):
+        from kvshadow.control import ControlIndex
+        ns = ("west", 9)
+        for fault in (None, "expired", "future", "missing", "reparent", "cycle", "other", "sparse"):
+            with self.subTest(fault=fault):
+                idx = ControlIndex()
+                for i in [*range(1, 2048, 2), *range(2, 2048, 2)]:
+                    key, parent = self.keys[i], self.keys[i-1]
+                    idx.rows[ns, key] = (parent, 255, b"", 1000, 1001)
+                    idx.join_batches(ns, dict(hashes=[key], parent=parent, ranks=8), 1001)
+                # Remove the short adjoining hints, leaving only the
+                # endpoint of a range far beyond the 1024-hint limit.
+                end = self.keys[-1]
+                idx.tails.clear()
+                idx.latest.clear()
+                idx.join_batches(ns, dict(hashes=[end], parent=self.keys[-2], ranks=8), 1001)
+                idx.rows[ns, self.keys[0]] = ("", 255, b"", 1002, 1002)
+                idx.runs[ns] = ([self.keys[0]], 1002, 1002)
+                idx.counts[ns] = 2048
+                pos = ns, self.keys[512]
+                if fault == "other":
+                    idx.rows[("west", 8), self.keys[512]] = idx.rows.pop(pos)
+                else:
+                    idx.rows[pos] = ("bad" if fault == "reparent" else end if fault == "cycle"
+                                     else self.keys[511], 254 if fault == "missing" else 255, b"",
+                                     912 if fault == "expired" else 1000, 1003 if fault == "future" else 1001)
+                idx.join_batches(ns, dict(hashes=self.keys[:1], parent="", ranks=8),
+                                 1002, dense=fault != "sparse")
+                self.assertEqual(idx.runs[ns], (self.keys[:1], 1002, 1002) if fault else
+                                 (self.keys, 1000, 1002))
 
     def test_pending_tips_are_evicted_with_their_only_hint(self):
         from kvshadow.control import ControlIndex

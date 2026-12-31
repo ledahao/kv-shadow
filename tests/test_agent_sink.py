@@ -47,6 +47,27 @@ class Agent(unittest.TestCase):
             with Writer(root):
                 self.assertFalse((root / "publish.sock").exists())
 
+    def test_late_receipt_or_expiry_refreshes_replay_protection(self):
+        from unittest.mock import patch
+        for reason in ("scored", "unknown", "expired", "swept"):
+            with self.subTest(reason=reason), patch("kvshadow.agent_sink.MAX_TICKETS", 2):
+                f = Forecast("rev", "m")
+                now = time.monotonic()
+                f.issue("a"*32, 32, 16, now)
+                for digit in "bc":
+                    f.issue(digit*32, 32, 16, now)
+                    f.feedback(dict(ticket=digit*32, count=32, cached=0))
+                self.assertNotIn("a"*32, f.recent)
+                with patch("time.monotonic", return_value=now+(601 if reason in ("expired", "swept") else 1)):
+                    if reason == "swept":
+                        f.expire()
+                    else:
+                        f.feedback(dict(ticket="a"*32, count=32, cached=None if reason == "unknown" else 16))
+                self.assertFalse(f.pending)
+                self.assertEqual(len(f.recent), 2)
+                with self.assertRaises(ValueError):
+                    f.issue("a"*32, 32, 0, now+602)
+
     def test_ticket_admission_resumes_after_expiry_or_receipt(self):
         from unittest.mock import patch
         with patch("kvshadow.agent_sink.MAX_TICKETS", 1):

@@ -13,7 +13,8 @@ CASES = {
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
     **{f"{mode}_{case}": ["--profile", "mixed10", "--batch", "8", "--late-head", *order, *opts]
        for mode, order in (("late_head", []), ("interleaved", ["--interleave-groups"]),
-                           ("repeat_ack", ["--interleave-groups", "--repeat-ack"]))
+                           ("repeat_ack", ["--interleave-groups", "--repeat-ack"]),
+                           ("odd_first", ["--interleave-groups", "--odd-first"]))
        for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
                           ("drop", ["--drop", "interior"]))},
     **{f"reverse_small_{case}": ["--profile", "mixed10", "--batch", "8", "--reverse-batches", *opts]
@@ -59,7 +60,9 @@ CASES = {
 }
 GATE_MS = 5
 SUITES = {"full": tuple(CASES),
-          "reorder": tuple(k for k in CASES if k.startswith(("late_head_", "reverse_", "interleaved_", "repeat_ack_"))),
+          "reorder": tuple(k for k in CASES if k.startswith(
+              ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_"))),
+          "odd-first": tuple(k for k in CASES if k.startswith("odd_first_")),
           "repeat-ack": tuple(k for k in CASES if k.startswith("repeat_ack_")),
           "interleaved": tuple(k for k in CASES if k.startswith("interleaved_")),
           "late-head": tuple(k for k in CASES if k.startswith("late_head_"))}
@@ -108,6 +111,7 @@ def measure(wire_scan=None, suite="full"):
                   and result["storage_branch"] == branch and result["reverse_batches"] == reverse
                   and result["late_head"] == delayed
                   and result["interleave_groups"] is interleaved
+                  and result["odd_first"] is ("--odd-first" in options)
                   and type(result["repeated_acks"]) is int
                   and result["repeated_acks"] == (20479 if "--repeat-ack" in options else 0)
                   and ("--batch" not in options or result["batch"] == int(options[options.index("--batch")+1]))
@@ -136,6 +140,7 @@ def measure(wire_scan=None, suite="full"):
                              other_scopes=others, gpu_branch=result["gpu_branch"], legacy_peer=result["legacy_peer"],
                              storage_branch=branch, reverse_batches=reverse, late_head=delayed,
                              interleave_groups=interleaved, repeated_acks=result["repeated_acks"],
+                             odd_first=result["odd_first"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,

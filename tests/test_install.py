@@ -585,6 +585,29 @@ else:
         self.assertIn("checksum", self.call("install", fail=True)["error"])
         self.assertEqual(list(self.home.iterdir()), [archive])
 
+    def test_offline_archive_never_waits_for_a_stream_or_leaves_staging_without_rm(self):
+        archive = self.home / "operator.fifo"
+        os.mkfifo(archive)
+        self.env["KV_SHADOW_RUNTIME_ARCHIVE"] = str(archive)
+        proc = subprocess.run([REPO / "kv-shadow", "install", "--dry-run"],
+                              env=self.env, cwd=self.home, capture_output=True, timeout=4)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("regular runtime archive", json.loads(proc.stdout)["error"])
+        self.assertFalse(proc.stderr)
+        self.assertTrue(archive.is_fifo())
+        self.assertEqual(list(self.home.iterdir()), [archive])
+        for name in ("dirname", "uname", "mktemp", "stat", "cp"):
+            (self.home / name).symlink_to(shutil.which(name))
+        invalid = self.home / "-runtime.tgz"
+        invalid.write_bytes(b"operator")
+        self.env["KV_SHADOW_RUNTIME_ARCHIVE"] = invalid.name
+        self.assertIn("checksum mismatch", self.call("install", fail=True)["error"])
+        self.env["PATH"] = str(self.home)
+        self.assertIn("cleanup", self.call("install", fail=True)["error"])
+        self.assertEqual(invalid.read_bytes(), b"operator")
+        self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+        self.assertFalse(self.root.exists())
+
     def test_installed_entry_honors_explicit_archive_before_second_install(self):
         self.call("install", "--native", "off", "--hardware", "gb10")
         archive = self.home / "operator.tgz"

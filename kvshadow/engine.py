@@ -127,6 +127,7 @@ def validate(result, expected, backend, hints):
                           api="claim", groups=5, restored_bytes=20480, continuation_bytes=20480,
                           window_bytes=20480, window_chunks=14, initially_empty=True,
                           foreground_host_chunks=14, cancel_released=True, load_released=True,
+                          shared_chunks=9, peer_cancel_isolated=True,
                           byte_exact=True, miss_rejected=True, pending_to_ready=True, pending_work=False)
         if any(not isinstance(result.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", result[k])
                for k in ("python", "version")):

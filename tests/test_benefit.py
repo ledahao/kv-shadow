@@ -10,6 +10,57 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_responses_usage_rejects_multi_turn_or_conflicting_totals(self):
+        case = dict(three_arm_evidence(), source="isolated")
+        row = case["candidate"]["requests"][0]
+        details = dict(cached_tokens=480, input_tokens_per_turn=[512], cached_tokens_per_turn=[480])
+        usage = dict(input_tokens=512, output_tokens=8, total_tokens=520, input_tokens_details=details,
+                     output_tokens_details=dict(output_tokens_per_turn=[8]))
+        row["usage"] = usage
+        self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+        for bad in (dict(prompt_tokens=512), dict(output_tokens=9),
+                    dict(input_tokens_details=dict(details, cached_tokens_per_turn=[0])),
+                    dict(input_tokens_details=dict(details, cached_tokens_per_turn=[480.0])),
+                    dict(input_tokens_details=dict(details, input_tokens_per_turn=[256, 256])),
+                    dict(output_tokens_details=dict(output_tokens_per_turn=[4, 4])),
+                    dict(output_tokens_details=dict(output_tokens_per_turn=[False]))):
+            with self.subTest(change=bad), patch.dict(usage, bad), self.assertRaises(ValueError):
+                report(case)
+        # The nested receipt may use another API for the same turn.
+        row["prefetch"]["usage"] = dict(prompt_tokens=512, prompt_tokens_details=dict(cached_tokens=480))
+        self.assertTrue(report(case)["paired"])
+        row["prefetch"]["usage"]["prompt_tokens_details"]["cached_tokens"] = 0
+        with self.assertRaises(ValueError):
+            report(case)
+
+    def test_chat_usage_is_corroboration_only_and_cannot_conflict_with_engine(self):
+        usage = dict(prompt_tokens=512, completion_tokens=8, total_tokens=520,
+                     prompt_tokens_details=dict(cached_tokens=480, created_cache_tokens=32))
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            row["usage"] = proof["usage"] = usage
+            demand = case["baseline"]["requests"][0]
+            for record in (row, proof, demand):
+                for change in (dict(prompt_tokens=511), dict(prompt_tokens=512.0),
+                               dict(total_tokens=521), dict(total_tokens=False),
+                               dict(completion_tokens=7, total_tokens=519),
+                               dict(prompt_tokens_details=[]),
+                               dict(prompt_tokens_details=dict(cached_tokens=0)),
+                               dict(prompt_tokens_details=dict(cached_tokens=480.0))):
+                    with patch.dict(record, usage=dict(usage, **change)), self.assertRaises(ValueError):
+                        report(case)
+            for details in (None, {}, dict(cached_tokens=None), dict(cached_tokens=480)):
+                with patch.dict(row, usage=dict(usage, prompt_tokens_details=details)):
+                    result = report(case)
+                    if "comparisons" in result:
+                        result = result["comparisons"]["demand_to_candidate"]
+                    self.assertTrue(result["prefetch_attributable"])
+            del row["cached_tokens"]
+            with self.assertRaises(ValueError):
+                report(case)
+
     def test_matching_aggregate_does_not_replace_per_request_cache_splits(self):
         case = dict(evidence(), source="isolated")
         for name, first in (("baseline", 0), ("candidate", 224)):

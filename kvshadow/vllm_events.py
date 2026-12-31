@@ -46,16 +46,65 @@ def native_hash(value):
     return value.hex()
 
 
-def check_prefill(count, cached, *records, consumed=None, offset=None):
+def check_usage(usage, count, cached, output):
+    """Reconcile an optional single-turn API echo, never derive a hit from it."""
+    if not isinstance(usage, dict):
+        raise ValueError("invalid usage")
+    chat = any(k in usage for k in ("prompt_tokens", "completion_tokens", "prompt_tokens_details",
+                                    "completion_tokens_details"))
+    responses = any(k in usage for k in ("input_tokens", "output_tokens", "input_tokens_details",
+                                         "output_tokens_details"))
+    if chat == responses:
+        raise ValueError("ambiguous usage fields")
+    prompt, completion = ("prompt_tokens", "completion_tokens") if chat else ("input_tokens", "output_tokens")
+    if type(usage.get(prompt)) is not int or usage[prompt] != count:
+        raise ValueError("inconsistent usage prompt")
+    generated = usage.get(completion)
+    if generated is not None and (type(generated) is not int or generated < 0
+                                  or output is not None and generated != output):
+        raise ValueError("inconsistent usage output")
+    n = output if generated is None else generated
+    if "total_tokens" in usage:
+        total = usage["total_tokens"]
+        if type(total) is not int or total < count or n is not None and total != count + n:
+            raise ValueError("inconsistent usage total")
+    details = usage.get(prompt + "_details")
+    if details is not None:
+        if not isinstance(details, dict):
+            raise ValueError("invalid prompt token details")
+        hits = details.get("cached_tokens")
+        if hits is not None and (type(hits) is not int or hits != cached):
+            raise ValueError("inconsistent usage cached tokens")
+    if responses:
+        # Agent responses can aggregate several separate inference turns.
+        # A single ticket cannot explain aggregate TTFT or cache use.
+        for name, counters in (("input_tokens_details", (("input_tokens_per_turn", count),
+                                                         ("cached_tokens_per_turn", cached))),
+                               ("output_tokens_details", (("output_tokens_per_turn", n),))):
+            detail = usage.get(name)
+            if detail is None:
+                continue
+            if not isinstance(detail, dict):
+                raise ValueError("invalid usage details")
+            for key, expected in counters:
+                turns = detail.get(key, [])
+                if (not isinstance(turns, list) or len(turns) > 1
+                        or turns and (type(turns[0]) is not int or turns[0] != expected)):
+                    raise ValueError("expected single-turn usage")
+
+
+def check_prefill(count, cached, *records, consumed=None, offset=None, output=None):
     """Validate optional per-request vLLM counters and return external hits or None.
 
-    Accept num_cached_tokens from RequestOutput or the flat/nested counters
-    of PrefillStats. A connector transfer cannot consume device-only hits.
+    Check API usage, RequestOutput and flat/nested PrefillStats.
+    Usage is optional corroboration. It cannot authorize consumption.
     """
     fields = ("num_prompt_tokens", "num_cached_tokens", "num_computed_tokens",
               "num_local_cached_tokens", "num_external_cached_tokens")
     values = {}
     for record in records:
+        if record.get("usage") is not None:
+            check_usage(record["usage"], count, cached, output)
         if "prefill_stats" in record:
             stats = record["prefill_stats"]
             if not isinstance(stats, dict) or not all(k in stats for k in fields):

@@ -137,6 +137,7 @@ case "$parent" in
     *) parent="$(pwd -P)/$parent" ;;
 esac
 command -v stat >/dev/null || fail "Supply stat to verify the private staging directory"
+command -v rm >/dev/null || fail "Supply rm for private staging cleanup"
 tmp=$(mktemp -d "$parent/kv-bootstrap.XXXXXXXX") || fail "Cannot create private staging directory"
 bootstrap_identity() {
     [ -d "$tmp" ] && [ ! -L "$tmp" ] || return 1
@@ -160,7 +161,10 @@ asset="python-build-standalone/releases/download/20260414/cpython-3.12.13%2B2026
 url="https://releases.astral.sh/github/$asset"
 fallback="https://github.com/astral-sh/$asset"
 if [ -n "${KV_SHADOW_RUNTIME_ARCHIVE:-}" ]; then
-    cp "$KV_SHADOW_RUNTIME_ARCHIVE" "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
+    archive=$KV_SHADOW_RUNTIME_ARCHIVE
+    case "$archive" in -*) archive="./$archive" ;; esac
+    [ -f "$archive" ] || fail "Supply a regular runtime archive file"
+    cp "$archive" "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
 elif [ -f "$base/$pkg" ]; then
     cp "$base/$pkg" "$tmp/runtime.tgz" || fail "Cannot read bundled runtime"
 elif [ "${KV_SHADOW_OFFLINE:-0}" = 1 ]; then

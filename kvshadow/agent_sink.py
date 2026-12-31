@@ -35,12 +35,16 @@ class Receipts:
                 self.stats["ticket_limit"] += 1
                 raise ValueError("pending ticket limit")
 
+    def remember(self, ticket):
+        self.recent[ticket] = None
+        self.recent.move_to_end(ticket)
+        if len(self.recent) > MAX_TICKETS:
+            self.recent.popitem(last=False)
+
     def issue(self, ticket, n, predicted, now):
         self.validate_ticket(ticket)
         self.stats["issued"] += 1
-        self.recent[ticket] = None
-        if len(self.recent) > MAX_TICKETS:
-            self.recent.popitem(last=False)
+        self.remember(ticket)
         self.pending[ticket]=(now,n,predicted)
 
     def feedback(self,event):
@@ -55,6 +59,7 @@ class Receipts:
         q=event["cached"]
         if item and time.monotonic() - item[0] > 600:
             del self.pending[ticket]
+            self.remember(ticket)
             self.stats["expired"] += 1
             return
         if (not item or (item[1] is not None and event["count"]!=item[1])
@@ -63,6 +68,7 @@ class Receipts:
             self.stats["unmatched"]+=1
             return
         del self.pending[ticket]
+        self.remember(ticket)
         if q is None:
             self.stats["unknown_cache"] += 1
             return
@@ -75,7 +81,7 @@ class Receipts:
     def expire(self):
         now = time.monotonic()
         while self.pending and now - next(iter(self.pending.values()))[0] > 600:
-            self.pending.popitem(last=False)
+            self.remember(self.pending.popitem(last=False)[0])
             self.stats["expired"] += 1
 
     def report(self):

@@ -142,7 +142,7 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                 state = getattr(manager, name)
                 check(isinstance(state, (dict, set)) and not state, "unreleased native state")
 
-    def probe(name, order=None, *, empty=False, foreground=False, cancel=False):
+    def probe(name, order=None, *, empty=False, foreground=False, cancel=False, held=(), peer=None):
         # Keep the oracle independent even if prepare_load mutates its input.
         if order is None:
             order = range(len(keys))
@@ -154,8 +154,9 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
 
         def pins(pinned):
             if foreground:
-                # No other request can be holding any of the fixture's keys.
-                check(all(primary.is_evictable(k) is (not (pinned and k in original))
+                # A second request may cancel while the first is loading.
+                # Releasing shared chunks must not free the other reader's pins.
+                check(all(primary.is_evictable(k) is (not (k in held or pinned and k in original))
                           for k in all_keys), "wrong foreground pins")
 
         pins(False)
@@ -177,6 +178,9 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                 transfer = owner.prepare_load(selected, req)
                 try:
                     pins(True)
+                    if peer is not None:
+                        probe("foreground-peer", peer, foreground=True, cancel=True, held=original)
+                        pins(True)
                     view = primary.get_kv_memoryview().cast("B")
                     width = profile["block_bytes"]
                     slots = transfer.chunk_ids
@@ -376,10 +380,18 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
         settled()
         probe("foreground-load", active[::-1], foreground=True)
         settled()
+        # Two turns share nine blocks. The earlier turn needs the old
+        # sliding-window head plus those nine. Cancelling it while the
+        # longer load is outstanding must release exactly one extra block.
+        shared = len(set(active).intersection(order))
+        check(shared == 9 and len(order) == 10, "unexpected shared prefix")
+        probe("foreground-shared", active, foreground=True, peer=order)
+        settled()
         return dict(api=profile["api"], groups=groups, restored_bytes=sum(map(len, payload[:groups])),
                     continuation_bytes=sum(map(len, payload[groups:2*groups])),
                     window_bytes=sum(map(len, payload[2*groups:])), window_chunks=len(active),
                     foreground_host_chunks=len(active), cancel_released=True, load_released=True,
+                    shared_chunks=shared, peer_cancel_isolated=True,
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
     finally:

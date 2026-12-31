@@ -41,6 +41,8 @@ def main():
                         help="with --late-head, alternate groups over aligned ranges of --batch dense blocks")
     parser.add_argument("--repeat-ack", action="store_true",
                         help="with --interleave-groups, replay the final rank of every store batch")
+    parser.add_argument("--odd-first", action="store_true",
+                        help="with --interleave-groups, deliver odd ranges then even ranges then the head")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -82,6 +84,8 @@ def main():
         parser.error("--interleave-groups requires --late-head and a multiple of 8 dense blocks")
     if args.repeat_ack and not args.interleave_groups:
         parser.error("--repeat-ack requires --interleave-groups")
+    if args.odd_first and not args.interleave_groups:
+        parser.error("--odd-first requires --interleave-groups")
     if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
                               or args.new_scope or args.refresh or args.renew or args.expired):
         parser.error("use 1..128 other scopes with a live mixed10 fixture")
@@ -143,7 +147,10 @@ def main():
         if args.interleave_groups:
             streams = [(g, g.tokens // unit, keys[g.tokens//unit-1::g.tokens//unit])
                        for g in layout.groups]
-            for start in [*range(args.batch, len(keys), args.batch), 0]:
+            starts = range(args.batch, len(keys), args.batch)
+            if args.odd_first:
+                starts = [*starts[::2], *starts[1::2]]
+            for start in [*starts, 0]:
                 for group, stride, hashes in streams:
                     if start // stride < len(hashes):
                         yield group, hashes, start // stride, args.batch // stride
@@ -294,7 +301,7 @@ def main():
                               gpu_branch=args.gpu_branch, legacy_peer=args.legacy_peer,
                               storage_branch=args.storage_branch, reverse_batches=args.reverse_batches,
                               late_head=args.late_head, interleave_groups=args.interleave_groups,
-                              repeated_acks=repeated_acks,
+                              repeated_acks=repeated_acks, odd_first=args.odd_first,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

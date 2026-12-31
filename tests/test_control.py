@@ -330,6 +330,50 @@ class ControlTests(unittest.TestCase):
                              warm_tokens=decision["warm_tokens"], warm_offset=decision["warm_offset"]))
         self.assertIsNone(ok["consumed"])
 
+    def test_full_controller_protects_dispatch_and_allows_advice_turnover(self):
+        with patch("kvshadow.control.MAX_TICKETS", 2):
+            ctl = self.open(True)
+            channel = unittest.mock.Mock()
+            channel.receipts.return_value = []
+            channel.submit.return_value = channel.bound.return_value = True
+            ctl.channels["west"] = channel
+            first = dict(self.query, tool_remaining_ms=200)
+            self.assertTrue(ctl.handle(first)["submitted"])
+            for digit in "23":
+                self.assertFalse(ctl.handle(dict(self.query, ticket=digit*64))["submitted"])
+            self.assertEqual(list(ctl.tickets), [first["key"], "3"*64])
+            self.assertEqual(ctl.stats["advice_evicted"], 1)
+            self.assertTrue(ctl.handle(dict(first, ticket="4"*64))["submitted"])
+            pending = list(ctl.tickets)
+            self.assertTrue((self.root / first["key"]).exists())
+            for query in (first, self.query):
+                self.assertEqual(ctl.handle(dict(query, ticket="5"*64)),
+                                 dict(action="fallback", reason="ticket_limit", submitted=False))
+            self.assertFalse((self.root / first["key"]).exists())
+            self.assertEqual(list(ctl.tickets), pending)
+            self.assertEqual((channel.submit.call_count, ctl.stats["ticket_limit"],
+                              ctl.stats["expired"]), (2, 2, 0))
+            ctl.handle(dict(self.feedback, consumed_tokens=0, request_mono=time.monotonic()))
+            with self.assertRaises(ValueError):
+                ctl.handle(first)
+            self.assertTrue(ctl.handle(dict(first, ticket="5"*64))["submitted"])
+
+    def test_chat_usage_mismatch_does_not_close_ticket_or_train_history(self):
+        ctl = self.open()
+        ctl.handle(dict(self.query, tool_remaining_ms=200))
+        usage = dict(prompt_tokens=512, completion_tokens=8, total_tokens=520,
+                     prompt_tokens_details=dict(cached_tokens=480))
+        for change in (dict(usage=[]), dict(usage=dict(usage, prompt_tokens=511)),
+                       dict(usage=dict(usage, prompt_tokens_details=dict(cached_tokens=0))),
+                       dict(usage=usage, output_tokens=9), dict(usage=usage, output_tokens=True),
+                       dict(usage=usage, cached_tokens=None)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                ctl.handle(dict(self.feedback, **change))
+        self.assertEqual(len(ctl.tickets), 1)
+        self.assertFalse(ctl.history["west"])
+        self.assertIsNone(ctl.handle(dict(self.feedback, usage=usage, output_tokens=8))["consumed"])
+        self.assertEqual(ctl.history["west"]["hit"], 1)
+
     def test_old_replica_receipt_does_not_train_or_close_ticket(self):
         ctl = self.open()
         ctl.handle(dict(self.query, tool_remaining_ms=250))
