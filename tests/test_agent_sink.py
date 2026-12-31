@@ -300,6 +300,31 @@ class Agent(unittest.TestCase):
                         sink.run(lambda state: Path(sink.server_address).unlink())
                 self.assertTrue(sink.failed and sink.stopping)
 
+    def test_ready_rechecks_summary_before_notifying_and_accepting(self):
+        from unittest.mock import patch
+        for phase in ("before", "during"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                states = []
+                with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                    sink.save_summary()
+                    def replace():
+                        sink.summary.unlink()
+                        sink.summary.write_text("operator")
+                    def notify(state):
+                        states.append(state)
+                        if phase == "during":
+                            replace()
+                    if phase == "before":
+                        replace()
+                    with patch.object(sink, "handle_request", side_effect=AssertionError):
+                        sink.run(notify)
+                    self.assertTrue(sink.failed and sink.stopping)
+                    self.assertEqual(states, [] if phase == "before" else ["ready"])
+                with Writer(root):
+                    self.assertEqual((root / "summary.json").read_text(), "operator")
+                    self.assertFalse((root / "publish.sock").exists())
+
     def test_final_drain_publication_rechecks_both_owners(self):
         from unittest.mock import patch
         for name in ("publish.sock", "summary.json"):
@@ -555,6 +580,7 @@ class Agent(unittest.TestCase):
             binary = root / "blocked"
             binary.write_text(f"#!{sys.executable}\n"
                               "import pathlib, sys, time\n"
+                              "pathlib.Path(__file__).with_name('started').touch()\n"
                               "sys.stdin.readline()\n"
                               "pathlib.Path(__file__).with_name('busy').touch()\n"
                               "time.sleep(20)\n")
@@ -568,6 +594,14 @@ class Agent(unittest.TestCase):
                 try:
                     self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                     self.assertEqual(json.loads(proc.stdout.readline())["state"], "ready")
+                    # Listener readiness is independent of the synthetic
+                    # interpreter's startup. Keep startup outside both the
+                    # request and drain budgets, and still require real I/O.
+                    startup = time.monotonic() + 7
+                    while (not (root / "started").exists() and proc.poll() is None
+                           and time.monotonic() < startup):
+                        time.sleep(.01)
+                    self.assertTrue((root / "started").exists(), "fixture tokenizer did not start")
                     with socket.socket(socket.AF_UNIX) as client:
                         client.settimeout(2)
                         client.connect(str(root / "publish.sock"))

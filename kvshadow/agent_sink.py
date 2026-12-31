@@ -312,6 +312,11 @@ class Sink(LocalServer):
             self.failed = self.stopping = True
         return False
 
+    def ready_to_serve(self):
+        # Publishing readiness can block on the Nexus pipe. Check both
+        # before the notification and before accepting the first stream.
+        return self.can_accept()
+
     def handle_timeout(self):
         # Detect a missing or replaced report even without incoming traffic.
         # An idle writer must not advertise a stale running/draining state.

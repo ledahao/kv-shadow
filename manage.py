@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.27"
+VERSION = "1.3.28"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -520,13 +520,15 @@ def self_test(root, py):
                         for k, value in expected.items()), "P0 smoke totals differ")
 
 
-def tier(stage, root, c):
+def tier(stage, root, c, owned):
     from kvshadow.nvme.shadow_resources import workers
     cache = stage / "cache"
     cache.mkdir()
+    owned[cache] = identity(cache)
     for name in ("index.sqlite", "io.jsonl"):
-        (cache / name).touch(mode=0o600, exist_ok=False)
-    with (cache / "arena").open("xb") as f:
+        with stage_file(cache / name, owned):
+            pass
+    with stage_file(cache / "arena", owned) as f:
         os.posix_fallocate(f.fileno(), 0, c["disk_mib"] << 20)
     # Use a disposable file on the target filesystem, never live KV.
     code = """
@@ -555,7 +557,7 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp:
                  secondary_tiers=[manager])
     connector = dict(kv_connector="OffloadingConnector", kv_role="kv_both",
                      kv_connector_extra_config=extra)
-    (stage / "kv-transfer.json").write_text(json.dumps(connector, indent=2) + "\n")
+    return connector
 
 
 def timer_paths(root):
@@ -584,14 +586,14 @@ def check_timer(root, existing):
             raise ValueError(f"missing managed unit {link.name}")
 
 
-def timer_files(stage, root, c):
+def timer_files(stage, root, c, owned):
     name = timer_paths(root)[0][0].name
-    (stage / "poll.service").write_text(
+    stage_text(stage / "poll.service", owned,
         "[Unit]\nDescription=KV Shadow read-only collector\n"
         "[Service]\nType=oneshot\nUMask=0077\nNoNewPrivileges=yes\nNice=15\n"
         "MemoryMax=128M\nCPUQuota=20%\nTimeoutStartSec=55\n"
         f"ExecStart={root}/kv-shadow sample\n")
-    (stage / "poll.timer").write_text(
+    stage_text(stage / "poll.timer", owned,
         "[Unit]\nDescription=KV Shadow observation\n[Timer]\n"
         f"OnActiveSec=15s\nOnUnitInactiveSec={c['interval']}s\nAccuracySec=2s\nUnit={name}\n")
 
@@ -928,6 +930,50 @@ def verify_engine(root, d):
                 "vLLM sources or interface changed since installation")
 
 
+@contextlib.contextmanager
+def stage_file(path, owned):
+    """Claim only the inode we created, even after an interrupted write."""
+    with path.open("xb") as f:
+        try:
+            yield f
+        finally:
+            try:
+                f.flush()
+            finally:
+                st = os.fstat(f.fileno())
+                owned[path] = (st.st_dev, st.st_ino, st.st_ctime_ns)
+
+
+def stage_text(path, owned, text):
+    with stage_file(path, owned) as f:
+        f.write(text.encode("utf-8"))
+
+
+def stage_runtime(runtime, destination, owned):
+    """Stream the private interpreter without following or replacing links."""
+    for here, dirs, files in os.walk(runtime, onerror=raise_walk):
+        folder = destination / Path(here).relative_to(runtime)
+        folder.mkdir()
+        owned[folder] = identity(folder)
+        for name in dirs:
+            if (Path(here) / name).is_symlink():
+                files.append(name)
+        for name in files:
+            src, dst = Path(here) / name, folder / name
+            if src.is_symlink():
+                target = os.readlink(src)
+                require(not os.path.isabs(target) and src.resolve().is_relative_to(runtime),
+                        "unexpected private runtime link")
+                dst.symlink_to(target)
+                owned[dst] = ("link", file_stamp(dst))
+            else:
+                require(src.is_file(), "unexpected private runtime object")
+                with src.open("rb") as source, stage_file(dst, owned) as out:
+                    shutil.copyfileobj(source, out, length=256 << 10)
+                    if os.fstat(source.fileno()).st_mode & stat.S_IXUSR:
+                        os.fchmod(out.fileno(), 0o700)
+
+
 def stage_sources(stage, src, private, hardware, owned):
     """Create the initial tree exclusively, including on a partial copy."""
 
@@ -945,14 +991,10 @@ def stage_sources(stage, src, private, hardware, owned):
         path = stage / name
         folder(path.parent)
         # Never truncate a file that arrived between two package copies.
-        with path.open("xb", buffering=0) as f:
-            try:
-                require(f.write(data) == len(data), "short installation write")
-                if executable:
-                    os.fchmod(f.fileno(), 0o700)
-            finally:
-                st = os.fstat(f.fileno())
-                owned[path] = (st.st_dev, st.st_ino, st.st_ctime_ns)
+        with stage_file(path, owned) as f:
+            require(f.write(data) == len(data), "short installation write")
+            if executable:
+                os.fchmod(f.fileno(), 0o700)
         if expected is not None:
             require(sha(path) == expected, "source changed during installation")
 
@@ -976,6 +1018,8 @@ def verify_copies(stage, owned):
             expected = owned.get(path)
             require(expected is not None and not path.is_mount() and
                     (stat.S_ISDIR(st.st_mode) and [st.st_dev, st.st_ino] == expected
+                     or stat.S_ISLNK(st.st_mode) and st.st_nlink == 1
+                     and expected == ("link", file_stamp(path))
                      or stat.S_ISREG(st.st_mode) and st.st_nlink == 1
                      and (st.st_dev, st.st_ino, st.st_ctime_ns) == expected),
                     "unexpected files during installation copy")
@@ -1050,7 +1094,6 @@ def install(root, args):
         stage_sources(stage, src, private,
                       c["hardware"] if c["kv_policy"] == "native_nvme_only" else None, copying)
         verify_copies(stage, copying)
-        copying = None
         native = []
         if c["native"] != "off" or c["wire_scan"] != "off":
             # Only compiler outputs explicitly reported by their build
@@ -1072,6 +1115,7 @@ def install(root, args):
                             and file.stat().st_nlink == 1 and not file.is_mount(),
                             "unexpected compiler output")
                     compiling[path] = sha(file)
+                    copying[file] = file_stamp(file)
                     native.append(name)
                 verify_build()
             compiling = None
@@ -1079,20 +1123,21 @@ def install(root, args):
             runtime = runtime.resolve()
             require(runtime == Path(sys.base_prefix).resolve() and runtime.name == "python",
                     "untrusted runtime path")
-            shutil.copytree(runtime, stage / "python", symlinks=True)
+            stage_runtime(runtime, stage / "python", copying)
         if c["disk_mib"]:
-            tier(stage, root, c)
+            connector = tier(stage, root, c, copying)
         elif c["generation"]:
             from kvshadow import native as backend
-            (stage / "kv-transfer.json").write_text(json.dumps(backend.connector(c), indent=2) + "\n")
+            connector = backend.connector(c)
+        if c["generation"]:
+            stage_text(stage / "kv-transfer.json", copying, json.dumps(connector, indent=2) + "\n")
         if c["systemd"]:
-            timer_files(stage, root, c)
+            timer_files(stage, root, c, copying)
         d = dict(schema=SCHEMA, prefix=str(root), version=VERSION, uid=os.getuid(),
                  source=src, config=c, identity=identity(stage), private_runtime=private,
                  native=native, created_dirs=list(map(str, created)),
                  engine_check=None, tracks_outputs=True, state={"run": identity(stage / "run")})
-        with (stage / RECEIPTS).open("x") as f:
-            json.dump(dict(instance=d["identity"], files={}), f)
+        stage_text(stage / RECEIPTS, copying, json.dumps(dict(instance=d["identity"], files={})))
         if c["disk_mib"]:
             d["state"]["cache"] = identity(stage / "cache")
             d["arena"] = identity(stage / "cache/arena")
@@ -1100,8 +1145,11 @@ def install(root, args):
                                 for n in ("index.sqlite", "io.jsonl")}
         # Freeze the inventory before the subprocess. Neither success nor
         # failure permits adopting its extra files or deleting a local edit.
+        verify_copies(stage, copying)
         d["files"] = inventory(stage)
+        verify_copies(stage, copying)
         sealed = file_stamp(stage / RECEIPTS)
+        copying = None
         if c["vllm_python"]:
             from kvshadow.native import probe
 

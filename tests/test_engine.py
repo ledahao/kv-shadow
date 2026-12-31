@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import manage
-from kvshadow.engine import fingerprint, run_check, validate, verify_receipt
+from kvshadow.engine import fingerprint, probe_identity, run_check, validate, verify_receipt
 from kvshadow.native import probe
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -235,10 +235,18 @@ class OffloadingSpecFactory:
         self.assertIs(comparison["matches_reference"], True)
         self.assertFalse(comparison["origin_verified"] or comparison["engine_executed"])
         self.assertEqual(comparison["source_sha256"], expected)
+        self.assertEqual(ok["probe_bundle_sha256"], probe_identity())
+        self.assertEqual(comparison["probe_bundle_sha256"], probe_identity())
+        old = dict(ok)
+        del old["probe_bundle_sha256"]
+        self.cli(*verify, raw=json.dumps(old).encode(), fail=True)
+        with patch("kvshadow.engine.probe_identity", return_value="0"*64):
+            with self.assertRaisesRegex(ValueError, "incomplete engine receipt"):
+                verify_receipt(raw, reference, expected)
         with patch("kvshadow.engine.subprocess.run") as child:
             for change in (dict(ok=1), dict(action="other"), dict(plugin_in_target_process=1),
                            dict(version="different"), dict(python="0.1"), dict(source_files=1000),
-                           dict(source_sha256="a"*64), dict(extra=True)):
+                           dict(probe_bundle_sha256="a"*64), dict(source_sha256="a"*64), dict(extra=True)):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     verify_receipt(json.dumps(dict(ok, **change)).encode(), reference, expected)
             for bad in (b'{"ok":false,' + raw[1:], raw + b" " * 4096):

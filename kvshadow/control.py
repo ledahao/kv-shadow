@@ -122,13 +122,22 @@ def prediction_keys(event, size, count, prior, now, *, segmented=False):
 
 class ControlIndex(Index):
     """Process-local keys compare the full identity without serializing it."""
-    namespace = staticmethod(Index.identity)
+
+    def namespace(self, row):
+        # Independent JSON events carry equal but distinct strings. Share the
+        # full tuple across batches so a projected lookup rarely has to walk
+        # all 12 fields. A cache miss still uses ordinary tuple equality.
+        ns = self.identity(row)
+        if len(self.namespaces) >= 128 and ns not in self.namespaces:
+            self.namespaces.clear()
+        return self.namespaces.setdefault(ns, ns)
 
     def __init__(self):
         super().__init__(None, limit=65536, ttl=90)
 
     def reload(self):
         super().reload()
+        self.namespaces = {}
         self.tails = OrderedDict()
         # One pointer per namespace with outstanding hints, bounded by
         # tails itself. Interleaved groups never displace each other's tip.

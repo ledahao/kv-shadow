@@ -149,6 +149,9 @@ class LocalServer(socketserver.UnixStreamServer):
     def draining(self, notify):
         return False
 
+    def ready_to_serve(self):
+        return True
+
     def run(self, notify=None):
         # CLI only. Finish the current handler on SIGTERM, never interrupt a
         # summary write. shutdown() would deadlock in the server's own thread.
@@ -165,10 +168,14 @@ class LocalServer(socketserver.UnixStreamServer):
                     self.listener_lost()
                     break
                 if not ready and notify:
+                    if not self.ready_to_serve():
+                        break
                     notify("ready")
                     ready = True
                     if not self.owns_listener():
                         self.listener_lost()
+                        break
+                    if not self.ready_to_serve():
                         break
                 if self.drain_at is not None and not self.draining(notify):
                     break

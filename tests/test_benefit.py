@@ -10,6 +10,31 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_cross_arm_tool_counts_must_agree_per_pair(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            def usage(n):
+                return dict(input_tokens=512, output_tokens_details=dict(tool_output_tokens_per_turn=[n]))
+            proof = case["candidate"]["requests"][0]["prefetch"]
+            proof["usage"] = usage(24)
+            # Missing counters remain optional in old traces.
+            self.assertTrue(report(case)["paired"])
+            for arm in ("baseline", "recompute"):
+                if arm not in case:
+                    continue
+                row = case[arm]["requests"][0]
+                for n in (0, 23):
+                    row["usage"] = usage(n)
+                    result = report(case)
+                    self.assertEqual(result["excluded_reason"], "different_tool_output_tokens")
+                    self.assertFalse(result["paired"])
+                    for diff in result.get("comparisons", {"pair": result}).values():
+                        self.assertIsNone(diff["cost_saving_pct"])
+                        self.assertIsNone(diff["paired_ttft_delta_ms"])
+                        self.assertFalse(diff["prefetch_attributable"])
+                row["usage"] = usage(24)
+                self.assertTrue(report(case)["paired"])
+
     def test_engine_and_request_tool_output_must_agree(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

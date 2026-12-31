@@ -107,7 +107,12 @@ def check_usage(usage, count, cached, output):
 
 
 def check_prefill(count, cached, *records, consumed=None, offset=None, output=None):
-    """Validate optional per-request vLLM counters and return external hits or None.
+    """Validate one engine request and return the external hit count when known."""
+    return prefill_counts(count, cached, *records, consumed=consumed, offset=offset, output=output)[0]
+
+
+def prefill_counts(count, cached, *records, consumed=None, offset=None, output=None):
+    """Return external cache and tool output counts, independently optional.
 
     Check API usage, RequestOutput and flat/nested PrefillStats.
     Usage is optional corroboration. It cannot authorize consumption.
@@ -139,22 +144,22 @@ def check_prefill(count, cached, *records, consumed=None, offset=None, output=No
                         or values.setdefault(key, value) != value):
                     raise ValueError("invalid prefill counter")
     if not values:
-        return
+        return None, tool_total
     if values.get("num_prompt_tokens", count) != count:
         raise ValueError("inconsistent prompt length")
     if values.keys() == {"num_prompt_tokens"}:
-        return
+        return None, tool_total
     if (type(cached) is not int or values.get("num_cached_tokens", cached) != cached
             or values.get("num_computed_tokens", count - cached) != count - cached):
         raise ValueError("inconsistent cached tokens")
     local, external = values.get("num_local_cached_tokens"), values.get("num_external_cached_tokens")
     if local is None and external is None:
-        return
+        return None, tool_total
     if local is None or external is None or local + external != cached:
         raise ValueError("inconsistent cache split")
     if consumed is not None and (consumed > external or offset is not None and offset < local):
         raise ValueError("consumption outside external cache")
-    return external
+    return external, tool_total
 
 
 def validate_request(request, block_tokens, cache_salt):

@@ -19,6 +19,21 @@ from .hardware import require_tier
 from .wire import parse
 
 
+def probe_identity():
+    """Bind readback to the same packaged probe and its local dependencies."""
+    folder = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for name in ("__init__", "agent_tier", "engine", "hardware", "hints", "layout",
+                 "native", "readback", "wire"):
+        path = folder / (name + ".py")
+        if path.resolve(strict=True) != path or not path.is_file():
+            raise ValueError("unexpected readback probe path")
+        digest.update(path.name.encode("ascii") + b"\0")
+        with path.open("rb") as f:
+            digest.update(hashlib.file_digest(f, "sha256").digest())
+    return digest.hexdigest()
+
+
 def fingerprint(root):
     """Use the same relative paths and file order as the captured engine checks."""
     root = root.resolve(strict=True)
@@ -97,8 +112,12 @@ def child(folder, source, expected, backend, fd):
     if backend in ("seed", "readback"):
         from .readback import phase
 
+        probe = probe_identity()
         result = phase(expected, scratch=Path(os.environ["TMPDIR"]), source=source,
                        write=backend == "seed", fixture_id=os.environ["KV_SHADOW_FIXTURE_ID"])
+        if probe_identity() != probe:
+            raise ValueError("readback probe changed")
+        result["probe_bundle_sha256"] = probe
     else:
         info = imported_tree(source)
         if expected and expected != info["source_sha256"]:
@@ -107,7 +126,7 @@ def child(folder, source, expected, backend, fd):
         result = dict(schema="kv-shadow.import.v1", backend=backend, api=api, **info)
         if info != imported_tree(source):
             raise ValueError("offload source changed during verification")
-    raw = json.dumps(result, allow_nan=False).encode()
+    raw = json.dumps(result, allow_nan=False, separators=(",", ":")).encode()
     if len(raw) > 1024 or os.write(fd, raw) != len(raw):
         raise ValueError("invalid engine receipt")
 
@@ -133,7 +152,8 @@ def validate(result, expected, backend, hints):
         if any(not isinstance(result.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", result[k])
                for k in ("python", "version")):
             raise ValueError("invalid engine version")
-        fields.update(python=result["python"], version=result["version"])
+        fields.update(python=result["python"], version=result["version"],
+                      probe_bundle_sha256=probe_identity())
     else:
         if result.get("api") not in (("claim", "lookup") if hints else (None,)):
             raise ValueError("unexpected hint protocol")
@@ -184,7 +204,8 @@ def verify_receipt(raw, reference, expected):
         raise ValueError("reader differs from reference")
     return dict(schema="kv-shadow.readback-comparison.v1", source="synthetic",
                 matches_reference=True, engine_executed=False, origin_verified=False,
-                gpu_inference=False, nvme_measured=False, **target)
+                gpu_inference=False, nvme_measured=False,
+                probe_bundle_sha256=checked["probe_bundle_sha256"], **target)
 
 
 @contextmanager
@@ -297,8 +318,8 @@ child(folder, source, expected, backend, int(fd))
                 check()
                 if manifest != check_files(tmp):
                     raise ValueError("file tier changed during native readback")
-                if any(written[k] != result[k] for k in
-                       ("version", "python", "source_files", "source_sha256")):
+                fields = ("version", "python", "source_files", "source_sha256", "probe_bundle_sha256")
+                if any(written[k] != result[k] for k in fields):
                     raise ValueError("writer and reader differ")
             return result
     except (OSError, TypeError, ValueError, RuntimeError, subprocess.SubprocessError):

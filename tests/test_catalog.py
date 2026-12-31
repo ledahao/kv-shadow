@@ -8,6 +8,31 @@ from tools.bench_catalog import request
 
 
 class Catalog(unittest.TestCase):
+    def test_bounded_namespace_and_key_reuse_never_merges_groups(self):
+        from kvshadow.control import ControlIndex
+        idx = ControlIndex()
+        row = dict(request(2), hashes=["a"*64, "b"*64])
+        groups = [dict(row, group=str(i)) for i in range(2)]
+        for rank in range(2):
+            for x in groups:
+                idx.apply(json.loads(json.dumps(dict(x, op="store", rank=rank))))
+        a, b = (idx.namespace(x) for x in groups)
+        self.assertIs(idx.namespace(json.loads(json.dumps(groups[0]))), a)
+        self.assertIsNot(a, b)
+        keys = list(idx.rows)
+        self.assertIs(keys[0][0], keys[1][0])
+        self.assertIs(keys[0][1], keys[2][1])
+        self.assertIs(keys[0][1], idx.rows[keys[3]][0])
+        for i in range(256):
+            idx.namespace(dict(row, tenant=str(i)))
+            self.assertLessEqual(len(idx.namespaces), 128)
+        # Evicting a tuple changes neither existing row equality nor ownership.
+        self.assertIsNot(a, idx.namespace(groups[0]))
+        idx.apply(dict(groups[0], op="drop", rank=1, hashes=row["hashes"][1:]))
+        self.assertEqual([idx.apply(x, validated_lookup=True) for x in groups], [16, 32])
+        idx.reload()
+        self.assertFalse(idx.namespaces or idx.canonical)
+
     def test_transient_identity_isolated_like_v1_persisted_namespace(self):
         from kvshadow.control import ControlIndex
         idx = ControlIndex()

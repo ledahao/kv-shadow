@@ -2,7 +2,12 @@
 # Run from a release or from the private installation. Never change system Python.
 set -eu
 umask 077
-base=$(CDPATH='' cd -P "$(dirname "$0")" && pwd)
+# Use the shell's path split even on minimal hosts without dirname.
+case "$0" in
+    */*) parent=${0%/*}; parent=${parent:-/} ;;
+    *) parent=. ;;
+esac
+base=$(CDPATH='' cd -P "$parent" && pwd)
 fail() { printf '{"ok":false,"error":"%s"}\n' "$1"; exit 1; }
 # A damaged custom installation must never fall back to the default instance.
 if [ -L "$base/.kv-shadow.json" ]; then
@@ -122,6 +127,7 @@ if [ -n "${HOME:-}" ] && [ ! -f "$base/.kv-shadow.json" ]; then
     esac
 fi
 # Digests from uv 0.11.7's Python distribution metadata. Only unpack a verified archive.
+command -v uname >/dev/null || fail "Supply uname to select a private runtime"
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) target=x86_64-unknown-linux-gnu; sha=3c3427e5628648478da2aa227472c350475a68bc58109f1b43849636a4aecb89 ;;
     Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-gnu; sha=953dcf67ff395d5baff77ef60bc852aaadad4c169e9b8d65dbc40ab9461a13e3 ;;
@@ -138,6 +144,7 @@ case "$parent" in
 esac
 command -v stat >/dev/null || fail "Supply stat to verify the private staging directory"
 command -v rm >/dev/null || fail "Supply rm for private staging cleanup"
+command -v mktemp >/dev/null || fail "Supply mktemp to stage the private runtime"
 tmp=$(mktemp -d "$parent/kv-bootstrap.XXXXXXXX") || fail "Cannot create private staging directory"
 bootstrap_identity() {
     [ -d "$tmp" ] && [ ! -L "$tmp" ] || return 1

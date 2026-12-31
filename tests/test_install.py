@@ -460,6 +460,75 @@ else:
                 self.assertEqual((stage / foreign).read_text(), "operator")
                 stage.rename(self.home / f"saved-copy-{i}")
 
+    def test_runtime_copy_does_not_adopt_or_delete_operator_files(self):
+        import manage
+        runtime = self.home / "python"
+        runtime.mkdir()
+        (runtime / "python3").write_bytes(b"test runtime")
+        args = manage.parser().parse_args(["--bootstrap-runtime", str(runtime), "install",
+                                           "--native", "off", "--wire-scan", "off"])
+        self.addCleanup(os.umask, os.umask(0o077))
+        after = manage.verify_copies
+
+        def insert(stage, owned):
+            after(stage, owned)
+            if not (stage / "python").exists() and not (stage / target).exists():
+                (stage / target).write_bytes(b"operator")
+
+        with patch.object(sys, "base_prefix", str(runtime)), patch.object(manage, "self_test"):
+            for i, target in enumerate(("notes", manage.RECEIPTS, "python", "run/extra")):
+                with self.subTest(target=target), patch.object(manage, "verify_copies", side_effect=insert):
+                    with self.assertRaises(ValueError):
+                        manage.install(self.root, args)
+                    stage, = self.home.glob(".kv-stage-*")
+                    self.assertFalse(self.root.exists())
+                    self.assertEqual((stage / target).read_bytes(), b"operator")
+                    stage.rename(self.home / f"saved-runtime-{i}")
+
+    def test_interrupted_runtime_copy_keeps_only_ambiguous_trees(self):
+        import manage
+        runtime = self.home / "python"
+        runtime.mkdir()
+        (runtime / "python3").write_bytes(b"runtime")
+        (runtime / "python").symlink_to("python3")
+        args = manage.parser().parse_args(["--bootstrap-runtime", str(runtime), "install",
+                                           "--native", "off", "--wire-scan", "off"])
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        def stop(src, dst, **kw):
+            dst.write(b"partial")
+            if foreign:
+                (Path(dst.name).parent / "notes").write_bytes(b"operator")
+            raise OSError("disk error")
+
+        with patch.object(sys, "base_prefix", str(runtime)), patch.object(
+                manage.shutil, "copyfileobj", side_effect=stop):
+            for foreign in (False, True):
+                with self.subTest(foreign=foreign), self.assertRaises(ValueError if foreign else OSError):
+                    manage.install(self.root, args)
+                self.assertFalse(self.root.exists())
+                stages = list(self.home.glob(".kv-stage-*"))
+                self.assertEqual(len(stages), int(foreign))
+                if foreign:
+                    self.assertEqual((stages[0]/"python/notes").read_bytes(), b"operator")
+
+    def test_runtime_link_escape_and_timer_name_conflicts(self):
+        import manage
+        runtime = self.home / "python"
+        runtime.mkdir()
+        (runtime / "external").symlink_to("../operator")
+        (self.home / "operator").write_bytes(b"operator")
+        with self.assertRaisesRegex(ValueError, "runtime link"):
+            manage.stage_runtime(runtime, self.home / "copy", {})
+        self.assertFalse((self.home / "copy/external").is_symlink())
+        for name in ("poll.service", "poll.timer"):
+            stage = self.home / (name + ".d")
+            stage.mkdir()
+            (stage / name).write_bytes(b"operator")
+            with self.assertRaises(FileExistsError):
+                manage.timer_files(stage, self.root, dict(interval=15), {})
+            self.assertEqual((stage / name).read_bytes(), b"operator")
+
     def test_build_cannot_adopt_or_remove_unexpected_files(self):
         import manage
         args = manage.parser().parse_args(["install", "--wire-scan", "auto", "--native", "off"])
@@ -727,6 +796,21 @@ else:
             calls.unlink()
             self.assertFalse(self.root.exists())
             self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+
+    def test_minimal_host_without_dirname_or_bootstrap_tools(self):
+        self.env.update(PATH=str(self.home), KV_SHADOW_PYTHON="")
+        for tool in ("uname", "stat", "rm", "mktemp"):
+            proc = subprocess.run([REPO / "kv-shadow", "install", "--dry-run"], env=self.env,
+                                  cwd=self.home, text=True, capture_output=True, timeout=5)
+            self.assertEqual(proc.returncode, 1)
+            self.assertFalse(proc.stderr)
+            self.assertIn("Supply " + tool, json.loads(proc.stdout)["error"])
+            self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+            (self.home / tool).symlink_to(shutil.which(tool))
+        self.env["KV_SHADOW_PYTHON"] = sys.executable
+        self.assertTrue(self.call("install", "--dry-run")["ok"])
+        for script in ("install.sh", "uninstall.sh", "unstall.sh"):
+            self.assertEqual(self.call("--dry-run", script=script)["action"], script[:-3])
 
     def test_minimal_offline_archive_falls_back_to_cat(self):
         for name in ("dirname", "uname", "mktemp", "stat", "rm"):

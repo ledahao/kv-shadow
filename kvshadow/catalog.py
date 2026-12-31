@@ -151,16 +151,20 @@ class Index:
         parent = run[-1]
         full = self.rows[ns, parent][1]
         now = int(time.time())
+        get = self.rows.get
+        ttl = self.ttl
         for i in range((len(run)+1)*step - 1, len(hashes), step):
             h = hashes[i]
-            row = self.rows.get((ns, h))
+            row = get((ns, h))
             if (not row or row[0] != parent or row[1] != full
-                    or not row[4] <= now < row[3] + self.ttl):
+                    or not row[4] <= now < row[3] + ttl):
                 break
             run.append(h)
             parent = h
-            oldest = min(oldest, row[3])
-            newest = max(newest, row[4])
+            if row[3] < oldest:
+                oldest = row[3]
+            if row[4] > newest:
+                newest = row[4]
         self.runs[ns] = run, oldest, newest
         return len(run)
 
@@ -303,15 +307,19 @@ class Index:
                             oldest, newest = min(observed), max(observed)
                             if newest == now:
                                 newest = now  # share one timestamp per batch
+                            if db is None:
+                                # Store the same immutable keys in rows and
+                                # runs. Groups still own independent masks,
+                                # lifetimes and parent edges.
+                                if len(self.canonical) >= 32768:
+                                    self.canonical.clear()
+                                prev = self.canonical.get(prev, prev)
+                                h = self.canonical.setdefault(h, h)
+                                key = (ns, h)
                         self.payload += len(times)
                         rows[key] = (prev, mask, bytes(times), oldest, newest)
                         self.counts[ns] = self.counts.get(ns, 0) + 1
                         if db is None and mask == full:
-                            # Identical hashes may share an immutable string.
-                            # Residency remains keyed by the namespace.
-                            if len(self.canonical) >= 32768:
-                                self.canonical.clear()
-                            h = self.canonical.setdefault(h, h)
                             info = self.runs.get(ns)
                             # A complete replay can revive an expired chain.
                             # Never inherit its old bounds, or grant one

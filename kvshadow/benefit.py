@@ -4,7 +4,7 @@ import re
 
 from .hints import digest
 from .metrics import economics, ratio, summarize
-from .vllm_events import check_prefill
+from .vllm_events import prefill_counts
 
 
 def validate(value):
@@ -159,6 +159,7 @@ def measure(arm, data, currency, slo, tickets):
     validate(isinstance(series, list) and 0 < len(series) <= 4096)
     indexed = {}
     ttft, prefill, tpot, external = [], [], [], []
+    tool_counts = {}
     compliant = 0
     prompts = outputs = consumed = dispatched = resolved = 0
     earliest_start = 0
@@ -263,9 +264,12 @@ def measure(arm, data, currency, slo, tickets):
         if success:
             proof = evidence or {}
             claimed = proof.get("consumed_ticket") is not None
-            external.append(check_prefill(n, cached, row, proof, output=out,
-                                          consumed=proof.get("tokens") if claimed else None,
-                                          offset=proof.get("warm_offset") if claimed else None))
+            hits, tools = prefill_counts(n, cached, row, proof, output=out,
+                                         consumed=proof.get("tokens") if claimed else None,
+                                         offset=proof.get("warm_offset") if claimed else None)
+            external.append(hits)
+            if tools is not None:
+                tool_counts[key] = tools
         # A serial arm must accommodate uninstrumented requests before,
         # between and after every timestamped request in the given order.
         earliest_start += wall
@@ -285,7 +289,7 @@ def measure(arm, data, currency, slo, tickets):
                    submitted=dispatched, consumed=consumed, resolved=resolved,
                    unresolved=dispatched - resolved, resolution_pct=ratio(resolved, dispatched),
                    consumption_pct=ratio(consumed, resolved), cost=cost)
-    return metrics, indexed, external
+    return metrics, indexed, external, tool_counts
 
 
 def report(data):
@@ -306,11 +310,11 @@ def report(data):
     if triple:
         validate(data["recompute"]["mode"] == "recompute" and data["baseline"]["mode"] == "demand"
                  and data["candidate"]["mode"] in ("prefetch", "adaptive"))
-    arms, rows, external, tickets = {}, {}, {}, set()
+    arms, rows, external, tools, tickets = {}, {}, {}, {}, set()
     names = ("recompute", "baseline", "candidate") if triple else ("baseline", "candidate")
     for name in names:
         arm = data[name]
-        arms[name], rows[name], external[name] = measure(arm, data, currency, slo, tickets)
+        arms[name], rows[name], external[name], tools[name] = measure(arm, data, currency, slo, tickets)
     # Validate all arms together. A third arm with different outputs or missing
     # cache evidence must never leave a favorable comparison in the report.
     left = rows["baseline"]
@@ -334,6 +338,10 @@ def report(data):
         reason = "different_request_scope"
     elif any(v["successful"] != v["requests"] for v in arms.values()):
         reason = "failed_requests"
+    elif any(len({counts[k] for counts in tools.values() if k in counts}) > 1 for k in left):
+        # Optional counters can originate in the ticket or the request.
+        # Even when the baseline omits them, the other two must agree.
+        reason = "different_tool_output_tokens"
     elif any(any(left[k][f] != right[k][f] for f in ("output_digest", "output_tokens", "finish"))
              for right in others for k in left):
         reason = "output_mismatch"

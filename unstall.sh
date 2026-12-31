@@ -1,3 +1,6 @@
 #!/bin/sh
 set -eu
-exec "$(dirname "$0")/kv-shadow" unstall "$@"
+case "$0" in
+    */*) exec "${0%/*}/kv-shadow" unstall "$@" ;;
+    *) exec ./kv-shadow unstall "$@" ;;
+esac
