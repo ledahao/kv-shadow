@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.25"
+VERSION = "1.3.26"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -1268,7 +1268,7 @@ def main(args):
     require(given.is_absolute() and given.name and ".." not in given.parts, "use absolute prefix")
     root = given.parent.resolve(strict=True) / given.name
     require(not root.is_symlink() and root != Path.home().resolve(), "unsafe prefix")
-    require(not any((p / MARK).exists() for p in root.parents), "nested installation")
+    require(not any(os.path.lexists(p / MARK) for p in root.parents), "nested installation")
     require(root.parent.is_dir(), "prefix parent must exist")
     with contextlib.ExitStack() as stack:
         # Directory lock leaves no lock file. Never wait for a concurrent install or sample.

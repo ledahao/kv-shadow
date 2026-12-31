@@ -659,6 +659,17 @@ else:
         self.assertFalse(self.root.exists())
         self.assertEqual(archive.read_bytes(), b"invalid")
 
+    def test_nested_install_refuses_dangling_parent_marker(self):
+        marker = self.home / ".kv-shadow.json"
+        marker.symlink_to("missing")
+        note = self.home / "notes"
+        note.write_text("keep")
+        for args in (("--dry-run",), ()):
+            self.assertIn("nested installation", self.call("install", *args, fail=True)["error"])
+            self.assertFalse(self.root.exists())
+            self.assertEqual(os.readlink(marker), "missing")
+            self.assertEqual(note.read_text(), "keep")
+
     def test_downloader_fallback_is_limited_to_transport_failure(self):
         # No real network or Python executable is visible in this PATH.
         for name in ("dirname", "uname", "mktemp", "stat", "rm"):
@@ -671,6 +682,14 @@ else:
                              "exit 0\n" if name == "wget" else "echo invalid\n"))
             tool.chmod(0o700)
         calls = self.home / "calls"
+        self.assertIn("Supply tar", self.call("install", fail=True)["error"])
+        (self.home / "tar").symlink_to(shutil.which("tar"))
+        checksum = self.home / "sha256sum"
+        checksum.rename(self.home / "saved")
+        self.assertIn("Supply sha256sum", self.call("install", fail=True)["error"])
+        (self.home / "saved").rename(checksum)
+        self.assertFalse(calls.exists())
+        self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
         for code, expected in (("1", ["curl", "curl", "wget", "sha256sum"]),
                                ("0", ["curl", "sha256sum"])):
             self.env["FAIL_CURL"] = code

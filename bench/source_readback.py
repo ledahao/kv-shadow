@@ -136,6 +136,7 @@ def measure(checkout):
               "continuation_bytes", "window_bytes", "window_chunks",
               "foreground_host_chunks", "cancel_released", "load_released",
               "shared_chunks", "peer_cancel_isolated",
+              "peer_load_orders", "shared_slots_stable",
               "initially_empty", "byte_exact", "miss_rejected", "pending_to_ready", "pending_work")
     return dict(schema="kv-shadow.offload-source.v1", source="synthetic", upstream=UPSTREAM,
                 reference="native-109.json", probe_sha256=probe_digest,

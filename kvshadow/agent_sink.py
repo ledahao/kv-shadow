@@ -240,10 +240,11 @@ class Handler(socketserver.StreamRequestHandler):
                         srv.forecast.stats["skipped"] += 1
                         return
                     except (OSError, EOFError, ValueError, RecursionError) as error:
-                        if srv.drain_at is not None and isinstance(error, BrokenPipeError):
+                        if srv.drain_at is not None and isinstance(error, (BrokenPipeError, TimeoutError)):
                             # No further tokenization is allowed. Keep the
                             # writer alive for already-issued tickets only.
-                            srv.forecast.stats["tokenizer_lost_during_drain"] += 1
+                            reason = "timeout" if isinstance(error, TimeoutError) else "lost"
+                            srv.forecast.stats[f"tokenizer_{reason}_during_drain"] += 1
                         else:
                             srv.stopping = srv.failed = True
                         raise

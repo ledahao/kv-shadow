@@ -10,6 +10,21 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_tool_output_usage_cannot_merge_turns_on_one_prefetch_ticket(self):
+        case = dict(three_arm_evidence(), source="isolated")
+        row = case["candidate"]["requests"][0]
+        for record in (row, row["prefetch"]):
+            detail = dict(output_tokens_per_turn=[8], tool_output_tokens=24,
+                          tool_output_tokens_per_turn=[24])
+            record["usage"] = dict(input_tokens=512, output_tokens=8, output_tokens_details=detail)
+            self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
+            for turns, total in (([0, 0], 0), ([23], 24), ([-1], None), ([False], 0),
+                                 ([24], 24.0), (None, 0), ([], -1)):
+                with self.subTest(turns=turns, total=total), patch.dict(
+                        detail, tool_output_tokens_per_turn=turns, tool_output_tokens=total
+                ), self.assertRaises(ValueError):
+                    report(case)
+
     def test_responses_usage_rejects_multi_turn_or_conflicting_totals(self):
         case = dict(three_arm_evidence(), source="isolated")
         row = case["candidate"]["requests"][0]

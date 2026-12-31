@@ -140,6 +140,26 @@ class ControlIndex(Index):
             del self.latest[key[0]]
         return batch
 
+    def dense_endpoint(self, ns, count, fallback):
+        """Find the sole leaf of a shuffled chain, never a residency proof."""
+        # Only on a late dense head with a large gap. A bounded scratch
+        # map of references disappears before the normal backward check.
+        # Do not guess between branches, or include a different namespace.
+        if count > 16384:
+            return fallback
+        # The eviction order of the OrderedDict is immaterial. Iterate
+        # the underlying dict items directly to avoid rehashing each row.
+        children = {entry[0]: key for (scope, key), entry in dict.items(self.rows)
+                    if scope == ns}
+        if len(children) != count:
+            return fallback
+        key = ""
+        for _ in range(count):
+            key = children.get(key)
+            if not key:
+                return fallback
+        return key if key not in children else fallback
+
     def join_batches(self, ns, row, now, *, dense=False):
         """Join out-of-order store batches without retaining a second vector.
 
@@ -192,21 +212,28 @@ class ControlIndex(Index):
         run, low, high = info
         if not high <= now < low + self.ttl:
             return
+        # The newest hint can also be the very first adjoining segment.
+        # Keep it locally across pop_tail so that consuming it doesn't
+        # disable the single bounded recovery below.
+        tip = self.latest.get(ns) if dense and not parent else None
+        hint = self.tails.get(tip) if tip else None
         while len(run) < 16384:
             batch = self.pop_tail((ns, run[-1]))
             if batch:
                 key, size, stamp = batch
                 limit = size
             else:
-                # Separated ranges can overflow the 1024 hints before
-                # any adjacent segments arrive. On completion of a dense
-                # head, try one surviving tip of this namespace once.
-                # Its length says nothing about the missing interval.
-                tip = self.latest.get(ns) if dense and not parent else None
-                limit = min(16384, self.counts.get(ns, 0)) - len(run)
-                if not tip or limit <= 1024:
+                # Separated ranges can overflow the 1024 hints. In random
+                # order the latest ACK may be anywhere inside the chain.
+                count = self.counts.get(ns, 0)
+                limit = min(16384, count) - len(run)
+                if not hint or limit <= 1024:
                     break
-                key, _, stamp = self.pop_tail(tip)
+                self.pop_tail(tip)
+                key, _, stamp = hint
+                if not stamp <= now < stamp + self.ttl:
+                    break
+                key = self.dense_endpoint(ns, count, key)
                 size = None
             if len(run) + limit > 16384 or not stamp <= now < stamp + self.ttl:
                 break

@@ -172,6 +172,9 @@ elif [ "${KV_SHADOW_OFFLINE:-0}" = 1 ]; then
 else
     command -v curl >/dev/null || command -v wget >/dev/null ||
         fail "Supply curl, wget or KV_SHADOW_RUNTIME_ARCHIVE"
+    command -v tar >/dev/null || fail "Supply tar before downloading the runtime"
+    command -v sha256sum >/dev/null || command -v shasum >/dev/null ||
+        fail "Supply sha256sum or shasum before downloading the runtime"
     download() {
         for tool in curl wget; do
             command -v "$tool" >/dev/null || continue

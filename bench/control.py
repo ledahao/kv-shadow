@@ -43,6 +43,8 @@ def main():
                         help="with --interleave-groups, replay the final rank of every store batch")
     parser.add_argument("--odd-first", action="store_true",
                         help="with --interleave-groups, deliver odd ranges then even ranges then the head")
+    parser.add_argument("--shuffle-seed", type=int,
+                        help="shuffle non-head ranges with a fixed 32-bit seed before delivering the head")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -86,6 +88,9 @@ def main():
         parser.error("--repeat-ack requires --interleave-groups")
     if args.odd_first and not args.interleave_groups:
         parser.error("--odd-first requires --interleave-groups")
+    if args.shuffle_seed is not None and (not args.interleave_groups or args.odd_first
+                                          or not 0 <= args.shuffle_seed < 2**32):
+        parser.error("--shuffle-seed needs --interleave-groups, 0..4294967295 and no --odd-first")
     if args.other_scopes and (not 1 <= args.other_scopes <= 128 or profile != "mixed10"
                               or args.new_scope or args.refresh or args.renew or args.expired):
         parser.error("use 1..128 other scopes with a live mixed10 fixture")
@@ -150,6 +155,10 @@ def main():
             starts = range(args.batch, len(keys), args.batch)
             if args.odd_first:
                 starts = [*starts[::2], *starts[1::2]]
+            elif args.shuffle_seed is not None:
+                import random
+                starts = list(starts)
+                random.Random(args.shuffle_seed).shuffle(starts)
             for start in [*starts, 0]:
                 for group, stride, hashes in streams:
                     if start // stride < len(hashes):
@@ -302,6 +311,7 @@ def main():
                               storage_branch=args.storage_branch, reverse_batches=args.reverse_batches,
                               late_head=args.late_head, interleave_groups=args.interleave_groups,
                               repeated_acks=repeated_acks, odd_first=args.odd_first,
+                              shuffle_seed=args.shuffle_seed,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

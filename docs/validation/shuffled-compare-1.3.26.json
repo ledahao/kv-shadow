@@ -1,0 +1,322 @@
+{
+  "schema": "kv-shadow.shuffled-compare.v1",
+  "source": "synthetic",
+  "commit": "76a5f8ba35bcf45fcb77a17c5ea767606bc2e70f",
+  "python": "3.12.13",
+  "os": "Darwin",
+  "machine": "x86_64",
+  "change": "In the old benchmark only, replace the odd_first ordering statement with import random, starts = list(starts), random.Random(seed).shuffle(starts). The original odd_first flag selects this replacement. Leave the control plane unchanged.",
+  "seeds": {
+    "array": 42,
+    "fork": 42,
+    "adjacent": 1514
+  },
+  "trials_per_case": 1,
+  "cases": {
+    "array": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": false,
+      "suffix_tokens": 0,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "odd_first": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 131008,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 21.6788,
+          "p95": 25.87
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 22.2747,
+          "p95": 26.332
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 20.7146,
+          "p95": 24.2914
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 21.2976,
+          "p95": 24.9441
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 121.9
+    },
+    "fork": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "odd_first": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 20.4005,
+          "p95": 22.9636
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 21.0286,
+          "p95": 23.7155
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 20.1581,
+          "p95": 25.2991
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 20.7601,
+          "p95": 25.8117
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 123.1
+    },
+    "adjacent": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": false,
+      "suffix_tokens": 0,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "odd_first": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 131008,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 74.7497,
+          "p95": 112.6208
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 76.607,
+          "p95": 115.3238
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 101.7696,
+          "p95": 127.6739
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 103.2566,
+          "p95": 129.6173
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 131.5
+    }
+  },
+  "scratch": {
+    "method": "CPython 3.12 tracemalloc around dense_endpoint alone. Four synthetic namespaces with the same keys. Excludes stored index, full chain validation, query and process RSS.",
+    "index_rows": 65536,
+    "namespace_rows": 16384,
+    "scratch_peak_bytes": 622980,
+    "retained_bytes": 240
+  },
+  "preparation": {
+    "seed": 42,
+    "measurement": "Alternate old and new processes. Measure process CPU from benchmark entry to the first Control.decide call. Wrap ControlIndex.join_batches to count non-window joins and peak hints, sampling only dense head CPU time per rank. Syntax counts hashes, not tokens. Concurrent regression workload.",
+    "trials": {
+      "old": [
+        {
+          "setup_cpu_s": 11.37862,
+          "peak_hints": 1024,
+          "joins": 147448,
+          "rows": 51190,
+          "dense_head_cpu_ms": [
+            0.014,
+            0.013,
+            0.008,
+            0.007,
+            0.006,
+            0.013,
+            0.026,
+            24.534
+          ],
+          "syntax": 10488
+        },
+        {
+          "setup_cpu_s": 11.60463,
+          "peak_hints": 1024,
+          "joins": 147448,
+          "rows": 51190,
+          "dense_head_cpu_ms": [
+            0.008,
+            0.006,
+            0.004,
+            0.004,
+            0.004,
+            0.005,
+            0.004,
+            13.907
+          ],
+          "syntax": 10488
+        },
+        {
+          "setup_cpu_s": 14.51407,
+          "peak_hints": 1024,
+          "joins": 147448,
+          "rows": 51190,
+          "dense_head_cpu_ms": [
+            0.007,
+            0.003,
+            0.004,
+            0.004,
+            0.004,
+            0.003,
+            0.002,
+            13.035
+          ],
+          "syntax": 10488
+        }
+      ],
+      "new": [
+        {
+          "setup_cpu_s": 11.91476,
+          "peak_hints": 1024,
+          "joins": 147448,
+          "rows": 51190,
+          "dense_head_cpu_ms": [
+            0.007,
+            0.006,
+            0.004,
+            0.004,
+            0.004,
+            0.004,
+            0.004,
+            34.105
+          ],
+          "syntax": 16383
+        },
+        {
+          "setup_cpu_s": 13.7415,
+          "peak_hints": 1024,
+          "joins": 147448,
+          "rows": 51190,
+          "dense_head_cpu_ms": [
+            0.016,
+            0.007,
+            0.006,
+            0.004,
+            0.006,
+            0.004,
+            0.006,
+            58.744
+          ],
+          "syntax": 16383
+        },
+        {
+          "setup_cpu_s": 12.72697,
+          "peak_hints": 1024,
+          "joins": 147448,
+          "rows": 51190,
+          "dense_head_cpu_ms": [
+            0.026,
+            0.025,
+            0.017,
+            0.021,
+            0.014,
+            0.019,
+            0.015,
+            76.797
+          ],
+          "syntax": 16383
+        }
+      ]
+    }
+  }
+}

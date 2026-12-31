@@ -189,9 +189,12 @@ class OffloadingSpecFactory:
         self.assertTrue(ok["cancel_released"] and ok["load_released"])
         self.assertEqual(ok["shared_chunks"], 9)
         self.assertIs(ok["peer_cancel_isolated"], True)
+        self.assertEqual(ok["peer_load_orders"], 2)
+        self.assertIs(ok["shared_slots_stable"], True)
         fields = {k: v for k, v in ok.items() if k not in ("ok", "action")}
         for field in ("window_bytes", "window_chunks", "foreground_host_chunks",
-                      "cancel_released", "load_released", "shared_chunks", "peer_cancel_isolated"):
+                      "cancel_released", "load_released", "shared_chunks", "peer_cancel_isolated",
+                      "peer_load_orders", "shared_slots_stable"):
             for bad in (None, False, float(ok[field]), ok[field]-1):
                 result = dict(fields)
                 if bad is None:
@@ -244,6 +247,7 @@ class OffloadingSpecFactory:
                       "FOREGROUND_MISS", "COMMIT_SHORT", "COMMIT_DEVICE", "COMMIT_UNPINNED",
                       "CANCEL_PIN", "LOAD_PIN", "LOAD_UNPINNED", "COMMIT_STALE",
                       "PEER_LEAK", "PEER_CLEAR", "PEER_SHARED", "PEER_SKIP", "PEER_OVERWRITE",
+                      "DUAL_UNPIN", "DUAL_LEAK", "DUAL_RELOCATE", "DUAL_REORDER", "DUAL_SHORT",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
                       "AGNOSTIC", "DISABLE_EVENTS", "WRONG_STRIDE", "RAM_ONLY", "SHARED_SPEC",
@@ -490,7 +494,7 @@ class Manager(ParentManager):
         return key not in self.pinned if key in self.resident else None
     def commit_hits(self, keys, req):
         from vllm.v1.metrics.cache_hit_source import CacheHitSource
-        if req.req_id == "foreground-peer":
+        if req.req_id in ("foreground-peer", "foreground-peer-load"):
             self.held, self.peer = set(self.pinned), set(keys)
             if os.getenv("KV_TEST_PEER_SKIP"): return dict.fromkeys(keys, CacheHitSource.HOST)
         self.pinned.update(keys)
@@ -501,6 +505,17 @@ class Manager(ParentManager):
         if os.getenv("KV_TEST_COMMIT_SHORT"): result.pop(keys[-1])
         return result
     def prepare_load(self, keys, req):
+        if req.req_id == "foreground-peer-load":
+            slots = [self.spec.keys.index(k) for k in keys]
+            if os.getenv("KV_TEST_DUAL_RELOCATE"):
+                # A second copy with the correct bytes still violates
+                # the native one-pinned-slot-per-key contract.
+                pos = next(i for i, k in enumerate(keys) if k in self.held)
+                start = slots[pos] * 4096
+                slots[pos] = len(self.view) // 4096
+                self.view = memoryview(bytes(self.view) + bytes(self.view[start:start+4096]))
+            if os.getenv("KV_TEST_DUAL_REORDER"): slots.reverse()
+            return NS(chunk_ids=slots)
         if req.req_id == "foreground-load" and os.getenv("KV_TEST_LOAD_UNPINNED"):
             self.pinned.clear()
         if os.getenv("KV_TEST_WINDOW_ALIAS") and len(keys) == 14:
@@ -516,6 +531,13 @@ class Manager(ParentManager):
             return NS(chunk_ids=range(len(keys)))
         return NS(chunk_ids=[self.spec.keys.index(k) for k in keys])
     def complete_load(self, keys, req):
+        if req.req_id == "foreground-peer-load":
+            if os.getenv("KV_TEST_DUAL_LEAK"): return
+            if os.getenv("KV_TEST_DUAL_UNPIN") or (os.getenv("KV_TEST_DUAL_SHORT") and len(keys) == 14):
+                self.pinned.clear()
+            else:
+                self.pinned.difference_update(set(keys) - self.held)
+            return
         if not os.getenv("KV_TEST_LOAD_PIN"): self.pinned.difference_update(keys)
     def get_kv_memoryview(self): return self.view
     def on_schedule_end(self, step):

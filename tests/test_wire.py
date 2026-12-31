@@ -31,7 +31,9 @@ class WireTests(unittest.TestCase):
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (24, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (29, 4))
+        self.assertEqual(len(bench.SUITES["shuffled"]), 5)
+        self.assertLess(set(bench.SUITES["shuffled"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["odd-first"]), 4)
         self.assertLess(set(bench.SUITES["odd-first"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["repeat-ack"]), 4)
@@ -53,22 +55,24 @@ class WireTests(unittest.TestCase):
                           storage_branch=False, late_head=True, reverse_batches=False,
                           interleave_groups="--interleave-groups" in cmd,
                           odd_first="--odd-first" in cmd,
+                          shuffle_seed=int(cmd[cmd.index("--shuffle-seed")+1]) if "--shuffle-seed" in cmd else None,
                           repeated_acks=20479 if "--repeat-ack" in cmd else 0,
                           new_scope=False, expired=False, renew=None, other_scopes=0,
                           metadata_rows=51190, matched_tokens=114688 if drop else 126976 if fork else 131008,
                           peak_rss_mib=10)
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first"):
+        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled"):
             for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
                         dict(profile="hybrid5"), dict(late_head=False), dict(reference=True),
                         dict(interleave_groups=suite == "late-head"),
                         dict(odd_first=suite != "odd-first"), dict(odd_first=0),
+                        dict(shuffle_seed=43), dict(shuffle_seed=42.0),
                         dict(repeated_acks=0 if suite == "repeat-ack" else 1), dict(repeated_acks=False)):
                 with self.subTest(suite=suite, bad=bad), patch.object(bench.subprocess, "run", side_effect=runner):
                     report = bench.measure(suite=suite)
                     self.assertFalse(report["full_matrix"])
-                    self.assertEqual(len(report["rows"]), 12)
+                    self.assertEqual(len(report["rows"]), 3*len(bench.SUITES[suite]))
                     self.assertEqual(report["passed"], not bad)
 
     def setUp(self):
@@ -637,6 +641,33 @@ class WireTests(unittest.TestCase):
                                  1002, dense=fault != "sparse")
                 self.assertEqual(idx.runs[ns], (self.keys[:1], 1002, 1002) if fault else
                                  (self.keys, 1000, 1002))
+
+    def test_shuffled_interior_tip_never_proves_a_missing_shard(self):
+        from kvshadow.control import ControlIndex
+        ns = ("west", 9)
+        for seed in (0, 7, 42, 1514, 2026):
+            for damaged in (False, True):
+                with self.subTest(seed=seed, damaged=damaged):
+                    idx = ControlIndex()
+                    starts = list(range(1, len(self.keys)))
+                    random.Random(seed).shuffle(starts)
+                    if seed == 1514:
+                        self.assertEqual(starts[-1], 1)
+                    for i in starts:
+                        key, parent = self.keys[i], self.keys[i-1]
+                        idx.rows[ns, key] = (parent, 255, b"", 1000, 1001)
+                        idx.join_batches(ns, dict(hashes=[key], parent=parent, ranks=8), 1001)
+                    self.assertLessEqual(len(idx.tails), 1024)
+                    idx.rows[ns, self.keys[0]] = ("", 255, b"", 1002, 1002)
+                    idx.counts[ns] = len(self.keys)
+                    idx.runs[ns] = (self.keys[:1], 1002, 1002)
+                    if damaged:
+                        idx.rows[ns, self.keys[-1]] = (self.keys[-2], 127, b"", 1000, 1001)
+                    idx.join_batches(ns, dict(hashes=self.keys[:1], parent="", ranks=8),
+                                     1002, dense=True)
+                    run = idx.runs[ns][0]
+                    self.assertEqual(run, self.keys[:len(run)])
+                    self.assertEqual(len(run) == len(self.keys), not damaged)
 
     def test_pending_tips_are_evicted_with_their_only_hint(self):
         from kvshadow.control import ControlIndex

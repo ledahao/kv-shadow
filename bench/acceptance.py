@@ -11,10 +11,14 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    # The last non-head range happens to be the head's immediate successor.
+    "shuffled_adjacent": ["--profile", "mixed10", "--batch", "8", "--late-head",
+                          "--interleave-groups", "--shuffle-seed", "1514"],
     **{f"{mode}_{case}": ["--profile", "mixed10", "--batch", "8", "--late-head", *order, *opts]
        for mode, order in (("late_head", []), ("interleaved", ["--interleave-groups"]),
                            ("repeat_ack", ["--interleave-groups", "--repeat-ack"]),
-                           ("odd_first", ["--interleave-groups", "--odd-first"]))
+                           ("odd_first", ["--interleave-groups", "--odd-first"]),
+                           ("shuffled", ["--interleave-groups", "--shuffle-seed", "42"]))
        for case, opts in (("array", []), ("hex", ["--compact"]), ("fork", ["--fork"]),
                           ("drop", ["--drop", "interior"]))},
     **{f"reverse_small_{case}": ["--profile", "mixed10", "--batch", "8", "--reverse-batches", *opts]
@@ -61,7 +65,8 @@ CASES = {
 GATE_MS = 5
 SUITES = {"full": tuple(CASES),
           "reorder": tuple(k for k in CASES if k.startswith(
-              ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_"))),
+              ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_", "shuffled_"))),
+          "shuffled": tuple(k for k in CASES if k.startswith("shuffled_")),
           "odd-first": tuple(k for k in CASES if k.startswith("odd_first_")),
           "repeat-ack": tuple(k for k in CASES if k.startswith("repeat_ack_")),
           "interleaved": tuple(k for k in CASES if k.startswith("interleaved_")),
@@ -93,6 +98,7 @@ def measure(wire_scan=None, suite="full"):
             reverse = "--reverse-batches" in options
             delayed = "--late-head" in options
             interleaved = "--interleave-groups" in options
+            seed = int(options[options.index("--shuffle-seed")+1]) if "--shuffle-seed" in options else None
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
                   and result["source"] == "synthetic" and not result["reference"]
                   and result["compact"] == ("--compact" in options)
@@ -112,6 +118,7 @@ def measure(wire_scan=None, suite="full"):
                   and result["late_head"] == delayed
                   and result["interleave_groups"] is interleaved
                   and result["odd_first"] is ("--odd-first" in options)
+                  and type(result["shuffle_seed"]) is type(seed) and result["shuffle_seed"] == seed
                   and type(result["repeated_acks"]) is int
                   and result["repeated_acks"] == (20479 if "--repeat-ack" in options else 0)
                   and ("--batch" not in options or result["batch"] == int(options[options.index("--batch")+1]))
@@ -141,6 +148,7 @@ def measure(wire_scan=None, suite="full"):
                              storage_branch=branch, reverse_batches=reverse, late_head=delayed,
                              interleave_groups=interleaved, repeated_acks=result["repeated_acks"],
                              odd_first=result["odd_first"],
+                             shuffle_seed=result["shuffle_seed"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,

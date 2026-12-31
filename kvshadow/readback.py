@@ -142,7 +142,8 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                 state = getattr(manager, name)
                 check(isinstance(state, (dict, set)) and not state, "unreleased native state")
 
-    def probe(name, order=None, *, empty=False, foreground=False, cancel=False, held=(), peer=None):
+    def probe(name, order=None, *, empty=False, foreground=False, cancel=False, held=(),
+              peer=None, cancel_peer=False):
         # Keep the oracle independent even if prepare_load mutates its input.
         if order is None:
             order = range(len(keys))
@@ -178,9 +179,6 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                 transfer = owner.prepare_load(selected, req)
                 try:
                     pins(True)
-                    if peer is not None:
-                        probe("foreground-peer", peer, foreground=True, cancel=True, held=original)
-                        pins(True)
                     view = primary.get_kv_memoryview().cast("B")
                     width = profile["block_bytes"]
                     slots = transfer.chunk_ids
@@ -190,11 +188,22 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                         for i in slots), "invalid primary chunk IDs")
                     indices = [int(i) for i in slots]
                     check(len(set(indices)) == len(selected), "aliased primary chunks")
+                    locations = dict(zip(original, indices))
+                    if peer is not None:
+                        other = probe("foreground-peer" if cancel_peer else "foreground-peer-load",
+                                      peer, foreground=True, cancel=cancel_peer, held=original)
+                        pins(True)
+                        if not cancel_peer:
+                            check(all(locations[k] == other[k] for k in locations.keys() & other.keys()),
+                                  "shared chunk moved during overlapping loads")
+                        check(tuple(transfer.chunk_ids) == tuple(indices), "peer changed load plan")
+                        view = primary.get_kv_memoryview().cast("B")
                     restored = [bytes(view[i*width:(i+1)*width]) for i in indices]
                     check(restored == expected, "restored bytes differ")
                 finally:
                     owner.complete_load(list(original), req)
                 pins(False)
+                return locations
         finally:
             owner.on_request_finished(req)
             pins(False)
@@ -385,13 +394,20 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
         # longer load is outstanding must release exactly one extra block.
         shared = len(set(active).intersection(order))
         check(shared == 9 and len(order) == 10, "unexpected shared prefix")
-        probe("foreground-shared", active, foreground=True, peer=order)
+        probe("foreground-shared", active, foreground=True, peer=order, cancel_peer=True)
+        settled()
+        # Both requests now prepare and complete a load. Exercise each
+        # completion order with the other reader still holding its plan.
+        probe("foreground-long", active, foreground=True, peer=order[::-1])
+        settled()
+        probe("foreground-short", order, foreground=True, peer=active[::-1])
         settled()
         return dict(api=profile["api"], groups=groups, restored_bytes=sum(map(len, payload[:groups])),
                     continuation_bytes=sum(map(len, payload[groups:2*groups])),
                     window_bytes=sum(map(len, payload[2*groups:])), window_chunks=len(active),
                     foreground_host_chunks=len(active), cancel_released=True, load_released=True,
                     shared_chunks=shared, peer_cancel_isolated=True,
+                    peer_load_orders=2, shared_slots_stable=True,
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
     finally:

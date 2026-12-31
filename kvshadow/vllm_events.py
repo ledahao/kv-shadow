@@ -86,6 +86,16 @@ def check_usage(usage, count, cached, output):
                 continue
             if not isinstance(detail, dict):
                 raise ValueError("invalid usage details")
+            if name == "output_tokens_details":
+                # Tools have their own output count, independent of the
+                # model's generated tokens. An aggregate is not one ticket.
+                tools = detail.get("tool_output_tokens")
+                turns = detail.get("tool_output_tokens_per_turn", [])
+                if (tools is not None and (type(tools) is not int or tools < 0)
+                        or not isinstance(turns, list) or len(turns) > 1
+                        or turns and (type(turns[0]) is not int or turns[0] < 0
+                                      or tools is not None and turns[0] != tools)):
+                    raise ValueError("inconsistent tool output usage")
             for key, expected in counters:
                 turns = detail.get(key, [])
                 if (not isinstance(turns, list) or len(turns) > 1
