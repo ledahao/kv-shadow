@@ -160,13 +160,22 @@ pkg="cpython-3.12.13+20260414-$target-install_only_stripped.tar.gz"
 asset="python-build-standalone/releases/download/20260414/cpython-3.12.13%2B20260414-$target-install_only_stripped.tar.gz"
 url="https://releases.astral.sh/github/$asset"
 fallback="https://github.com/astral-sh/$asset"
+copy_runtime() {
+    if command -v cp >/dev/null; then
+        cp "$1" "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
+    elif command -v cat >/dev/null; then
+        cat < "$1" > "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
+    else
+        fail "Supply cp or cat to stage the runtime archive"
+    fi
+}
 if [ -n "${KV_SHADOW_RUNTIME_ARCHIVE:-}" ]; then
     archive=$KV_SHADOW_RUNTIME_ARCHIVE
     case "$archive" in -*) archive="./$archive" ;; esac
     [ -f "$archive" ] || fail "Supply a regular runtime archive file"
-    cp "$archive" "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
+    copy_runtime "$archive"
 elif [ -f "$base/$pkg" ]; then
-    cp "$base/$pkg" "$tmp/runtime.tgz" || fail "Cannot read bundled runtime"
+    copy_runtime "$base/$pkg"
 elif [ "${KV_SHADOW_OFFLINE:-0}" = 1 ]; then
     fail "Offline: supply Python 3.11+ or the verified standalone runtime archive"
 else

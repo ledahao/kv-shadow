@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.26"
+VERSION = "1.3.27"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -928,6 +928,61 @@ def verify_engine(root, d):
                 "vLLM sources or interface changed since installation")
 
 
+def stage_sources(stage, src, private, hardware, owned):
+    """Create the initial tree exclusively, including on a partial copy."""
+
+    def folder(path):
+        if path == stage:
+            return
+        if path not in owned:
+            folder(path.parent)
+            path.mkdir()
+            owned[path] = identity(path)
+        else:
+            require(not path.is_symlink() and identity(path) == owned[path], "staging directory replaced")
+
+    def put(name, data, expected=None, executable=False):
+        path = stage / name
+        folder(path.parent)
+        # Never truncate a file that arrived between two package copies.
+        with path.open("xb", buffering=0) as f:
+            try:
+                require(f.write(data) == len(data), "short installation write")
+                if executable:
+                    os.fchmod(f.fileno(), 0o700)
+            finally:
+                st = os.fstat(f.fileno())
+                owned[path] = (st.st_dev, st.st_ino, st.st_ctime_ns)
+        if expected is not None:
+            require(sha(path) == expected, "source changed during installation")
+
+    for name, expected in src.items():
+        put(name, (BASE / name).read_bytes(), expected, name in ENTRY)
+    if not private:
+        put("interpreter", (sys.executable + "\n").encode())
+    folder(stage / "run")
+    if hardware:
+        from kvshadow.hardware import MARKER
+        put("kvshadow/" + MARKER.name, (hardware + "\n").encode())
+
+
+def verify_copies(stage, owned):
+    # os.walk must include run/, unexpected metadata and bytecode too.
+    seen = set()
+    for here, dirs, files in os.walk(stage, onerror=raise_walk):
+        for name in dirs + files:
+            path = Path(here) / name
+            st = path.lstat()
+            expected = owned.get(path)
+            require(expected is not None and not path.is_mount() and
+                    (stat.S_ISDIR(st.st_mode) and [st.st_dev, st.st_ino] == expected
+                     or stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                     and (st.st_dev, st.st_ino, st.st_ctime_ns) == expected),
+                    "unexpected files during installation copy")
+            seen.add(path)
+    require(seen == owned.keys(), "staging files lost during installation copy")
+
+
 def install(root, args):
     src = verify_release(BASE)
     runtime = args.bootstrap_runtime
@@ -970,6 +1025,7 @@ def install(root, args):
     sealed = None
     marker = None
     compiling = None
+    copying = {}
 
     def verify_build():
         require(not stage.is_symlink() and not stage.is_mount() and identity(stage) == staged
@@ -991,17 +1047,10 @@ def install(root, args):
         validate(stage, d)
 
     try:
-        for name in src:
-            target = stage / name
-            target.parent.mkdir(exist_ok=True, parents=True)
-            shutil.copy(BASE / name, target)
-            require(sha(target) == src[name], "source changed during installation")
-        if not private:
-            (stage / "interpreter").write_text(sys.executable + "\n")
-        (stage / "run").mkdir()
-        if c["kv_policy"] == "native_nvme_only":
-            from kvshadow.hardware import MARKER
-            (stage / "kvshadow" / MARKER.name).write_text(c["hardware"] + "\n")
+        stage_sources(stage, src, private,
+                      c["hardware"] if c["kv_policy"] == "native_nvme_only" else None, copying)
+        verify_copies(stage, copying)
+        copying = None
         native = []
         if c["native"] != "off" or c["wire_scan"] != "off":
             # Only compiler outputs explicitly reported by their build
@@ -1085,6 +1134,8 @@ def install(root, args):
     finally:
         if (stage.is_dir() and not stage.is_symlink() and not stage.is_mount()
                 and identity(stage) == staged):
+            if copying is not None:
+                verify_copies(stage, copying)
             if compiling is not None:
                 verify_build()
             if sealed is not None:
@@ -1215,6 +1266,9 @@ def parser():
     readback.add_argument("--vllm-sha256", required=True)
     readback.add_argument("--native-reference", type=Path,
                           help="also require a matching trusted native-only five-group JSON trace")
+    verify = cmds.add_parser("verify-readback", help="compare a trusted CLI receipt offline")
+    verify.add_argument("--vllm-sha256", required=True)
+    verify.add_argument("--native-reference", type=Path, required=True)
     cmds.add_parser("benefit", help="analyse paired JSON from stdin")
     hints = cmds.add_parser("hint-config", help="derive read-only hint overlay from stdin")
     hints.add_argument("--agent-dir", type=Path, required=True)
@@ -1355,6 +1409,11 @@ def run_foreground(args):
         result = run_check(BASE, args.vllm_python, args.vllm_root, args.vllm_sha256,
                            "readback", reference=args.native_reference)
         print(json.dumps(dict(ok=True, action="readback", **result), allow_nan=False))
+    elif args.action == "verify-readback":
+        from kvshadow.engine import verify_receipt
+
+        result = verify_receipt(sys.stdin.buffer.read(4097), args.native_reference, args.vllm_sha256)
+        print(json.dumps(dict(ok=True, action=args.action, **result), allow_nan=False))
     elif args.action == "hint-config":
         from kvshadow.hardware import detect, require_tier
         from kvshadow.native import add_hints, private_dir
@@ -1377,7 +1436,8 @@ if __name__ == "__main__":
     args = parser().parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
-        if args.action in ("control", "benefit", "hint-config", "route", "agent-sink", "readback"):
+        if args.action in ("control", "benefit", "hint-config", "route", "agent-sink",
+                           "readback", "verify-readback"):
             with foreground():
                 run_foreground(args)
             sys.exit(0)

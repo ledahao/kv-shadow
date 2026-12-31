@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import manage
-from kvshadow.engine import fingerprint, run_check, validate
+from kvshadow.engine import fingerprint, run_check, validate, verify_receipt
 from kvshadow.native import probe
 
 SOURCE = Path(__file__).resolve().parents[1]
@@ -43,9 +43,9 @@ class OffloadingSpecFactory:
         return CPUOffloadingSpec
 """)
 
-    def cli(self, *args, fail=False):
+    def cli(self, *args, fail=False, raw=b""):
         result = subprocess.run([self.prefix/"kv-shadow", *args], env=self.env, cwd=self.root,
-                                input=b"", capture_output=True, timeout=20)
+                                input=raw, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, int(fail), result.stdout)
         self.assertFalse(result.stderr)
         reply = json.loads(result.stdout)
@@ -161,6 +161,17 @@ class OffloadingSpecFactory:
         self.assertIsNone(self.cli("status")["engine_check"])
         self.cli("uninstall")
 
+    def test_offline_comparison_rejects_partial_evidence(self):
+        native = SOURCE / "docs/validation/native-109.json"
+        source = native.with_name("offload-source-109-1.3.26.json")
+        expected = json.loads(native.read_bytes())["source_sha256"]
+        with patch("kvshadow.engine.subprocess.run") as child:
+            for data in (source.read_bytes(), native.read_bytes(), b'{"ok":false,"ok":true}',
+                         b'{"ok":true,"action":"readback"}', b'{}' + b' ' * 4095):
+                with self.assertRaises(ValueError):
+                    verify_receipt(data, native, expected)
+            child.assert_not_called()
+
     def test_isolated_readback_and_corruption(self):
         # Build an interface fixture under a temporary import root. numpy is
         # not installed on the test host. The fixture is never packaged.
@@ -218,6 +229,23 @@ class OffloadingSpecFactory:
                           vllm=ok["version"], python=ok["python"], **fingerprint(self.offload))
         reference.write_text(json.dumps(mock_trace))
         self.assertEqual(self.cli(*args, expected, "--native-reference", reference), ok)
+        verify = ["verify-readback", "--vllm-sha256", expected, "--native-reference", reference]
+        raw = json.dumps(ok).encode()
+        comparison = self.cli(*verify, raw=raw)
+        self.assertIs(comparison["matches_reference"], True)
+        self.assertFalse(comparison["origin_verified"] or comparison["engine_executed"])
+        self.assertEqual(comparison["source_sha256"], expected)
+        with patch("kvshadow.engine.subprocess.run") as child:
+            for change in (dict(ok=1), dict(action="other"), dict(plugin_in_target_process=1),
+                           dict(version="different"), dict(python="0.1"), dict(source_files=1000),
+                           dict(source_sha256="a"*64), dict(extra=True)):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    verify_receipt(json.dumps(dict(ok, **change)).encode(), reference, expected)
+            for bad in (b'{"ok":false,' + raw[1:], raw + b" " * 4096):
+                with self.assertRaises(ValueError):
+                    verify_receipt(bad, reference, expected)
+            child.assert_not_called()
+        self.cli(*verify, raw=json.dumps(comparison).encode(), fail=True)
         self.cli(*args, expected, "--native-reference", recorded, fail=True)
         for field, value in (("vllm", "0.0.other"), ("python", "0.0.0"), ("source_files", 99),
                              ("chunk_bytes", 4096.0), ("initial_primary", "HIT"),

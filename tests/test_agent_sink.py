@@ -300,6 +300,30 @@ class Agent(unittest.TestCase):
                         sink.run(lambda state: Path(sink.server_address).unlink())
                 self.assertTrue(sink.failed and sink.stopping)
 
+    def test_final_drain_publication_rechecks_both_owners(self):
+        from unittest.mock import patch
+        for name in ("publish.sock", "summary.json"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                replacement = root / name
+                with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                    save = sink.save_summary
+
+                    def swap():
+                        save()
+                        if sink.state == "drained" and not sink.failed:
+                            replacement.unlink()
+                            replacement.write_text("operator")
+
+                    sink.drain_at = time.monotonic()
+                    with patch.object(sink, "save_summary", side_effect=swap):
+                        self.assertFalse(sink.draining(None))
+                    self.assertTrue(sink.failed and sink.stopping)
+                    if name == "publish.sock":
+                        self.assertEqual(json.loads(sink.summary.read_text())["state"], "failed")
+                with Writer(root):
+                    self.assertEqual(replacement.read_text(), "operator")
+
     def test_drain_notification_cannot_mask_lost_listener(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
             root = Path(folder).resolve()

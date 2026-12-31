@@ -355,6 +355,9 @@ class Sink(LocalServer):
         self.forecast.expire()
         self.state = "timed_out" if self.forecast.pending else "drained"
         self.save_summary()
+        # Publication can block. A replaced listener, directory or summary
+        # during that final write must not authorize a successful handoff.
+        self.can_accept()
         return False
 
     def tokenizer_exited(self):

@@ -75,6 +75,7 @@ def check_usage(usage, count, cached, output):
         hits = details.get("cached_tokens")
         if hits is not None and (type(hits) is not int or hits != cached):
             raise ValueError("inconsistent usage cached tokens")
+    tool_total = None
     if responses:
         # Agent responses can aggregate several separate inference turns.
         # A single ticket cannot explain aggregate TTFT or cache use.
@@ -96,11 +97,13 @@ def check_usage(usage, count, cached, output):
                         or turns and (type(turns[0]) is not int or turns[0] < 0
                                       or tools is not None and turns[0] != tools)):
                     raise ValueError("inconsistent tool output usage")
+                tool_total = turns[0] if turns else tools
             for key, expected in counters:
                 turns = detail.get(key, [])
                 if (not isinstance(turns, list) or len(turns) > 1
                         or turns and (type(turns[0]) is not int or turns[0] != expected)):
                     raise ValueError("expected single-turn usage")
+    return tool_total
 
 
 def check_prefill(count, cached, *records, consumed=None, offset=None, output=None):
@@ -112,9 +115,14 @@ def check_prefill(count, cached, *records, consumed=None, offset=None, output=No
     fields = ("num_prompt_tokens", "num_cached_tokens", "num_computed_tokens",
               "num_local_cached_tokens", "num_external_cached_tokens")
     values = {}
+    tool_total = None
     for record in records:
         if record.get("usage") is not None:
-            check_usage(record["usage"], count, cached, output)
+            observed = check_usage(record["usage"], count, cached, output)
+            if observed is not None:
+                if tool_total is not None and observed != tool_total:
+                    raise ValueError("conflicting tool output receipts")
+                tool_total = observed
         if "prefill_stats" in record:
             stats = record["prefill_stats"]
             if not isinstance(stats, dict) or not all(k in stats for k in fields):

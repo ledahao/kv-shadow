@@ -10,6 +10,24 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_engine_and_request_tool_output_must_agree(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            usage = dict(input_tokens=512, output_tokens=8)
+            row["usage"] = dict(usage, output_tokens_details=dict(tool_output_tokens=24))
+            proof = row["prefetch"]
+            for count in (0, 23, 25):
+                proof["usage"] = dict(usage, output_tokens_details=dict(tool_output_tokens_per_turn=[count]))
+                with self.subTest(count=count), self.assertRaisesRegex(ValueError, "conflicting tool"):
+                    report(case)
+            for detail in ({}, dict(tool_output_tokens=24), dict(tool_output_tokens_per_turn=[24])):
+                proof["usage"] = dict(usage, output_tokens_details=detail)
+                result = report(case)
+                if "comparisons" in result:
+                    result = result["comparisons"]["demand_to_candidate"]
+                self.assertTrue(result["prefetch_attributable"])
+
     def test_tool_output_usage_cannot_merge_turns_on_one_prefetch_ticket(self):
         case = dict(three_arm_evidence(), source="isolated")
         row = case["candidate"]["requests"][0]

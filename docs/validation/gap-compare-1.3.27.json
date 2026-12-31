@@ -1,0 +1,250 @@
+{
+  "schema": "kv-shadow.gap-compare.v1",
+  "source": "synthetic",
+  "os": "Darwin",
+  "machine": "x86_64",
+  "python": "3.12.13",
+  "baseline_commit": "c2e7fffdb6e1a15969d7d378d1a2fe2eeb3c253d",
+  "candidate": "1.3.27",
+  "baseline_fixture": "Only the benchmark order was changed. In both raw baseline reports late_head=true instead delays the SECOND range: starts = range(2*args.batch, len(keys), args.batch), then for start in [0, *starts, args.batch] after shuffling. Equivalent to --late-range 1. Engine unchanged.",
+  "baseline_trials": {
+    "array": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": false,
+      "suffix_tokens": 0,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "odd_first": false,
+      "shuffle_seed": 42,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 131008,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 55.0952,
+          "p95": 63.369
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 55.9836,
+          "p95": 64.6711
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 54.7108,
+          "p95": 63.9684
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 55.7601,
+          "p95": 64.8494
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 122.6
+    },
+    "fork": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": true,
+      "suffix_tokens": 4096,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "odd_first": false,
+      "shuffle_seed": 42,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 126976,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 54.2389,
+          "p95": 61.4608
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 55.2766,
+          "p95": 62.5818
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 54.1083,
+          "p95": 60.7932
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 55.2036,
+          "p95": 61.8373
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 119.3
+    }
+  },
+  "candidate_report": "control-gap-python-1.3.27.json",
+  "preparation": {
+    "fixture": "Unmodified first-range delay, both using the new benchmark. Interleaved old/new trials: --profile mixed10 --batch 8 --late-head --interleave-groups --shuffle-seed 42.",
+    "method": "Process CPU from bench.control.main entry until entering the first Control.decide, including fixture and input preparation. dense_head_cpu_ms times only ControlIndex.join_batches on each rank of the dense head. Not closing_store_cpu_ms or a request latency.",
+    "old": [
+      {
+        "setup_cpu_s": 9.44267,
+        "peak_hints": 1024,
+        "joins": 147448,
+        "rows": 51190,
+        "dense_head_cpu_ms": [
+          0.006,
+          0.004,
+          0.004,
+          0.004,
+          0.003,
+          0.003,
+          0.003,
+          29.959
+        ],
+        "syntax": 16383
+      },
+      {
+        "setup_cpu_s": 9.42053,
+        "peak_hints": 1024,
+        "joins": 147448,
+        "rows": 51190,
+        "dense_head_cpu_ms": [
+          0.007,
+          0.004,
+          0.004,
+          0.004,
+          0.004,
+          0.002,
+          0.003,
+          33.838
+        ],
+        "syntax": 16383
+      },
+      {
+        "setup_cpu_s": 9.45595,
+        "peak_hints": 1024,
+        "joins": 147448,
+        "rows": 51190,
+        "dense_head_cpu_ms": [
+          0.006,
+          0.003,
+          0.003,
+          0.003,
+          0.004,
+          0.004,
+          0.003,
+          28.898
+        ],
+        "syntax": 16383
+      }
+    ],
+    "new": [
+      {
+        "setup_cpu_s": 9.39911,
+        "peak_hints": 1024,
+        "joins": 147448,
+        "rows": 51190,
+        "dense_head_cpu_ms": [
+          0.006,
+          0.004,
+          0.004,
+          0.003,
+          0.003,
+          0.004,
+          0.003,
+          13.969
+        ],
+        "syntax": 16383
+      },
+      {
+        "setup_cpu_s": 9.445,
+        "peak_hints": 1024,
+        "joins": 147448,
+        "rows": 51190,
+        "dense_head_cpu_ms": [
+          0.006,
+          0.004,
+          0.004,
+          0.003,
+          0.003,
+          0.004,
+          0.003,
+          14.214
+        ],
+        "syntax": 16383
+      },
+      {
+        "setup_cpu_s": 9.55937,
+        "peak_hints": 1024,
+        "joins": 147448,
+        "rows": 51190,
+        "dense_head_cpu_ms": [
+          0.006,
+          0.004,
+          0.003,
+          0.003,
+          0.003,
+          0.004,
+          0.004,
+          16.85
+        ],
+        "syntax": 16383
+      }
+    ]
+  },
+  "limits": "One baseline trial per case for reproducing the slow path. Background load varies. No GPU, inference or NVMe."
+}

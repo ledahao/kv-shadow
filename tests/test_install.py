@@ -431,6 +431,35 @@ else:
                 self.assertFalse(self.root.exists())
                 self.assertFalse(list(self.home.glob(".kv-stage-*")))
 
+    def test_copy_failure_only_cleans_verified_package_files(self):
+        import manage
+        args = manage.parser().parse_args(["install", "--native", "off"])
+        self.addCleanup(os.umask, os.umask(0o077))
+        original = manage.sha
+
+        def interrupt(path):
+            result = original(path)
+            if path.parent.name.startswith(".kv-stage-"):
+                if foreign:
+                    (path.parent / foreign).write_text("operator")
+                if stop:
+                    raise OSError("copy interrupted")
+            return result
+
+        for i, (foreign, stop) in enumerate(((None, True), ("notes", True), ("notes", False),
+                                             ("kv-shadow", True), ("manage.py", False),
+                                             ("interpreter", False), (manage.MARK, False))):
+            with self.subTest(path=foreign, stop=stop), patch.object(manage, "sha", side_effect=interrupt):
+                with self.assertRaises(ValueError if foreign else OSError):
+                    manage.install(self.root, args)
+                self.assertFalse(self.root.exists())
+                if not foreign:
+                    self.assertFalse(list(self.home.glob(".kv-stage-*")))
+                    continue
+                stage, = self.home.glob(".kv-stage-*")
+                self.assertEqual((stage / foreign).read_text(), "operator")
+                stage.rename(self.home / f"saved-copy-{i}")
+
     def test_build_cannot_adopt_or_remove_unexpected_files(self):
         import manage
         args = manage.parser().parse_args(["install", "--wire-scan", "auto", "--native", "off"])
@@ -698,6 +727,23 @@ else:
             calls.unlink()
             self.assertFalse(self.root.exists())
             self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+
+    def test_minimal_offline_archive_falls_back_to_cat(self):
+        for name in ("dirname", "uname", "mktemp", "stat", "rm"):
+            (self.home / name).symlink_to(shutil.which(name))
+        archive = self.home / "runtime.tgz"
+        archive.write_bytes(b"operator")
+        self.env.update(PATH=str(self.home), KV_SHADOW_RUNTIME_ARCHIVE=str(archive))
+        self.assertIn("cp or cat", self.call("install", fail=True)["error"])
+        (self.home / "cat").symlink_to(shutil.which("cat"))
+        tool = self.home / "sha256sum"
+        tool.write_text('#!/bin/sh\ncat "$1" > "$HOME/observed"\necho invalid\n')
+        tool.chmod(0o700)
+        self.assertIn("checksum mismatch", self.call("install", fail=True)["error"])
+        self.assertEqual((self.home / "observed").read_bytes(), b"operator")
+        self.assertEqual(archive.read_bytes(), b"operator")
+        self.assertFalse(self.root.exists())
+        self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
 
     def test_bootstrap_relative_tmpdir_cleanup(self):
         archive = self.home / "invalid.tgz"

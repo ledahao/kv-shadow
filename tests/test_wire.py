@@ -31,7 +31,9 @@ class WireTests(unittest.TestCase):
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (29, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (34, 4))
+        self.assertEqual(len(bench.SUITES["gap"]), 5)
+        self.assertLess(set(bench.SUITES["gap"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["shuffled"]), 5)
         self.assertLess(set(bench.SUITES["shuffled"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["odd-first"]), 4)
@@ -52,7 +54,9 @@ class WireTests(unittest.TestCase):
                           fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100),
                           compact="--compact" in cmd, drop="interior" if drop else None,
                           suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
-                          storage_branch=False, late_head=True, reverse_batches=False,
+                          storage_branch=False, late_head="--late-head" in cmd, reverse_batches=False,
+                          late_range=int(cmd[cmd.index("--late-range")+1]) if "--late-range" in cmd else None,
+                          closing_store_cpu_ms=1.5 if "--interleave-groups" in cmd else None,
                           interleave_groups="--interleave-groups" in cmd,
                           odd_first="--odd-first" in cmd,
                           shuffle_seed=int(cmd[cmd.index("--shuffle-seed")+1]) if "--shuffle-seed" in cmd else None,
@@ -62,9 +66,10 @@ class WireTests(unittest.TestCase):
                           peak_rss_mib=10)
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled"):
+        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap"):
             for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop=None),
-                        dict(profile="hybrid5"), dict(late_head=False), dict(reference=True),
+                        dict(profile="hybrid5"), dict(late_head=suite == "gap"), dict(reference=True),
+                        dict(late_range=True), dict(late_range=33), dict(closing_store_cpu_ms=False),
                         dict(interleave_groups=suite == "late-head"),
                         dict(odd_first=suite != "odd-first"), dict(odd_first=0),
                         dict(shuffle_seed=43), dict(shuffle_seed=42.0),
@@ -668,6 +673,38 @@ class WireTests(unittest.TestCase):
                     run = idx.runs[ns][0]
                     self.assertEqual(run, self.keys[:len(run)])
                     self.assertEqual(len(run) == len(self.keys), not damaged)
+
+    def test_interior_completion_rebuilds_only_one_live_chain(self):
+        from kvshadow.control import ControlIndex
+        ns = ("west", 9)
+        for fault in (None, "expired", "future", "partial", "cycle", "gap", "branch", "other"):
+            with self.subTest(fault=fault):
+                idx = ControlIndex()
+                for i, key in enumerate(self.keys):
+                    idx.rows[ns, key] = (self.keys[i-1] if i else "", 255, b"", 1001, 1002)
+                idx.runs[ns] = (self.keys[:32], 1001, 1002)
+                idx.counts[ns] = len(self.keys)
+                end = self.keys[-1]
+                idx.join_batches(ns, dict(hashes=[end], parent=self.keys[-2], ranks=8), 1002)
+                idx.rows[ns, self.keys[1800]] = (self.keys[1799], 255, b"", 995, 1004)
+                k = ns, self.keys[64]
+                if fault == "other":
+                    idx.rows[("east", 9), k[1]] = idx.rows.pop(k)
+                else:
+                    parent = {"cycle": end, "gap": "unknown", "branch": self.keys[62]}.get(
+                        fault, self.keys[63])
+                    idx.rows[k] = (parent, 127 if fault == "partial" else 255, b"",
+                                   914 if fault == "expired" else 1001, 1005 if fault == "future" else 1002)
+                idx.join_batches(ns, dict(hashes=self.keys[24:32], parent=self.keys[23], ranks=8),
+                                 1004, dense=True)
+                if fault == "branch":
+                    # The tip still has a valid shorter path through key 62.
+                    # Do not manufacture the missing edge from key 63.
+                    self.assertEqual(idx.runs[ns], (self.keys[:63]+self.keys[64:], 995, 1004))
+                else:
+                    self.assertEqual(idx.runs[ns], (self.keys[:32], 1001, 1002) if fault else
+                                     (self.keys, 995, 1004))
+                self.assertFalse(idx.latest or idx.tails)
 
     def test_pending_tips_are_evicted_with_their_only_hint(self):
         from kvshadow.control import ControlIndex

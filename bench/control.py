@@ -37,8 +37,10 @@ def main():
                        help="deliver each group's store batches from tail to head")
     order.add_argument("--late-head", action="store_true",
                        help="deliver all ranks per batch, with the first batch delayed until last")
+    order.add_argument("--late-range", type=int,
+                       help="zero-based interior batch to deliver after all other ranges")
     parser.add_argument("--interleave-groups", action="store_true",
-                        help="with --late-head, alternate groups over aligned ranges of --batch dense blocks")
+                        help="alternate groups over aligned ranges of --batch dense blocks")
     parser.add_argument("--repeat-ack", action="store_true",
                         help="with --interleave-groups, replay the final rank of every store batch")
     parser.add_argument("--odd-first", action="store_true",
@@ -75,15 +77,19 @@ def main():
         parser.error("batch must be 1..16384")
     profile = args.profile
     competing = args.gpu_branch or args.storage_branch
-    if (competing or args.reverse_batches or args.late_head or args.legacy_peer) and profile != "mixed10":
+    delayed = args.late_head or args.late_range is not None
+    if (competing or args.reverse_batches or delayed or args.legacy_peer) and profile != "mixed10":
         parser.error("branch, reordered batches and legacy peer require mixed10")
-    if (competing or args.reverse_batches or args.late_head) and (
+    if (competing or args.reverse_batches or delayed) and (
             args.other_scopes or args.expired or args.new_scope or args.renew):
         parser.error("branch and reordered batches require a live mixed10 fixture")
     if args.late_head and args.batch >= 2047:
         parser.error("--late-head requires at least two batches in every group")
-    if args.interleave_groups and (not args.late_head or args.batch % 8):
-        parser.error("--interleave-groups requires --late-head and a multiple of 8 dense blocks")
+    if args.late_range is not None and (not args.interleave_groups or args.late_range < 1
+                                         or (args.late_range+1)*args.batch >= 16383):
+        parser.error("--late-range needs --interleave-groups and an interior batch number")
+    if args.interleave_groups and (not delayed or args.batch % 8):
+        parser.error("--interleave-groups requires a delayed range and a multiple of 8 dense blocks")
     if args.repeat_ack and not args.interleave_groups:
         parser.error("--repeat-ack requires --interleave-groups")
     if args.odd_first and not args.interleave_groups:
@@ -152,14 +158,15 @@ def main():
         if args.interleave_groups:
             streams = [(g, g.tokens // unit, keys[g.tokens//unit-1::g.tokens//unit])
                        for g in layout.groups]
-            starts = range(args.batch, len(keys), args.batch)
+            gap = (args.late_range or 0)*args.batch
+            starts = range(gap + args.batch, len(keys), args.batch)
             if args.odd_first:
                 starts = [*starts[::2], *starts[1::2]]
             elif args.shuffle_seed is not None:
                 import random
                 starts = list(starts)
                 random.Random(args.shuffle_seed).shuffle(starts)
-            for start in [*starts, 0]:
+            for start in [*range(0, gap, args.batch), *starts, gap]:
                 for group, stride, hashes in streams:
                     if start // stride < len(hashes):
                         yield group, hashes, start // stride, args.batch // stride
@@ -172,9 +179,10 @@ def main():
                     yield group, hashes, i, args.batch
 
     repeated_acks = 0
+    closing_store_ms = None
 
     def replay_batches():
-        nonlocal repeated_acks
+        nonlocal repeated_acks, closing_store_ms
         records = [*batch, batch[-1]] if args.repeat_ack else batch
         for group, hashes, i, width in ranges():
             for rank, record in enumerate(records):
@@ -184,12 +192,19 @@ def main():
                 event = dict(record, stamp_ms=int(time.time()*1000), layout_id=layout.signature,
                              group=group.id, parent=hashes[i-1] if i else "",
                              hashes=hashes[i:i+width])
-                control.handle(json.loads(json.dumps(event)))
+                item = json.loads(json.dumps(event))
+                if (args.interleave_groups and group.id == 9 and rank == len(batch)-1
+                        and i == (args.late_range or 0)*args.batch):
+                    begin = time.process_time_ns()
+                    control.handle(item)
+                    closing_store_ms = (time.process_time_ns()-begin)/1e6
+                else:
+                    control.handle(item)
                 repeated_acks += int(rank == len(batch))
     try:
         if args.new_scope:
             split = expected = 0
-        if args.late_head:
+        if delayed:
             replay_batches()
         elif args.expired or args.renew:
             from unittest.mock import patch
@@ -309,6 +324,7 @@ def main():
                               expired=args.expired, renew=args.renew, other_scopes=args.other_scopes,
                               gpu_branch=args.gpu_branch, legacy_peer=args.legacy_peer,
                               storage_branch=args.storage_branch, reverse_batches=args.reverse_batches,
+                              late_range=args.late_range, closing_store_cpu_ms=closing_store_ms,
                               late_head=args.late_head, interleave_groups=args.interleave_groups,
                               repeated_acks=repeated_acks, odd_first=args.odd_first,
                               shuffle_seed=args.shuffle_seed,

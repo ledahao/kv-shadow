@@ -168,6 +168,25 @@ def native_reference(path, expected):
                 source_sha256=expected)
 
 
+def verify_receipt(raw, reference, expected):
+    """Check trusted CLI evidence offline. This cannot authenticate its origin."""
+    if not isinstance(expected, str) or not re.fullmatch("[a-f0-9]{64}", expected):
+        raise ValueError("expected offload SHA-256 required")
+    if len(raw) > 4096:
+        raise ValueError("oversize readback receipt")
+    result = parse(raw)
+    if (not isinstance(result, dict) or result.pop("ok", None) is not True
+            or result.pop("action", None) != "readback"):
+        raise ValueError("expected successful readback CLI receipt")
+    checked = validate(result, expected, "readback", False)
+    target = native_reference(reference, expected)
+    if any(checked[k] != v for k, v in target.items()):
+        raise ValueError("reader differs from reference")
+    return dict(schema="kv-shadow.readback-comparison.v1", source="synthetic",
+                matches_reference=True, engine_executed=False, origin_verified=False,
+                gpu_inference=False, nvme_measured=False, **target)
+
+
 @contextmanager
 def scratch():
     """Only clean up the directory this invocation created, including on timeout."""

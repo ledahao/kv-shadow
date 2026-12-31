@@ -140,31 +140,51 @@ class ControlIndex(Index):
             del self.latest[key[0]]
         return batch
 
-    def dense_endpoint(self, ns, count, fallback):
-        """Find the sole leaf of a shuffled chain, never a residency proof."""
-        # Only on a late dense head with a large gap. A bounded scratch
-        # map of references disappears before the normal backward check.
-        # Do not guess between branches, or include a different namespace.
+    def join_dense(self, ns, count, full, now):
+        """Prove and append a complete unbranched remainder in one row scan."""
         if count > 16384:
-            return fallback
+            return False
+        run, low, high = self.runs[ns]
+        children = {}
         # The eviction order of the OrderedDict is immaterial. Iterate
-        # the underlying dict items directly to avoid rehashing each row.
-        children = {entry[0]: key for (scope, key), entry in dict.items(self.rows)
-                    if scope == ns}
+        # directly, checking the row while it is already in hand. Avoid
+        # a second lookup of every (large namespace, hash) tuple.
+        for (scope, key), entry in dict.items(self.rows):
+            if scope != ns:
+                continue
+            parent, mask, _, oldest, newest = entry
+            if mask != full or not newest <= now < oldest + self.ttl:
+                return False
+            if oldest < low:
+                low = oldest
+            if newest > high:
+                high = newest
+            children[parent] = key
+        # Each child has one authoritative parent. A duplicate parent
+        # means a branch. Consume each edge at most once and publish
+        # nothing unless the path from the live prefix accounts for all
+        # remaining rows. A gap or disconnected cycle cannot qualify.
         if len(children) != count:
-            return fallback
-        key = ""
-        for _ in range(count):
-            key = children.get(key)
+            return False
+        key = run[-1]
+        tail = []
+        for _ in range(count - len(run)):
+            key = children.pop(key, None)
             if not key:
-                return fallback
-        return key if key not in children else fallback
+                return False
+            tail.append(self.canonical.get(key, key))
+        if key in children:
+            return False
+        run.extend(tail)
+        self.runs[ns] = run, low, high
+        self.renewals.pop(ns, None)
+        return True
 
     def join_batches(self, ns, row, now, *, dense=False):
         """Join out-of-order store batches without retaining a second vector.
 
-        Only endpoints are remembered. A hint is never a proof: follow the
-        current rows backwards, checking every shard, parent and timestamp.
+        Only endpoints are remembered. A hint is never a proof: check
+        the current rows for every shard, parent and timestamp.
         Losing an endpoint only costs a normal lookup.
         """
         hashes, parent = row["hashes"], row["parent"]
@@ -215,7 +235,7 @@ class ControlIndex(Index):
         # The newest hint can also be the very first adjoining segment.
         # Keep it locally across pop_tail so that consuming it doesn't
         # disable the single bounded recovery below.
-        tip = self.latest.get(ns) if dense and not parent else None
+        tip = self.latest.get(ns) if dense else None
         hint = self.tails.get(tip) if tip else None
         while len(run) < 16384:
             batch = self.pop_tail((ns, run[-1]))
@@ -233,7 +253,11 @@ class ControlIndex(Index):
                 key, _, stamp = hint
                 if not stamp <= now < stamp + self.ttl:
                     break
-                key = self.dense_endpoint(ns, count, key)
+                # A delayed interior range can close the same gap as
+                # a delayed root. Consume one hint per recovery attempt.
+                if self.join_dense(ns, count, full, now):
+                    return
+                # A branch may still have a valid shorter path to the tip.
                 size = None
             if len(run) + limit > 16384 or not stamp <= now < stamp + self.ttl:
                 break
