@@ -10,6 +10,50 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_reasoning_tokens_cannot_exceed_the_single_generation(self):
+        from kvshadow.vllm_events import check_usage
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            for record in (row, row["prefetch"]):
+                for prompt, output in (("prompt_tokens", "completion_tokens"),
+                                       ("input_tokens", "output_tokens")):
+                    usage = {prompt: 512, output: 8}
+                    detail = output + "_details"
+                    record["usage"] = usage
+                    for count in (0, 8, None):
+                        usage[detail] = dict(reasoning_tokens=count)
+                        self.assertTrue(report(case)["paired"])
+                    for bad in ([], *[dict(reasoning_tokens=n) for n in (-1, 9, True, 1.0)]):
+                        usage[detail] = bad
+                        with self.subTest(bad=bad), self.assertRaises(ValueError):
+                            report(case)
+                    del record["usage"]
+                    with self.assertRaisesRegex(ValueError, "reasoning"):
+                        check_usage({prompt: 512, "total_tokens": 520,
+                                     detail: dict(reasoning_tokens=9)}, 512, 480, None)
+
+    def test_raw_clock_echoes_must_share_the_arm_origin(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            proof.update(submit_mono=10.05, ready_mono=10.08, deadline_ms=110,
+                         deadline_mono=10.11, request_mono=10.1)
+            row.update(request_mono=10.1, ready_mono=10.08)
+            baseline = case["baseline"]["requests"][0]
+            baseline.update(request_ms=0, request_mono=99)
+            self.assertTrue(report(case)["paired"])
+            for record, change in ((proof, dict(submit_mono=10, ready_mono=9)),
+                                   (proof, dict(ready_mono=None)), (row, dict(request_mono=False)),
+                                   (proof, dict(deadline_mono=10.12)), (row, dict(ready_mono=10.09)),
+                                   (baseline, dict(submit_mono=98.99))):
+                with patch.dict(record, change), self.assertRaises(ValueError):
+                    report(case)
+            del proof["deadline_ms"]
+            with self.assertRaises(ValueError):
+                report(case)
+
     def test_cross_arm_tool_counts_must_agree_per_pair(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

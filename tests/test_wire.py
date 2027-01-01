@@ -31,7 +31,9 @@ class WireTests(unittest.TestCase):
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (38, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (42, 4))
+        self.assertEqual(len(bench.SUITES["early"]), 4)
+        self.assertLess(set(bench.SUITES["early"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["partial"]), 4)
         self.assertLess(set(bench.SUITES["partial"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["gap"]), 5)
@@ -52,11 +54,13 @@ class WireTests(unittest.TestCase):
         def runner(cmd, **kwargs):
             drop, fork = "--drop" in cmd, "--fork" in cmd
             partial = "--partial-before-close" in cmd
+            early = "--partial-at" in cmd
+            boundary = int(cmd[cmd.index("--partial-at")+1]) if early else 114688 if partial else None
             result = dict(schema="kv-shadow.control-bench.v1", source="synthetic", reference=False,
                           input_tokens=131072, wire_scan="--wire-scan" in cmd, profile="mixed10",
                           batch=8, wire_bytes=100,
                           fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100,
-                                     native_scans=100 if "--wire-scan" in cmd else 0),
+                                     native_scans=100 if "--wire-scan" in cmd and (not early or fork) else 0),
                           compact="--compact" in cmd, drop="interior" if drop else None,
                           suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
                           storage_branch=False, late_head="--late-head" in cmd, reverse_batches=False,
@@ -67,14 +71,15 @@ class WireTests(unittest.TestCase):
                           shuffle_seed=int(cmd[cmd.index("--shuffle-seed")+1]) if "--shuffle-seed" in cmd else None,
                           repeated_acks=20479 if "--repeat-ack" in cmd else 0,
                           new_scope=False, expired=False, renew=None, other_scopes=0,
-                          partial_before_close=partial, metadata_rows=51190,
-                          matched_tokens=114688 if partial or drop else 126976 if fork else 131008,
+                          partial_before_close=partial, partial_at=boundary, metadata_rows=51190,
+                          matched_tokens=boundary if partial else 114688 if drop else 126976 if fork else 131008,
                           peak_rss_mib=10)
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap", "partial"):
+        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap", "partial", "early"):
             for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop="tail"),
-                        dict(partial_before_close=suite != "partial"), dict(partial_before_close=1),
+                        dict(partial_before_close=suite not in ("partial", "early")), dict(partial_before_close=1),
+                        dict(partial_at=32768.0),
                         dict(matched_tokens=131008),
                         dict(profile="hybrid5"), dict(late_head=suite == "gap"), dict(reference=True),
                         dict(late_range=True), dict(late_range=33), dict(closing_store_cpu_ms=False),
@@ -90,6 +95,7 @@ class WireTests(unittest.TestCase):
         with patch.object(bench.subprocess, "run", side_effect=runner):
             bad = {}
             self.assertTrue(bench.measure(Path(__file__), suite="partial")["passed"])
+            self.assertTrue(bench.measure(Path(__file__), suite="early")["passed"])
             bad = dict(fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100, native_scans=99))
             self.assertFalse(bench.measure(Path(__file__), suite="partial")["passed"])
 
@@ -754,6 +760,57 @@ class WireTests(unittest.TestCase):
                     self.assertEqual(idx.runs[ns], (self.keys[:32], 1001, 1002) if fault else
                                      (self.keys, 995, 1004))
                 self.assertFalse(idx.latest or idx.tails)
+
+    def test_syntax_past_an_early_gap_never_proves_residency(self):
+        cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
+        cfg["block_tokens"] = 8
+        layout = Layout(8, [dict(id=2, tokens=32), dict(id=9, tokens=8)])
+        cfg["sources"]["west"].update(protocol=2, layout_id=layout.signature, groups=layout.export())
+        ctl = Control(cfg)
+        self.addCleanup(ctl.close)
+        _, _, *ranks, q, _, _ = events()
+        keys = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(6144)]
+
+        def write(gid, rank, start, stop, op="store"):
+            chain = keys if gid == 9 else keys[3::4]
+            ctl.handle(dict(ranks[rank], op=op, stamp_ms=int(time.time()*1000),
+                            layout_id=layout.signature, group=gid,
+                            hashes=chain[start:stop], parent=chain[start-1] if start else ""))
+
+        def expect(count, query):
+            raw = json.dumps(dict(q, hashes=query, input_tokens=49153)).encode()
+            request = decode(raw, ctl.syntax)
+            vector = request["hashes"]
+            self.assertIsInstance(vector, Prefix)
+            self.assertEqual(vector.count, len(query) if query == keys else 416)
+            self.assertEqual(prediction_keys(request, 8, 49153, ctl.syntax[self.scope],
+                                             int(time.time()*1000)), query)
+            for hashes, verified in ((vector, vector.count), (query, 0)):
+                ctl.index.recent.clear()
+                self.assertEqual(ctl.match("west", "STORAGE", self.scope, hashes, verified), count*8)
+
+        for rank in range(8):
+            write(2, rank, 0, 1536)
+        for start, stop in ((1, 1024), (1024, 1025), (1025, 2048), (2048, 2049), (2049, 6144)):
+            for rank in range(7 if start in (1024, 2048) else 8):
+                write(9, rank, start, stop)
+        ctl.index.tails.clear()
+        ctl.index.latest.clear()
+        write(9, 7, 6143, 6144)
+        for rank in range(8):
+            write(9, rank, 0, 1)
+        self.assertEqual(ctl.syntax[self.scope].hashes, keys)
+        expect(1024, keys)
+        expect(416, keys[:416] + ["a"*64] + keys[417:])
+        write(9, 7, 1024, 1025)
+        expect(2048, keys)
+        write(2, 0, 800, 801, "drop")
+        write(9, 7, 2048, 2049)
+        expect(3200, keys)
+        write(2, 0, 800, 801)
+        expect(6144, keys)
+        write(9, 0, 0, 1, "drop")
+        expect(0, keys)
 
     def test_partial_chain_repair_stops_at_each_rank_and_respects_strided_groups(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())

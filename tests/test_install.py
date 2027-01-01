@@ -834,6 +834,42 @@ else:
         self.assertFalse(self.root.exists())
         self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
 
+    def test_broken_stat_never_opens_bootstrap_stage(self):
+        archive = self.home / "runtime.tgz"
+        archive.write_bytes(b"invalid")
+        self.env.update(KV_SHADOW_RUNTIME_ARCHIVE=str(archive),
+                        PATH=str(self.home) + ":" + self.env["PATH"])
+        tool = self.home / "stat"
+        tool.write_text("#!/bin/sh\nexit 126\n")
+        tool.chmod(0o700)
+        self.assertIn("working stat", self.call("install", "--dry-run", fail=True)["error"])
+        self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+        self.assertFalse(self.root.exists())
+
+    def test_bootstrap_refuses_unknown_entries_and_changed_archive(self):
+        archive = self.home / "saved.tgz"
+        archive.write_bytes(b"invalid")
+        self.env.update(KV_SHADOW_RUNTIME_ARCHIVE=str(archive),
+                        PATH=str(self.home) + ":" + self.env["PATH"])
+        tool = self.home / "sha256sum"
+        for name, command in (("notes", "printf operator > notes"),
+                              (".notes", "printf operator > .notes"),
+                              ("..notes", "printf operator > ..notes"),
+                              ("python", "ln -s missing python"),
+                              ("runtime.tgz", "mv runtime.tgz ../original; printf operator > runtime.tgz")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir=self.home) as folder:
+                self.env["TMPDIR"] = folder
+                tool.write_text("#!/bin/sh\nset -eu\n" + command + "\necho invalid\n")
+                tool.chmod(0o700)
+                self.assertIn("checksum mismatch", self.call("install", fail=True)["error"])
+                stage, = Path(folder).glob("kv-bootstrap.*")
+                if name == "python":
+                    self.assertEqual(os.readlink(stage / name), "missing")
+                else:
+                    self.assertEqual((stage / name).read_text(), "operator")
+                self.assertEqual(archive.read_bytes(), b"invalid")
+                self.assertFalse(self.root.exists())
+
     def test_bootstrap_keeps_replacement_after_checksum_failure(self):
         archive = self.home / "invalid.tgz"
         archive.write_bytes(b"invalid")

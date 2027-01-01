@@ -149,13 +149,14 @@ class ControlIndex(Index):
             del self.latest[key[0]]
         return batch
 
-    def join_dense(self, ns, count, full, now):
+    def join_dense(self, ns, count, full, now, syntax_tail=None):
         """Prove one unbranched path, appending only its live, complete prefix."""
         if count > 16384:
             return False
         run, low, high = self.runs[ns]
         children = {}
         blocked = set()
+        stale = False
         earliest = latest = None
         expired = now - self.ttl
         # The eviction order of the OrderedDict is immaterial. Iterate
@@ -166,7 +167,10 @@ class ControlIndex(Index):
                 continue
             parent, mask, _, oldest, newest = entry
             children[parent] = key
-            if mask != full or newest > now or oldest <= expired:
+            if mask != full:
+                blocked.add(key)
+            elif newest > now or oldest <= expired:
+                stale = True
                 blocked.add(key)
             else:
                 if oldest < low:
@@ -203,6 +207,11 @@ class ControlIndex(Index):
             # Each tighter bound has a witness. Only re-read the retained
             # rows if that witness was discarded. This avoids thousands of
             # namespace lookups for an incomplete batch near the end.
+            # The whole path was checked for continuity above. A large
+            # missing-rank suffix may still describe exact JSON syntax.
+            # Keep no extra index and never extend the residency proof.
+            if syntax_tail is not None and not stale and len(tail)-cut >= 4096:
+                syntax_tail.extend(tail[cut:])
             del tail[cut:]
             if ((earliest is not None and earliest not in tail and earliest not in run)
                     or (latest is not None and latest not in tail and latest not in run)):
@@ -218,7 +227,7 @@ class ControlIndex(Index):
         self.renewals.pop(ns, None)
         return True
 
-    def join_batches(self, ns, row, now, *, dense=False):
+    def join_batches(self, ns, row, now, *, dense=False, syntax_tail=None):
         """Join out-of-order store batches without retaining a second vector.
 
         Only endpoints are remembered. A hint is never a proof: check
@@ -293,7 +302,7 @@ class ControlIndex(Index):
                     break
                 # A delayed interior range can close the same gap as
                 # a delayed root. Consume one hint per recovery attempt.
-                if self.join_dense(ns, count, full, now):
+                if self.join_dense(ns, count, full, now, syntax_tail):
                     return
                 # A branch may still have a valid shorter path to the tip.
                 size = None
@@ -516,13 +525,15 @@ class Control:
                     self.invalidate()
                 elif op in ("drop", "clear") or self.index.reparents != old_parents:
                     self.invalidate(name, scope)
+            syntax_tail = []
             if not group.window:
                 slots = self.projections.setdefault(scope, {})
                 self.touch_scope(self.projections, scope, now)
                 ns = self.index.namespace(row)
                 slots[name, event["medium"], group.id] = ns, group.tokens // self.size
                 if op == "store":
-                    self.index.join_batches(ns, row, now//1000, dense=group.tokens == self.size)
+                    self.index.join_batches(ns, row, now//1000, dense=group.tokens == self.size,
+                                            syntax_tail=syntax_tail)
             # Retain only the syntax of a verified dense input, never evidence
             # of residency. Every prediction still checks all native groups.
             if op == "store" and hashes and group.tokens == self.size:
@@ -547,15 +558,17 @@ class Control:
                 elif prior:
                     prior.replay(event["parent"], values, now)
                 # The arriving batch may close a gap rather than be the
-                # tail. Only a complete, live run can replace the syntax.
+                # tail. Only the live run is eligible for a hit. Extra
+                # syntax still needs a byte comparison on every request.
                 prior = self.syntax.get(key)
                 run = self.index.runs.get(ns) if not group.window else None
-                if (run and (not prior or len(prior.hashes) < len(run[0])) and len(run[0]) <= 16384
-                        and run[2] <= now//1000 < run[1]+self.index.ttl
-                        and len(set(run[0])) == len(run[0])):
-                    self.syntax[key] = Sequence(run[1]*1000)
-                    self.syntax[key].extend(run[0])
-                    self.touch_scope(self.syntax, key, now)
+                if run and run[2] <= now//1000 < run[1]+self.index.ttl:
+                    vector = run[0] + syntax_tail if syntax_tail else run[0]
+                    if (len(vector) <= 16384 and (not prior or len(prior.hashes) < len(vector))
+                            and len(set(vector)) == len(vector)):
+                        self.syntax[key] = Sequence(run[1]*1000)
+                        self.syntax[key].extend(vector)
+                        self.touch_scope(self.syntax, key, now)
             sequence = self.syntax.get(scope)
             if sequence:
                 if group.tokens == self.size and op == "store":

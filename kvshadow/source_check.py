@@ -1,5 +1,6 @@
 """Offline comparison of the pinned five-group source test and native trace."""
 import hashlib
+import json
 from pathlib import Path
 import re
 
@@ -9,6 +10,9 @@ from .wire import parse
 
 UPSTREAM = "eab04b9062770ddf333ece8f31bbc6e21a6fa467"
 DIGEST = "59f63ebd7c600a6c290afb14f70b7797608c63451ee2155577fe82697241442f"
+# Pin the full synthetic reference, including the scope of its claims.
+# Object ordering and pretty printing do not change this identity.
+REFERENCE = "2bc75ad059b599229489d23fa83b26a3286fdd602bbbfb086722770fdcc6944a"
 ADAPTED = [
     "torch.py", "vllm/__init__.py", "vllm/distributed/device_communicators/shm_broadcast.py",
     "vllm/distributed/kv_transfer/kv_connector/v1/offloading/canonical_mapping.py",
@@ -25,9 +29,8 @@ def compare_source(raw, reference):
     report = parse(raw)
     trace = read(reference)
     target = native_fields(trace, DIGEST)
-    if (target != dict(version="0.35.0", python="3.14.11", source_files=76, source_sha256=DIGEST)
-            or trace.get("node") != "109" or trace.get("filesystem") != "tmpfs"
-            or trace.get("plugin_test") != "local-trace-replay"):
+    canonical = json.dumps(trace, sort_keys=True, separators=(",", ":")).encode()
+    if hashlib.sha256(canonical).hexdigest() != REFERENCE:
         raise ValueError("wrong native reference")
     environment = ("python", "os", "machine", "numpy", "typing_extensions")
     if not isinstance(report, dict) or any(

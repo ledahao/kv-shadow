@@ -1,0 +1,388 @@
+{
+  "schema": "kv-shadow.store-comparison.v1",
+  "source": "synthetic",
+  "baseline_commit": "f291870413c77be2970601015e51e09653dde6f7",
+  "candidate": "1.3.31",
+  "os": "Darwin",
+  "machine": "x86_64",
+  "python": "3.12.13",
+  "command": "python3.12 -B -m bench.control --profile mixed10 --batch 8 {order} --interleave-groups --shuffle-seed 42 --partial-before-close",
+  "method": "Three serial trials. Each trial runs 32K then 64K, old then new per case, same bench/control.py and separate processes. Five warmups and 100 timed first decisions including JSON, excluding ingestion, queues and transport. CPU time covers the closing dense store. Peak RSS includes the interpreter and synthetic input.",
+  "interruptions": [
+    {
+      "trial": 1,
+      "partial_at": 65536,
+      "version": "old",
+      "error": "invalid control input",
+      "rerun": true,
+      "measurement": null
+    },
+    {
+      "trial": 1,
+      "partial_at": 65536,
+      "version": "new",
+      "error": "incorrect matching boundary or target",
+      "rerun": true,
+      "measurement": null
+    }
+  ],
+  "discovery": {
+    "method": "Standalone baseline 32K test before adding --partial-at. Changed the withheld dense block from 14336 to 4096 and expected limit from 114688 to 32768. Not included in paired samples.",
+    "result": {
+      "schema": "kv-shadow.control-bench.v1",
+      "source": "synthetic",
+      "profile": "mixed10",
+      "fork": false,
+      "suffix_tokens": 0,
+      "drop": null,
+      "refresh": null,
+      "compact": false,
+      "minify": false,
+      "json_style": null,
+      "scope_last": false,
+      "reference": false,
+      "input_tokens": 131072,
+      "new_scope": false,
+      "expired": false,
+      "renew": null,
+      "other_scopes": 0,
+      "gpu_branch": false,
+      "legacy_peer": false,
+      "storage_branch": false,
+      "reverse_batches": false,
+      "late_range": null,
+      "closing_store_cpu_ms": 32.293,
+      "late_head": true,
+      "interleave_groups": true,
+      "repeated_acks": 0,
+      "odd_first": false,
+      "shuffle_seed": 42,
+      "partial_before_close": true,
+      "wire_scan": false,
+      "wire_bytes": 1114389,
+      "gate_ms": null,
+      "matched_tokens": 32768,
+      "batch": 8,
+      "metadata_rows": 51190,
+      "fresh": {
+        "decision_ms": {
+          "n": 100,
+          "median": 2.0531,
+          "p95": 3.4977
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 3.067,
+          "p95": 5.2914
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "repeated": {
+        "decision_ms": {
+          "n": 100,
+          "median": 2.0365,
+          "p95": 3.0392
+        },
+        "with_json_ms": {
+          "n": 100,
+          "median": 3.1563,
+          "p95": 4.85
+        },
+        "verified_vectors": 100,
+        "native_scans": 0
+      },
+      "peak_rss_mib": 119.1
+    }
+  },
+  "gpu_inference": false,
+  "nvme_measured": false,
+  "cases": [
+    {
+      "order": "--late-head --partial-at 32768",
+      "rows": [
+        {
+          "trial": 1,
+          "version": "old",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 32768,
+          "closing_store_cpu_ms": 19.541,
+          "peak_rss_mib": 106.2,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 1.4799,
+              "p95": 1.6026
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 2.1997,
+              "p95": 2.6102
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 1,
+          "version": "new",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 32768,
+          "closing_store_cpu_ms": 37.719,
+          "peak_rss_mib": 99.4,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 0.1344,
+              "p95": 0.1817
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 0.295,
+              "p95": 0.4146
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 2,
+          "version": "old",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 32768,
+          "closing_store_cpu_ms": 52.609,
+          "peak_rss_mib": 110.1,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 4.4364,
+              "p95": 4.8177
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 6.8353,
+              "p95": 7.3621
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 2,
+          "version": "new",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 32768,
+          "closing_store_cpu_ms": 78.913,
+          "peak_rss_mib": 107.1,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 0.3509,
+              "p95": 0.386
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 0.7225,
+              "p95": 0.8141
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 3,
+          "version": "old",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 32768,
+          "closing_store_cpu_ms": 34.542,
+          "peak_rss_mib": 100.9,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 2.8052,
+              "p95": 2.9614
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 4.2521,
+              "p95": 4.553
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 3,
+          "version": "new",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 32768,
+          "closing_store_cpu_ms": 66.772,
+          "peak_rss_mib": 101.6,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 0.2843,
+              "p95": 0.3198
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 0.5861,
+              "p95": 0.6817
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        }
+      ]
+    },
+    {
+      "order": "--late-head --partial-at 65536",
+      "rows": [
+        {
+          "trial": 1,
+          "version": "old",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 65536,
+          "closing_store_cpu_ms": 76.484,
+          "peak_rss_mib": 111.4,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 4.6795,
+              "p95": 4.9639
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 6.834,
+              "p95": 7.4257
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 1,
+          "version": "new",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 65536,
+          "closing_store_cpu_ms": 117.509,
+          "peak_rss_mib": 114.4,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 0.5628,
+              "p95": 0.6216
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 1.1667,
+              "p95": 1.2847
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 2,
+          "version": "old",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 65536,
+          "closing_store_cpu_ms": 46.889,
+          "peak_rss_mib": 110.0,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 2.9193,
+              "p95": 3.05
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 4.3105,
+              "p95": 4.6509
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 2,
+          "version": "new",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 65536,
+          "closing_store_cpu_ms": 66.535,
+          "peak_rss_mib": 108.5,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 0.3063,
+              "p95": 0.3472
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 0.6375,
+              "p95": 0.7227
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 3,
+          "version": "old",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 65536,
+          "closing_store_cpu_ms": 42.995,
+          "peak_rss_mib": 111.9,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 2.6407,
+              "p95": 2.8188
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 3.848,
+              "p95": 4.0998
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        },
+        {
+          "trial": 3,
+          "version": "new",
+          "wire_bytes": 1114389,
+          "metadata_rows": 51190,
+          "matched_tokens": 65536,
+          "closing_store_cpu_ms": 59.746,
+          "peak_rss_mib": 112.6,
+          "fresh": {
+            "decision_ms": {
+              "n": 100,
+              "median": 0.2721,
+              "p95": 0.309
+            },
+            "with_json_ms": {
+              "n": 100,
+              "median": 0.5679,
+              "p95": 0.6485
+            },
+            "verified_vectors": 100,
+            "native_scans": 0
+          }
+        }
+      ]
+    }
+  ]
+}

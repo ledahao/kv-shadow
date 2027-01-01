@@ -360,11 +360,11 @@ class Sink(LocalServer):
         # The notification can block while the listener is replaced.
         if not self.can_accept():
             return False
+        self.forecast.expire()
         remaining = self.remaining()
         if self.forecast.pending and remaining > 0:
             self.timeout = min(.25, remaining)
             return True
-        self.forecast.expire()
         self.state = "timed_out" if self.forecast.pending else "drained"
         self.save_summary()
         # Publication can block. A replaced listener, directory or summary

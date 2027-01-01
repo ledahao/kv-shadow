@@ -342,6 +342,22 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(stats["backend_feedback"]["west"]["rated"], 8)
         self.assertIsNone(stats["consumption_pct"])
 
+    def test_bad_reasoning_counter_does_not_retire_ticket(self):
+        ctl = self.open()
+        ctl.handle(dict(self.query, tool_remaining_ms=500))
+        detail = dict(reasoning_tokens=9)
+        usage = dict(prompt_tokens=self.feedback["input_tokens"], completion_tokens=8,
+                     completion_tokens_details=detail)
+        event = dict(self.feedback, output_tokens=8, usage=usage)
+        with self.assertRaisesRegex(ValueError, "reasoning"):
+            ctl.handle(event)
+        stats = ctl.handle(self.stats)
+        self.assertEqual(stats["pending"], 1)
+        self.assertFalse(stats["backend_feedback"]["west"])
+        detail["reasoning_tokens"] = 8
+        ctl.handle(event)
+        self.assertEqual(ctl.handle(self.stats)["pending"], 0)
+
     def test_feedback_cannot_invent_dispatch_or_adjust_warm_slice(self):
         ctl = self.open()
         decision = ctl.handle(dict(self.query, tool_remaining_ms=500))

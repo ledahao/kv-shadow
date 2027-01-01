@@ -156,21 +156,49 @@ esac
 command -v stat >/dev/null || fail "Supply stat to verify the private staging directory"
 command -v rm >/dev/null || fail "Supply rm for private staging cleanup"
 command -v mktemp >/dev/null || fail "Supply mktemp to stage the private runtime"
+bootstrap_stat() {
+    case "$target" in
+        *-apple-darwin) stat -f '%d:%i:%u:%Lp' "$1" ;;
+        *) stat -c '%d:%i:%u:%a' "$1" ;;
+    esac
+}
+probe=$(bootstrap_stat "$parent" 2>/dev/null) && [ -n "$probe" ] ||
+    fail "Supply a working stat to verify the private staging directory"
 tmp=$(mktemp -d "$parent/kv-bootstrap.XXXXXXXX") || fail "Cannot create private staging directory"
 bootstrap_identity() {
     [ -d "$tmp" ] && [ ! -L "$tmp" ] || return 1
+    bootstrap_stat "$tmp"
+}
+archive_stamp() {
+    [ -f "$tmp/runtime.tgz" ] && [ ! -L "$tmp/runtime.tgz" ] || return 1
     case "$target" in
-        *-apple-darwin) stat -f '%d:%i:%u:%Lp' "$tmp" ;;
-        *) stat -c '%d:%i:%u:%a' "$tmp" ;;
+        *-apple-darwin) stat -f '%d:%i:%l:%z:%m:%c' "$tmp/runtime.tgz" ;;
+        *) stat -c '%d:%i:%h:%s:%y:%z' "$tmp/runtime.tgz" ;;
     esac
 }
 original=$(bootstrap_identity) || fail "Cannot verify private staging directory"
 [ -n "$original" ] || fail "Cannot verify private staging directory"
+extracting=no
+archive_id=
 owns_bootstrap() {
     current=$(bootstrap_identity) && [ "$current" = "$original" ]
 }
+known_bootstrap_files() {
+    owns_bootstrap || return 1
+    for entry in "$tmp"/* "$tmp"/.[!.]* "$tmp"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        case "$entry" in
+            "$tmp/runtime.tgz")
+                stamp=$(archive_stamp) && [ -n "$stamp" ] || return 1
+                [ -z "$archive_id" ] || [ "$stamp" = "$archive_id" ] || return 1 ;;
+            "$tmp/python")
+                [ "$extracting" = yes ] && [ -d "$entry" ] && [ ! -L "$entry" ] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+}
 cleanup_bootstrap() {
-    if owns_bootstrap; then rm -rf "$tmp"; fi
+    if known_bootstrap_files; then rm -rf "$tmp"; fi
 }
 trap cleanup_bootstrap EXIT
 trap 'exit 1' HUP INT TERM
@@ -220,16 +248,20 @@ else
     download || fail "Runtime download failed"
 fi
 owns_bootstrap && cd "$tmp" || fail "Cannot enter private staging directory"
+if [ -e runtime.tgz ] || [ -L runtime.tgz ]; then
+    archive_id=$(archive_stamp) && [ -n "$archive_id" ] || fail "Invalid staged runtime"
+fi
 # A minimal host may ship a command stub without its runtime. Fall back
 # only on tool failure. A completed checksum mismatch always stops here.
 got=$(sha256sum runtime.tgz 2>/dev/null) ||
     got=$(shasum -a 256 runtime.tgz 2>/dev/null) ||
     fail "A working SHA-256 verification tool is required"
 [ "${got%% *}" = "$sha" ] || fail "Python runtime checksum mismatch"
-owns_bootstrap || fail "Private staging directory changed"
+[ -n "$archive_id" ] && [ -f runtime.tgz ] && known_bootstrap_files || fail "Private staging directory changed"
+extracting=yes
 tar --no-same-owner -xzf runtime.tgz || fail "Cannot extract runtime with tar"
-owns_bootstrap || fail "Private staging directory changed"
+known_bootstrap_files || fail "Private staging directory changed"
 usable "$tmp/python/bin/python3" || fail "Incompatible private runtime"
 cd - >/dev/null || fail "Cannot return to the installation directory"
-owns_bootstrap || fail "Private staging directory changed"
+known_bootstrap_files || fail "Private staging directory changed"
 "$tmp/python/bin/python3" -I -B -S "$base/manage.py" --bootstrap-runtime "$tmp/python" "$@"

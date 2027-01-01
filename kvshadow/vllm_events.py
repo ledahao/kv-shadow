@@ -64,10 +64,21 @@ def check_usage(usage, count, cached, output):
                                   or output is not None and generated != output):
         raise ValueError("inconsistent usage output")
     n = output if generated is None else generated
+    bound = n
     if "total_tokens" in usage:
         total = usage["total_tokens"]
         if type(total) is not int or total < count or n is not None and total != count + n:
             raise ValueError("inconsistent usage total")
+        if bound is None:
+            bound = total - count
+    generated_details = usage.get(completion + "_details")
+    if generated_details is not None:
+        if not isinstance(generated_details, dict):
+            raise ValueError("invalid output token details")
+        reasoning = generated_details.get("reasoning_tokens")
+        if reasoning is not None and (type(reasoning) is not int or reasoning < 0
+                                      or bound is not None and reasoning > bound):
+            raise ValueError("inconsistent reasoning token count")
     details = usage.get(prompt + "_details")
     if details is not None:
         if not isinstance(details, dict):

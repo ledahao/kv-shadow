@@ -24,6 +24,27 @@ def distribution(values):
                 if len(values) >= 100 else None)
 
 
+def check_clock(row, evidence, request, origin):
+    """Optional monotonic echoes corroborate a window, never fill a missing timestamp."""
+    for record in (row, evidence):
+        if record is None:
+            continue
+        for field in ("submit", "ready", "deadline", "request"):
+            key = field + "_mono"
+            if key not in record:
+                continue
+            seconds = record[key]
+            relative = request if field == "request" else (evidence or {}).get(field + "_ms")
+            if seconds is None:
+                validate(relative is None)
+                continue
+            offset = amount(seconds) * 1000 - amount(relative)
+            if origin is None:
+                origin = offset
+            validate(abs(offset - origin) <= .001)
+    return origin
+
+
 def request_time(row, evidence, earliest, end):
     """All arms use the same serial timeline, including rows without prefetch."""
     start = row.get("request_ms")
@@ -175,6 +196,7 @@ def measure(arm, data, currency, slo, tickets):
     prompts = outputs = consumed = dispatched = resolved = 0
     earliest_start = 0
     last_submit = 0
+    origin = None
     known = reused = covered = 0
     receipt_layout = arm.get("layout_id")
     for row in series:
@@ -241,6 +263,7 @@ def measure(arm, data, currency, slo, tickets):
             validate(evidence is not None and digest(row["ticket"])
                      and row["ticket"] == evidence["ticket"])
         request = request_time(row, evidence, earliest_start, seconds * 1000)
+        origin = check_clock(row, evidence, request, origin)
         if request is not None:
             earliest_start = max(earliest_start, request)
         if evidence is not None:

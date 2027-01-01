@@ -94,8 +94,12 @@ class ReadbackTests(unittest.TestCase):
                     compare_source(json.dumps(dict(report, **{field: value})).encode(), native)
             with tempfile.TemporaryDirectory() as tmp:
                 file = Path(tmp) / "reference"
-                for field in ("node", "filesystem", "plugin_test", "vllm", "python"):
-                    file.write_text(json.dumps(dict(json.loads(native.read_bytes()), **{field: "other"})))
+                original = json.loads(native.read_bytes())
+                file.write_text(json.dumps(original, sort_keys=True))
+                self.assertEqual(compare_source(raw, file), result)
+                for field in ("node", "filesystem", "plugin_test", "vllm", "python",
+                              "origin_verified", "target_image_tested", "engine_executed"):
+                    file.write_text(json.dumps(dict(original, **{field: True if field not in original else "other"})))
                     with self.subTest(field=field), self.assertRaises(ValueError):
                         compare_source(raw, file)
             run.assert_not_called()

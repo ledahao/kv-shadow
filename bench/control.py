@@ -49,6 +49,8 @@ def main():
                         help="shuffle non-head ranges with a fixed 32-bit seed before delivering the head")
     parser.add_argument("--partial-before-close", action="store_true",
                         help="with interleaved batches of 8, leave the 112K dense batch at 7/8 ranks")
+    parser.add_argument("--partial-at", type=int, choices=(32768, 65536, 98304, 114688),
+                        help="override the missing rank boundary in --partial-before-close")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -94,10 +96,13 @@ def main():
         parser.error("--interleave-groups requires a delayed range and a multiple of 8 dense blocks")
     if args.repeat_ack and not args.interleave_groups:
         parser.error("--repeat-ack requires --interleave-groups")
+    if args.partial_at is not None and not args.partial_before_close:
+        parser.error("--partial-at requires --partial-before-close")
+    partial_at = (args.partial_at or 114688) if args.partial_before_close else None
     if args.partial_before_close and (not args.interleave_groups or args.batch != 8
-                                      or (args.late_range or 0) >= 1792 or args.repeat_ack
+                                      or (args.late_range or 0)*64 >= partial_at or args.repeat_ack
                                       or args.refresh or args.drop):
-        parser.error("--partial-before-close needs interleaved batches of 8, a gap before 112K "
+        parser.error("--partial-before-close needs interleaved batches of 8, a gap before the missing rank "
                      "and no repeated ACKs, refresh or drop")
     if args.odd_first and not args.interleave_groups:
         parser.error("--odd-first requires --interleave-groups")
@@ -193,7 +198,7 @@ def main():
         records = [*batch, batch[-1]] if args.repeat_ack else batch
         for group, hashes, i, width in ranges():
             for rank, record in enumerate(records):
-                if args.partial_before_close and group.id == 9 and i == 14336 and rank == len(batch)-1:
+                if group.id == 9 and i*unit == partial_at and rank == len(batch)-1:
                     continue
                 if (args.renew == "missing-batch" and group.id == 9 and rank == 3
                         and i <= 8192 < i + width):
@@ -216,7 +221,7 @@ def main():
         if delayed:
             replay_batches()
             if args.partial_before_close:
-                expected = min(expected, 114688)
+                expected = min(expected, partial_at)
         elif args.expired or args.renew:
             from unittest.mock import patch
             # Shift ingestion only, including each rank's stored time. No
@@ -339,7 +344,7 @@ def main():
                               late_head=args.late_head, interleave_groups=args.interleave_groups,
                               repeated_acks=repeated_acks, odd_first=args.odd_first,
                               shuffle_seed=args.shuffle_seed,
-                              partial_before_close=args.partial_before_close,
+                              partial_before_close=args.partial_before_close, partial_at=partial_at,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
                               matched_tokens=expected, batch=args.batch,

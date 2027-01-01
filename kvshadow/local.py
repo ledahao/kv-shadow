@@ -106,6 +106,8 @@ def frame(sock, limit, timeout):
         raw.extend(data)
         if b"\n" in data:
             if raw.endswith(b"\n") and raw.count(b"\n") == 1:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("frame timeout")
                 return raw
             break
     raise ValueError("invalid frame")

@@ -115,6 +115,19 @@ class Agent(unittest.TestCase):
                     else:
                         self.assertEqual(json.loads(summary.read_bytes())["state"], "failed")
 
+    def test_complete_frame_must_arrive_before_deadline(self):
+        from unittest.mock import Mock, patch
+        for limit in (.03, .5):
+            for finished in (limit - .001, limit, limit + .001):
+                sock = Mock()
+                sock.recv.return_value = b"{}\n"
+                with patch("kvshadow.local.time.monotonic", side_effect=[0, .01, finished]):
+                    if finished < limit:
+                        self.assertEqual(frame(sock, 1024, limit), b"{}\n")
+                    else:
+                        with self.assertRaises(TimeoutError):
+                            frame(sock, 1024, limit)
+
     def test_partial_writes_do_not_reset_frame_deadline(self):
         from unittest.mock import Mock, patch
         sock = Mock()
@@ -370,6 +383,21 @@ class Agent(unittest.TestCase):
                         self.assertEqual(json.loads(sink.summary.read_text())["state"], "failed")
                 with Writer(root):
                     self.assertEqual(replacement.read_text(), "operator")
+
+    def test_drain_rechecks_ticket_expiry_after_notification(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                ticket = "a" * 32
+                sink.forecast.issue(ticket, 32, 16, time.monotonic())
+                def notify(state, **fields):
+                    self.assertEqual(fields["pending"], 1)
+                    sink.forecast.pending[ticket] = (time.monotonic() - 601, 32, 16)
+                sink.drain_at = time.monotonic()
+                self.assertFalse(sink.draining(notify))
+                self.assertEqual(sink.state, "drained")
+                self.assertEqual(sink.forecast.stats["expired"], 1)
+                self.assertEqual(sink.forecast.stats["scored"], 0)
 
     def test_drain_notification_cannot_mask_lost_listener(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:

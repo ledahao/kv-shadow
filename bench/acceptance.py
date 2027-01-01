@@ -11,6 +11,12 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    **{f"early_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
+                         "--shuffle-seed", "42", "--partial-before-close", "--partial-at", str(pos), *opts]
+       for case, pos, opts in (("head", 32768, ["--late-head"]),
+                               ("hex", 65536, ["--late-head", "--compact"]),
+                               ("fork", 32768, ["--late-head", "--fork"]),
+                               ("gap", 65536, ["--late-range", "1"]))},
     **{f"partial_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
                            "--shuffle-seed", "42", "--partial-before-close", *opts]
        for case, opts in (("head", ["--late-head"]), ("hex", ["--late-head", "--compact"]),
@@ -75,7 +81,8 @@ GATE_MS = 5
 SUITES = {"full": tuple(CASES),
           "reorder": tuple(k for k in CASES if k.startswith(
               ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_", "shuffled_",
-               "gap_", "partial_"))),
+               "gap_", "partial_", "early_"))),
+          "early": tuple(k for k in CASES if k.startswith("early_")),
           "partial": tuple(k for k in CASES if k.startswith("partial_")),
           "gap": tuple(k for k in CASES if k.startswith("gap_")),
           "shuffled": tuple(k for k in CASES if k.startswith("shuffled_")),
@@ -110,6 +117,8 @@ def measure(wire_scan=None, suite="full"):
             reverse = "--reverse-batches" in options
             delayed = "--late-head" in options
             partial = "--partial-before-close" in options
+            partial_at = (int(options[options.index("--partial-at")+1]) if "--partial-at" in options
+                          else 114688 if partial else None)
             interleaved = "--interleave-groups" in options
             seed = int(options[options.index("--shuffle-seed")+1]) if "--shuffle-seed" in options else None
             gap = int(options[options.index("--late-range")+1]) if "--late-range" in options else None
@@ -136,14 +145,16 @@ def measure(wire_scan=None, suite="full"):
                        if interleaved else closing is None)
                   and result["interleave_groups"] is interleaved
                   and result["partial_before_close"] is partial
-                  and (not partial or fresh["native_scans"] == (100 if wire_scan else 0))
+                  and type(result["partial_at"]) is type(partial_at) and result["partial_at"] == partial_at
+                  and (not partial or fresh["native_scans"] == (
+                      100 if wire_scan and (partial_at == 114688 or "--fork" in options) else 0))
                   and result["odd_first"] is ("--odd-first" in options)
                   and type(result["shuffle_seed"]) is type(seed) and result["shuffle_seed"] == seed
                   and type(result["repeated_acks"]) is int
                   and result["repeated_acks"] == (20479 if "--repeat-ack" in options else 0)
                   and ("--batch" not in options or result["batch"] == int(options[options.index("--batch")+1]))
                   and (not (reverse or branch or delayed or gap) or (result["metadata_rows"] == 51190 + 16*branch
-                       and result["matched_tokens"] == (114688 if partial or "--drop" in options else
+                       and result["matched_tokens"] == (partial_at if partial else 114688 if "--drop" in options else
                                                          126976 if "--fork" in options else 131008)))
                   and (not result["gpu_branch"] or (result["metadata_rows"] == 51206
                        and result["matched_tokens"] == {"gpu_branch_drop": 114688,
@@ -169,6 +180,7 @@ def measure(wire_scan=None, suite="full"):
                              late_range=result["late_range"], closing_store_cpu_ms=closing,
                              interleave_groups=interleaved, repeated_acks=result["repeated_acks"],
                              odd_first=result["odd_first"], partial_before_close=result["partial_before_close"],
+                             partial_at=result["partial_at"],
                              shuffle_seed=result["shuffle_seed"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
