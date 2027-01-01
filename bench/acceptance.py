@@ -11,13 +11,16 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
-    **{f"early_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
-                         "--shuffle-seed", "42", "--partial-before-close", "--partial-at", str(pos),
-                         "--repair-after", *opts]
-       for case, pos, opts in (("head", 32768, ["--late-head"]),
-                               ("hex", 65536, ["--late-head", "--compact"]),
-                               ("fork", 32768, ["--late-head", "--fork"]),
-                               ("gap", 65536, ["--late-range", "1"]))},
+    **{f"{phase}_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
+                             "--shuffle-seed", "42", "--partial-before-close", "--partial-at", str(pos),
+                             "--repair-after", *opts]
+       for phase, first, second in (("early", 32768, 65536), ("late_gap", 98304, 114688))
+       for case, pos, opts in (("head", first, ["--late-head"]),
+                               ("hex", second, ["--late-head", "--compact"]),
+                               ("fork", first, ["--late-head", "--fork"]),
+                               ("gap", second, ["--late-range", "1"]),
+                               ("last", second, ["--late-head"]))
+       if case != "last" or phase == "late_gap"},
     **{f"partial_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
                            "--shuffle-seed", "42", "--partial-before-close", *opts]
        for case, opts in (("head", ["--late-head"]), ("hex", ["--late-head", "--compact"]),
@@ -82,7 +85,8 @@ GATE_MS = 5
 SUITES = {"full": tuple(CASES),
           "reorder": tuple(k for k in CASES if k.startswith(
               ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_", "shuffled_",
-               "gap_", "partial_", "early_"))),
+               "gap_", "partial_", "early_", "late_gap_"))),
+          "late-gap": tuple(k for k in CASES if k.startswith("late_gap_")),
           "early": tuple(k for k in CASES if k.startswith("early_")),
           "partial": tuple(k for k in CASES if k.startswith("partial_")),
           "gap": tuple(k for k in CASES if k.startswith("gap_")),
@@ -91,6 +95,18 @@ SUITES = {"full": tuple(CASES),
           "repeat-ack": tuple(k for k in CASES if k.startswith("repeat_ack_")),
           "interleaved": tuple(k for k in CASES if k.startswith("interleaved_")),
           "late-head": tuple(k for k in CASES if k.startswith("late_head_"))}
+
+
+def valid_phase(phase, scans=None):
+    """Use one strict, typed gate for the initial and repaired decisions."""
+    if not isinstance(phase, dict) or not isinstance(phase.get("with_json_ms"), dict):
+        return False
+    timing = phase["with_json_ms"]
+    return (type(timing.get("n")) is int and timing["n"] == 100
+            and type(phase.get("verified_vectors")) is int and phase["verified_vectors"] == 100
+            and type(phase.get("native_scans")) is int and 0 <= phase["native_scans"] <= 100
+            and (scans is None or phase["native_scans"] == scans)
+            and type(timing.get("p95")) in (int, float) and 0 < timing["p95"] < GATE_MS)
 
 
 def measure(wire_scan=None, suite="full"):
@@ -111,7 +127,6 @@ def measure(wire_scan=None, suite="full"):
                 continue
             result = json.loads(out.stdout)
             fresh = result["fresh"]
-            timing = fresh["with_json_ms"]
             renew = options[options.index("--renew")+1] if "--renew" in options else None
             others = int(options[options.index("--other-scopes")+1]) if "--other-scopes" in options else 0
             branch = "--storage-branch" in options
@@ -126,7 +141,7 @@ def measure(wire_scan=None, suite="full"):
             closing = result["closing_store_cpu_ms"]
             repair = "--repair-after" in options
             after = result.get("repaired") or {}
-            repaired = after.get("with_json_ms") or {}
+            scans = 100 if wire_scan and "--fork" in options else 0
             repair_cpu = result.get("repair_store_cpu_ms")
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
                   and result["source"] == "synthetic" and not result["reference"]
@@ -135,8 +150,8 @@ def measure(wire_scan=None, suite="full"):
                   and result["drop"] == (options[options.index("--drop")+1] if "--drop" in options else None)
                   and result["suffix_tokens"] == (int(options[options.index("--suffix-tokens")+1])
                        if "--suffix-tokens" in options else 4096 if "--fork" in options else 0)
-                  and result["input_tokens"] == 131072 and timing["n"] == 100
-                  and result["wire_scan"] == bool(wire_scan)
+                  and result["input_tokens"] == 131072 and valid_phase(fresh, scans if partial else None)
+                  and result["wire_scan"] is bool(wire_scan)
                   and result["new_scope"] == ("--new-scope" in options)
                   and result["expired"] == ("--expired" in options)
                   and result["renew"] == renew
@@ -155,11 +170,7 @@ def measure(wire_scan=None, suite="full"):
                       type(repair_cpu) in (int, float) and 0 < repair_cpu < float("inf")
                       and type(result.get("repaired_tokens")) is int
                       and result["repaired_tokens"] == (126976 if "--fork" in options else 131008)
-                      and after.get("verified_vectors") == repaired.get("n") == 100
-                      and after.get("native_scans") == (100 if wire_scan and "--fork" in options else 0)
-                      and type(repaired.get("p95")) in (int, float) and 0 < repaired["p95"] < GATE_MS))
-                  and (not partial or fresh["native_scans"] == (
-                      100 if wire_scan and (partial_at == 114688 or "--fork" in options) else 0))
+                      and valid_phase(after, scans)))
                   and result["odd_first"] is ("--odd-first" in options)
                   and type(result["shuffle_seed"]) is type(seed) and result["shuffle_seed"] == seed
                   and type(result["repeated_acks"]) is int
@@ -184,8 +195,7 @@ def measure(wire_scan=None, suite="full"):
                   and (not result["new_scope"] or result["metadata_rows"] == result["matched_tokens"] == 0)
                   and (not wire_scan or not (result["new_scope"] or result["expired"]
                                              or result["suffix_tokens"] >= 4096)
-                       or fresh["native_scans"] == 100)
-                  and 0 < timing["p95"] < GATE_MS and fresh["verified_vectors"] == 100)
+                       or fresh["native_scans"] == 100))
             rows.append(dict(case=case, trial=trial, passed=ok, bytes=result["wire_bytes"], batch=result["batch"],
                              other_scopes=others, gpu_branch=result["gpu_branch"], legacy_peer=result["legacy_peer"],
                              storage_branch=branch, reverse_batches=reverse, late_head=delayed,

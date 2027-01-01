@@ -11,9 +11,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from kvshadow.engine import fingerprint, native_reference, probe_identity, readback_contract, run_check
+from kvshadow.engine import fingerprint, probe_identity, readback_contract, run_check
 from kvshadow.hardware import require_tier
-from kvshadow.source_check import ADAPTED, DIGEST, UPSTREAM
+from kvshadow.source_check import ADAPTED, DIGEST, UPSTREAM, reference_109
 
 PROJECT = Path(__file__).resolve().parents[1]
 EXTERNAL = {
@@ -92,7 +92,7 @@ def prepare(checkout, dst):
     if sorted(SUPPORT) != ADAPTED:
         raise ValueError("source adapters changed")
     checkout = checkout.resolve(strict=True)
-    target = native_reference(PROJECT / "docs/validation/native-109.json", DIGEST)
+    target = reference_109(PROJECT / "docs/validation/native-109.json")
     identity = dict(source_files=target["source_files"], source_sha256=DIGEST)
     root = checkout / OFFLOAD
     if root.resolve(strict=True) != root or fingerprint(root) != identity:

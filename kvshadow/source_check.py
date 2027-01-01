@@ -22,16 +22,22 @@ ADAPTED = [
 ]
 
 
-def compare_source(raw, reference):
-    """Require the source-only envelope. Never construct an engine receipt."""
-    if len(raw) > 4096:
-        raise ValueError("oversize source evidence")
-    report = parse(raw)
+def reference_109(reference):
+    """Pin the same native trace before source staging and offline verification."""
     trace = read(reference)
     target = native_fields(trace, DIGEST)
     canonical = json.dumps(trace, sort_keys=True, separators=(",", ":")).encode()
     if hashlib.sha256(canonical).hexdigest() != REFERENCE:
         raise ValueError("wrong native reference")
+    return target
+
+
+def compare_source(raw, reference):
+    """Require the source-only envelope. Never construct an engine receipt."""
+    if len(raw) > 4096:
+        raise ValueError("oversize source evidence")
+    report = parse(raw)
+    target = reference_109(reference)
     environment = ("python", "os", "machine", "numpy", "typing_extensions")
     if not isinstance(report, dict) or any(
             not isinstance(report.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", report[k])

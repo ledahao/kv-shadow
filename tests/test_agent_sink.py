@@ -295,6 +295,62 @@ class Agent(unittest.TestCase):
                 self.assertEqual((summary["state"], summary["late_during_drain"], summary["skipped"]),
                                  ("drained", 1, 1))
 
+    def test_commit_at_session_expiry_restarts_scope_and_ticket_age(self):
+        from unittest.mock import patch
+        forecast = Forecast("r", "m")
+        event = dict(scope="a"*64, model="m", count=33, request=dict(model="m"))
+        with patch("kvshadow.agent_sink.time.monotonic", return_value=100) as clock:
+            forecast.accept(event, list(range(33)))
+            clock.return_value = 1899
+
+            def commit():
+                clock.return_value = 1900
+                return True
+
+            self.assertEqual(forecast.accept(dict(event, ticket="x"*32), list(range(33)), can_commit=commit), 0)
+            self.assertEqual(forecast.stats["repeat_scope"], 0)
+            self.assertEqual(forecast.pending["x"*32], (1900, 33, 0))
+
+    def test_last_child_poll_cannot_commit_after_listener_replacement(self):
+        from unittest.mock import Mock
+        for draining in (True, False):
+            with self.subTest(draining=draining), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                    listener = Path(sink.server_address)
+                    if draining:
+                        sink.drain_at = time.monotonic()
+
+                    def replace():
+                        if listener.is_socket():
+                            listener.unlink()
+                            listener.write_bytes(b"operator")
+
+                    sink.child = Mock()
+                    sink.child.poll.side_effect = replace
+                    self.assertFalse(sink.can_commit())
+                    self.assertTrue(sink.failed and sink.stopping)
+                self.assertEqual(listener.read_bytes(), b"operator")
+
+    def test_commit_checks_drain_deadline_after_tokenizer_poll(self):
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            root = Path(folder).resolve()
+            with Writer(root) as owner, Sink(owner, None, "r", "m", drain_seconds=1) as sink:
+                event = dict(scope="a"*64, model="m", count=33, request=dict(model="m"), ticket="x"*32)
+                sink.drain_at = time.monotonic()
+
+                def delayed():
+                    sink.drain_at -= 2
+
+                sink.child = Mock()
+                sink.child.poll.side_effect = delayed
+                result = sink.forecast.accept(event, list(range(33)), can_commit=sink.can_commit)
+                self.assertIsNone(result)
+                self.assertFalse(sink.forecast.pending or sink.forecast.scopes)
+                for stat in ("late_during_drain", "skipped"):
+                    self.assertEqual(sink.forecast.stats[stat], 1)
+
     def test_commit_rechecks_drain_and_owner_after_long_prefix_hashing(self):
         from unittest.mock import patch
         from kvshadow.blocks import chain

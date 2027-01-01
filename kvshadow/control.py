@@ -227,10 +227,11 @@ class ControlIndex(Index):
             # Each tighter bound has a witness. Only re-read the retained
             # rows if that witness was discarded. This avoids thousands of
             # namespace lookups for an incomplete batch near the end.
-            # The whole path was checked for continuity above. A large
-            # missing-rank suffix may still describe exact JSON syntax.
-            # Keep no extra index and never extend the residency proof.
-            if syntax_tail is not None and not stale and len(tail)-cut >= 4096:
+            # Re-projecting a repaired long chain costs a scan even if
+            # only its last key was incomplete. Bound by the length of
+            # the proven path, not the distance from the missing rank.
+            # Syntax alone must never extend the residency proof.
+            if syntax_tail is not None and not stale and count >= 4096:
                 syntax_tail.extend(tail[cut:])
             del tail[cut:]
             if ((earliest is not None and earliest not in tail and earliest not in run)

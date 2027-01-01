@@ -180,11 +180,10 @@ original=$(bootstrap_identity) || fail "Cannot verify private staging directory"
 [ -n "$original" ] || fail "Cannot verify private staging directory"
 extracting=no
 archive_id=
-download_id=
+reserved_id=
 owned_archive() {
-    [ -z "$download_id" ] && return 0
     case "$1" in
-        "$download_id":1:*) return 0 ;;
+        "$reserved_id":1:*) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -215,9 +214,20 @@ pkg="cpython-3.12.13+20260414-$target-install_only_stripped.tar.gz"
 asset="python-build-standalone/releases/download/20260414/cpython-3.12.13%2B20260414-$target-install_only_stripped.tar.gz"
 url="https://releases.astral.sh/github/$asset"
 fallback="https://github.com/astral-sh/$asset"
+reserve_archive() {
+    # Pin the destination before the first writer, including offline
+    # copies. A failed tool may have replaced it before returning.
+    known_bootstrap_files && (set -C; : > "$tmp/runtime.tgz") ||
+        fail "Cannot reserve runtime archive"
+    stamp=$(archive_stamp) || fail "Cannot verify runtime archive"
+    rest=${stamp#*:}
+    reserved_id="${stamp%%:*}:${rest%%:*}"
+    owned_archive "$stamp" || fail "Invalid runtime archive"
+}
 copy_runtime() {
+    reserve_archive
     if command -v cp >/dev/null; then
-        cp "$1" "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
+        cp "$1" "$tmp/runtime.tgz" </dev/null || fail "Cannot read runtime archive"
     elif command -v cat >/dev/null; then
         cat < "$1" > "$tmp/runtime.tgz" || fail "Cannot read runtime archive"
     else
@@ -239,15 +249,7 @@ else
     command -v tar >/dev/null || fail "Supply tar before downloading the runtime"
     command -v sha256sum >/dev/null || command -v shasum >/dev/null ||
         fail "Supply sha256sum or shasum before downloading the runtime"
-    # Reserve one file exclusively. On a failed transfer, retry only on
-    # the same regular file with a single link, even across tool changes.
-    download_id=unverified
-    owns_bootstrap && (set -C; : > "$tmp/runtime.tgz") ||
-        fail "Cannot reserve runtime download"
-    stamp=$(archive_stamp) || fail "Cannot verify download file"
-    rest=${stamp#*:}
-    download_id="${stamp%%:*}:${rest%%:*}"
-    owned_archive "$stamp" || fail "Invalid runtime download file"
+    reserve_archive
     download() {
         for tool in curl wget; do
             command -v "$tool" >/dev/null || continue
@@ -263,7 +265,7 @@ else
         done
         return 1
     }
-    download || fail "Runtime download failed"
+    download </dev/null || fail "Runtime download failed"
 fi
 owns_bootstrap && cd "$tmp" || fail "Cannot enter private staging directory"
 if [ -e runtime.tgz ] || [ -L runtime.tgz ]; then
@@ -272,13 +274,13 @@ if [ -e runtime.tgz ] || [ -L runtime.tgz ]; then
 fi
 # A minimal host may ship a command stub without its runtime. Fall back
 # only on tool failure. A completed checksum mismatch always stops here.
-got=$(sha256sum runtime.tgz 2>/dev/null) ||
-    got=$(shasum -a 256 runtime.tgz 2>/dev/null) ||
+got=$(sha256sum runtime.tgz </dev/null 2>/dev/null) ||
+    got=$(shasum -a 256 runtime.tgz </dev/null 2>/dev/null) ||
     fail "A working SHA-256 verification tool is required"
 [ "${got%% *}" = "$sha" ] || fail "Python runtime checksum mismatch"
 [ -n "$archive_id" ] && [ -f runtime.tgz ] && known_bootstrap_files || fail "Private staging directory changed"
 extracting=yes
-tar --no-same-owner -xzf runtime.tgz || fail "Cannot extract runtime with tar"
+tar --no-same-owner -xzf runtime.tgz </dev/null || fail "Cannot extract runtime with tar"
 known_bootstrap_files || fail "Private staging directory changed"
 usable "$tmp/python/bin/python3" || fail "Incompatible private runtime"
 cd - >/dev/null || fail "Cannot return to the installation directory"

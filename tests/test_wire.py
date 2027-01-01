@@ -31,7 +31,9 @@ class WireTests(unittest.TestCase):
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (42, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (47, 4))
+        self.assertEqual(len(bench.SUITES["late-gap"]), 5)
+        self.assertLess(set(bench.SUITES["late-gap"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["early"]), 4)
         self.assertLess(set(bench.SUITES["early"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["partial"]), 4)
@@ -54,13 +56,13 @@ class WireTests(unittest.TestCase):
         def runner(cmd, **kwargs):
             drop, fork = "--drop" in cmd, "--fork" in cmd
             partial = "--partial-before-close" in cmd
-            early = "--partial-at" in cmd
-            boundary = int(cmd[cmd.index("--partial-at")+1]) if early else 114688 if partial else None
+            boundary = (int(cmd[cmd.index("--partial-at")+1]) if "--partial-at" in cmd
+                        else 114688 if partial else None)
             result = dict(schema="kv-shadow.control-bench.v1", source="synthetic", reference=False,
                           input_tokens=131072, wire_scan="--wire-scan" in cmd, profile="mixed10",
                           batch=8, wire_bytes=100,
                           fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100,
-                                     native_scans=100 if "--wire-scan" in cmd and (not early or fork) else 0),
+                                     native_scans=100 if "--wire-scan" in cmd and (not partial or fork) else 0),
                           compact="--compact" in cmd, drop="interior" if drop else None,
                           suffix_tokens=4096 if fork else 0, gpu_branch=False, legacy_peer=False,
                           storage_branch=False, late_head="--late-head" in cmd, reverse_batches=False,
@@ -79,9 +81,11 @@ class WireTests(unittest.TestCase):
                               repaired=result["fresh"])
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
-        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap", "partial", "early"):
+        for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap",
+                      "partial", "early", "late-gap"):
             for bad in ({}, dict(compact=True), dict(suffix_tokens=0), dict(drop="tail"),
-                        dict(partial_before_close=suite not in ("partial", "early")), dict(partial_before_close=1),
+                        dict(partial_before_close=suite not in ("partial", "early", "late-gap")),
+                        dict(partial_before_close=1),
                         dict(partial_at=32768.0),
                         dict(matched_tokens=131008),
                         dict(profile="hybrid5"), dict(late_head=suite == "gap"), dict(reference=True),
@@ -99,6 +103,14 @@ class WireTests(unittest.TestCase):
             bad = {}
             self.assertTrue(bench.measure(Path(__file__), suite="partial")["passed"])
             self.assertTrue(bench.measure(Path(__file__), suite="early")["passed"])
+            self.assertTrue(bench.measure(Path(__file__), suite="late-gap")["passed"])
+            for phase in ("fresh", "repaired"):
+                sample = dict(with_json_ms=dict(n=100, p95=1), verified_vectors=100, native_scans=0)
+                for field in (dict(verified_vectors=100.0), dict(native_scans=False),
+                              dict(with_json_ms=dict(n=100.0, p95=1)), dict(with_json_ms=dict(n=100, p95=True)),
+                              dict(with_json_ms=dict(n=100, p95=5))):
+                    bad = {phase: dict(sample, **field)}
+                    self.assertFalse(bench.measure(suite="late-gap")["passed"])
             for bad in (dict(repaired={}), dict(repaired_tokens=131008.0), dict(repair_store_cpu_ms=True),
                         dict(repaired=dict(verified_vectors=100, native_scans=0, with_json_ms=dict(n=100, p95=5)))):
                 self.assertFalse(bench.measure(suite="early")["passed"])
@@ -701,6 +713,29 @@ class WireTests(unittest.TestCase):
                     run = idx.runs[ns][0]
                     self.assertEqual(run, self.keys[:len(run)])
                     self.assertEqual(len(run) == len(self.keys), not damaged)
+
+    def test_long_chain_syntax_does_not_depend_on_missing_rank_position(self):
+        from kvshadow.control import ControlIndex
+
+        ns = ("west", 9)
+        keys = [f"{i:064x}" for i in range(16383)]
+        for n, missing, fault in ((4095, 1, None), (4096, 1, None), (16383, 4096, None),
+                                  (16383, 4095, None), (16383, 2047, None), (16383, 1, None),
+                                  (16383, 2047, "expired"), (16383, 2047, "future")):
+            with self.subTest(n=n, missing=missing, fault=fault):
+                idx = ControlIndex()
+                cut = n - missing
+                for i, key in enumerate(keys[:n]):
+                    stamp = 1000
+                    if fault and i == n-1:
+                        stamp = 1001 if fault == "future" else 1000 - idx.ttl
+                    idx.rows[ns, key] = (keys[i-1] if i else "", 127 if i == cut else 255,
+                                         b"", stamp, stamp)
+                idx.runs[ns] = (keys[:8], 1000, 1000)
+                tail = []
+                self.assertTrue(idx.join_dense(ns, n, 255, 1000, tail))
+                self.assertEqual(idx.runs[ns], (keys[:cut], 1000, 1000))
+                self.assertEqual(tail, keys[cut:n] if n >= 4096 and not fault else [])
 
     def test_partial_join_rechecks_only_discarded_time_bounds(self):
         from collections import OrderedDict

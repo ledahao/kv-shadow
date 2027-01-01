@@ -110,6 +110,24 @@ class ReadbackTests(unittest.TestCase):
                         compare_source(raw, file)
             run.assert_not_called()
 
+    def test_source_staging_requires_the_same_109_reference_as_verification(self):
+        from bench import source_readback as source
+
+        relative = "docs/validation/native-109.json"
+        original = json.loads((source.PROJECT / relative).read_bytes())
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reference = root / relative
+            reference.parent.mkdir(parents=True)
+            (root / source.OFFLOAD).mkdir(parents=True)
+            with patch.object(source, "PROJECT", root), patch.object(source, "fingerprint") as fingerprint:
+                for change in (dict(node="107"), dict(python="3.14.4"), dict(target_image_tested=True)):
+                    reference.write_text(json.dumps(dict(original, **change)))
+                    with self.subTest(change=change), self.assertRaisesRegex(ValueError, "wrong native reference"):
+                        source.prepare(root, root / "out")
+                fingerprint.assert_not_called()
+                self.assertFalse((root / "out").exists())
+
     def test_source_report_rejects_a_replaced_probe(self):
         from bench import source_readback as source
 

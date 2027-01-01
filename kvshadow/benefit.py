@@ -24,7 +24,20 @@ def distribution(values):
                 if len(values) >= 100 else None)
 
 
-def check_clock(row, evidence, request, origin):
+def tool_budget(row, evidence):
+    # Both the relative timeline and raw clock echoes are bound by the
+    # same tool window, including legacy receipts with no deadline.
+    if evidence is None:
+        return MAX_WAIT_MS
+    wait = amount(evidence.get("tool_remaining_ms", row.get("tool_remaining_ms", MAX_WAIT_MS)),
+                  positive=True)
+    validate(wait <= MAX_WAIT_MS)
+    if "tool_remaining_ms" in row:
+        validate(amount(row["tool_remaining_ms"]) == wait)
+    return wait
+
+
+def check_clock(row, evidence, request, origin, wait):
     """Optional monotonic echoes corroborate a window, never fill a missing timestamp."""
     observed = {}
     for record in (row, evidence):
@@ -50,8 +63,9 @@ def check_clock(row, evidence, request, origin):
         submit, ready = observed.get("submit"), observed.get("ready")
         deadline, start = observed.get("deadline"), observed.get("request")
         if submit is not None:
-            validate((ready is None or submit <= ready) and (start is None or submit <= start)
-                     and (deadline is None or submit < deadline))
+            bound = submit + wait / 1000
+            validate((ready is None or submit <= ready < bound) and (start is None or submit <= start)
+                     and (deadline is None or submit < deadline <= bound))
         if ready is not None:
             validate(deadline is None or ready < deadline)
             if start is not None and evidence.get("consumed_ticket") is not None:
@@ -84,7 +98,7 @@ def verify_window(record, arm, data):
     verify_echoes(record, arm, ("mode", "elapsed_s", "group_hour", "extra_cost"))
 
 
-def receipt(arm, row, evidence, success, cached, request, end):
+def receipt(arm, row, evidence, success, cached, request, end, wait):
     """Return (consumed, resolved). Missing evidence is unknown."""
     verify_echoes(evidence, arm, ("generation", "group", "workload", "storage_generation", "epoch"))
     if "epoch" in evidence:
@@ -102,14 +116,6 @@ def receipt(arm, row, evidence, success, cached, request, end):
     for t in (submit, ready):
         if t is not None:
             validate(amount(t) <= end + .001)
-    # Either record can preserve the original tool budget. The effective
-    # dispatch window may shrink in transit, never grow.
-    wait = MAX_WAIT_MS
-    if "tool_remaining_ms" in row or "tool_remaining_ms" in evidence:
-        wait = amount(evidence.get("tool_remaining_ms", row.get("tool_remaining_ms")), positive=True)
-        validate(wait <= MAX_WAIT_MS)
-        if "tool_remaining_ms" in row:
-            validate(amount(row["tool_remaining_ms"]) == wait)
     if submit is not None:
         # Even legacy receipts without an explicit deadline cannot have
         # been acknowledged at or after the transport's maximum lifetime.
@@ -277,7 +283,8 @@ def measure(arm, data, currency, slo, tickets):
             validate(evidence is not None and digest(row["ticket"])
                      and row["ticket"] == evidence["ticket"])
         request = request_time(row, evidence, earliest_start, seconds * 1000)
-        origin = check_clock(row, evidence, request, origin)
+        wait = tool_budget(row, evidence)
+        origin = check_clock(row, evidence, request, origin, wait)
         if request is not None:
             earliest_start = max(earliest_start, request)
         if evidence is not None:
@@ -285,7 +292,7 @@ def measure(arm, data, currency, slo, tickets):
                      and evidence["ticket"] not in tickets and evidence["submitted"] is True)
             tickets.add(evidence["ticket"])
             dispatched += 1
-            used, known_result = receipt(arm, row, evidence, success, cached, request, seconds * 1000)
+            used, known_result = receipt(arm, row, evidence, success, cached, request, seconds * 1000, wait)
             # Compare engine echoes against the independently resolved
             # result. A request field cannot fill in absent ticket data.
             verify_echoes(row, evidence, ("submitted", "consumed_ticket", "pending_to_ready",

@@ -136,10 +136,13 @@ class Forecast(Receipts):
         # complete. The writer or its drain budget can be lost during CPU work.
         if can_commit is not None and not can_commit():
             return None
+        now = time.monotonic()
         while self.scopes and now - next(iter(self.scopes.values()))[0] >= 1800:
             self.scopes.popitem(last=False)
         if self.scopes.pop(scope, None):
             self.stats["repeat_scope"] += 1
+        else:
+            matched = 0
         self.scopes[scope] = now, keys
         while len(self.scopes) > 128 or sum(len(v[1]) for v in self.scopes.values()) > 65536:
             self.scopes.popitem(last=False)
@@ -306,15 +309,18 @@ class Sink(LocalServer):
         super().listener_lost()
 
     def can_accept(self):
+        return self.check_owner(self.tokenizer_exited())
+
+    def check_owner(self, exited):
         # A connected stream outlives an unlink. Recheck ownership after
-        # blocking reads and tokenization, before mutating the forecast.
+        # blocking reads and the last child poll, before mutating the forecast.
         try:
             self.check_summary()
             if not self.owns_listener():
                 # Match the outer listener check even if the owner changed
                 # while the drain notification or a frame was in flight.
                 self.failure_reason = "listener removed or replaced"
-            elif not self.tokenizer_exited():
+            elif not exited or self.drain_at is not None:
                 return True
             self.failed = self.stopping = True
             self.save_summary()
@@ -340,14 +346,15 @@ class Sink(LocalServer):
             self.save_summary()
 
     def can_commit(self):
-        if not self.can_accept():
+        exited = self.child is not None and self.child.poll() is not None
+        if not self.check_owner(exited):
             return False
         if self.drain_at is None:
             return True
         # Old receipts can still arrive after the tokenizer exits.
         if self.remaining() <= 0:
             self.forecast.stats["late_during_drain"] += 1
-        elif self.child is not None and self.child.poll() is not None:
+        elif exited:
             self.forecast.stats["tokenizer_lost_during_drain"] += 1
         else:
             return True

@@ -984,6 +984,36 @@ mv "$dest" "$TMPDIR/first"
         for script in ("install.sh", "uninstall.sh", "unstall.sh"):
             self.assertEqual(self.call("--dry-run", script=script)["action"], script[:-3])
 
+    def test_offline_copy_and_checksum_do_not_consume_supervisor_input(self):
+        archive = self.home / "operator.tgz"
+        archive.write_bytes(b"input")
+        self.env.update(PATH=str(self.home)+os.pathsep+self.env["PATH"],
+                        KV_SHADOW_RUNTIME_ARCHIVE=str(archive))
+        for name, action in (("cp", 'cat "$1" > "$2"'), ("sha256sum", "echo invalid")):
+            tool = self.home / name
+            tool.write_text('#!/bin/sh\ncat >> "$HOME/seen"\n' + action + '\n')
+            tool.chmod(0o700)
+        proc = subprocess.run([REPO / "kv-shadow", "install"], env=self.env, cwd=self.home,
+                              input=b"supervisor\n", capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("checksum mismatch", json.loads(proc.stdout)["error"])
+        self.assertEqual((self.home / "seen").read_bytes(), b"")
+        self.assertFalse(list(self.home.glob("kv-bootstrap.*")))
+
+    def test_failed_offline_copy_preserves_replaced_archive(self):
+        archive = self.home / "operator.tgz"
+        archive.write_bytes(b"input")
+        self.env.update(PATH=str(self.home)+os.pathsep+self.env["PATH"],
+                        KV_SHADOW_RUNTIME_ARCHIVE=str(archive))
+        tool = self.home / "cp"
+        tool.write_text('#!/bin/sh\nif [ -e "$2" ]; then mv "$2" "$HOME/reserved"; fi\n'
+                        'printf other > "$2"\nexit 1\n')
+        tool.chmod(0o700)
+        self.assertIn("Cannot read runtime archive", self.call("install", fail=True)["error"])
+        self.assertEqual(archive.read_bytes(), b"input")
+        self.assertFalse(self.root.exists())
+        self.assertEqual([p.read_bytes() for p in self.home.glob("kv-bootstrap.*/runtime.tgz")], [b"other"])
+
     def test_minimal_offline_archive_falls_back_to_cat(self):
         for name in ("dirname", "uname", "mktemp", "stat", "rm"):
             (self.home / name).symlink_to(shutil.which(name))

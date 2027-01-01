@@ -85,6 +85,27 @@ class Benefit(unittest.TestCase):
                 with self.subTest(change=change), patch.dict(proof, change), self.assertRaises(ValueError):
                     report(case)
 
+    def test_monotonic_echo_cannot_extend_the_tool_budget_by_rounding(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            proof.update(submit_mono=10.05, ready_ms=79.9999, ready_mono=10.0799999)
+            for record in (row, proof):
+                with patch.dict(record, tool_remaining_ms=30):
+                    self.assertTrue(report(case)["paired"])
+                    with patch.dict(proof, ready_mono=10.08), self.assertRaises(ValueError):
+                        report(case)
+                with patch.dict(record, tool_remaining_ms=40), patch.dict(
+                        proof, deadline_ms=90, deadline_mono=10.09):
+                    self.assertTrue(report(case)["paired"])
+                    with patch.dict(proof, deadline_mono=10.0900001), self.assertRaises(ValueError):
+                        report(case)
+            case["candidate"]["elapsed_s"] = 5
+            proof.update(ready_ms=3049.9999, ready_mono=13.05, request_ms=3200)
+            with self.assertRaises(ValueError):
+                report(case)
+
     def test_cross_arm_tool_counts_must_agree_per_pair(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")
