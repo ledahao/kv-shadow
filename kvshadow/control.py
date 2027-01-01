@@ -149,6 +149,26 @@ class ControlIndex(Index):
             del self.latest[key[0]]
         return batch
 
+    def attest_to(self, sequence, ns, step, limit):
+        """Extend a projection only as far as a complete dense peer permits."""
+        info = self.runs.get(ns)
+        if not info:
+            sequence.verified.pop(ns, None)
+            return
+        run = info[0]
+        token, pos = sequence.verified.get(ns, (None, 0))
+        if token is not self.run_ids[ns]:
+            pos = 0
+        stop = min(len(run), limit // step)
+        # When a dense gap is repaired, the shorter run may still be
+        # exactly as long as our last proof. Resume at that boundary.
+        if stop < pos or run[pos:stop] != sequence.hashes[(pos+1)*step-1:stop*step:step]:
+            return
+        if stop == len(run) and stop < limit // step:
+            stop = self.extend_run(ns, sequence.hashes, step, stop=limit)
+        if stop > pos:
+            sequence.verified[ns] = self.run_ids[ns], stop
+
     def join_dense(self, ns, count, full, now, syntax_tail=None):
         """Prove one unbranched path, appending only its live, complete prefix."""
         if count > 16384:
@@ -572,8 +592,23 @@ class Control:
             sequence = self.syntax.get(scope)
             if sequence:
                 if group.tokens == self.size and op == "store":
-                    for ns, step in self.projections.get(scope, {}).values():
-                        sequence.attest(self.index, ns, step)
+                    slots = self.projections.get(scope, {})
+                    # A verified syntax tail can cross a rank gap. Start
+                    # with the dense group of this replica and medium.
+                    # Never clip the proof of another independently usable tier.
+                    limit = len(sequence.hashes)
+                    if not group.window:
+                        sequence.attest(self.index, ns, 1)
+                        proof = sequence.verified.get(ns)
+                        if proof and proof[0] is self.index.run_ids.get(ns):
+                            limit = min(limit, proof[1])
+                    for (backend, medium, _), (other, step) in slots.items():
+                        if not group.window and other == ns:
+                            continue
+                        if step > 1 and name == backend and event["medium"] == medium:
+                            self.index.attest_to(sequence, other, step, limit)
+                        else:
+                            sequence.attest(self.index, other, step)
                 elif not group.window:
                     sequence.attest(self.index, ns, group.tokens//self.size)
             self.watermarks[stream] = event["stamp_ms"]

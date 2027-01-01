@@ -74,6 +74,9 @@ class WireTests(unittest.TestCase):
                           partial_before_close=partial, partial_at=boundary, metadata_rows=51190,
                           matched_tokens=boundary if partial else 114688 if drop else 126976 if fork else 131008,
                           peak_rss_mib=10)
+            if "--repair-after" in cmd:
+                result.update(repair_store_cpu_ms=2.5, repaired_tokens=126976 if fork else 131008,
+                              repaired=result["fresh"])
             return unittest.mock.Mock(stdout=json.dumps(dict(result, **bad)))
 
         for suite in ("late-head", "interleaved", "repeat-ack", "odd-first", "shuffled", "gap", "partial", "early"):
@@ -96,6 +99,9 @@ class WireTests(unittest.TestCase):
             bad = {}
             self.assertTrue(bench.measure(Path(__file__), suite="partial")["passed"])
             self.assertTrue(bench.measure(Path(__file__), suite="early")["passed"])
+            for bad in (dict(repaired={}), dict(repaired_tokens=131008.0), dict(repair_store_cpu_ms=True),
+                        dict(repaired=dict(verified_vectors=100, native_scans=0, with_json_ms=dict(n=100, p95=5)))):
+                self.assertFalse(bench.measure(suite="early")["passed"])
             bad = dict(fresh=dict(with_json_ms=dict(n=100, p95=.5), verified_vectors=100, native_scans=99))
             self.assertFalse(bench.measure(Path(__file__), suite="partial")["passed"])
 
@@ -761,6 +767,44 @@ class WireTests(unittest.TestCase):
                                      (self.keys, 995, 1004))
                 self.assertFalse(idx.latest or idx.tails)
 
+    def test_clipped_stride_resumes_on_repair_without_reading_past_a_gap(self):
+        from kvshadow.control import ControlIndex
+
+        ns = ("west", 7)
+        for fault in ("none", "rank", "parent", "expired", "future"):
+            with self.subTest(fault=fault), patch("time.time", return_value=1000):
+                idx = ControlIndex()
+                seq = Sequence(1000000)
+                seq.extend(self.keys)
+                keys = self.keys[3::4]
+                for i, key in enumerate(keys):
+                    parent = keys[i-1] if i else ""
+                    mask, low, high = 255, 991, 1000
+                    if i == 281:
+                        if fault == "parent":
+                            parent = "unknown"
+                        if fault == "rank":
+                            mask = 127
+                        if fault == "expired":
+                            low = 910
+                        if fault == "future":
+                            high = 1001
+                    idx.rows[ns, key] = (parent, mask, b"", low, high)
+                idx.runs[ns] = (keys[:1], 995, 1000)
+                idx.run_ids[ns] = object()
+                for limit, stop in ((1027, 256), (1027, 256), (1124, 281),
+                                    (2048, 512 if fault == "none" else 281)):
+                    idx.attest_to(seq, ns, 4, limit)
+                    self.assertEqual(idx.runs[ns], (keys[:stop], 991, 1000))
+                    self.assertEqual(seq.verified[ns], (idx.run_ids[ns], stop))
+                idx.truncate_run(ns, [keys[17]])
+                idx.rows[ns, keys[17]] = (keys[16], 127, b"", 0, 0)
+                idx.attest_to(seq, ns, 4, 2048)
+                self.assertEqual(seq.verified[ns], (idx.run_ids[ns], 17))
+                idx.forget_run(ns)
+                idx.attest_to(seq, ns, 4, 2048)
+                self.assertNotIn(ns, seq.verified)
+
     def test_syntax_past_an_early_gap_never_proves_residency(self):
         cfg = json.loads((Path(__file__).resolve().parents[1]/"examples/control.json.in").read_text())
         cfg["block_tokens"] = 8
@@ -789,8 +833,14 @@ class WireTests(unittest.TestCase):
                 ctl.index.recent.clear()
                 self.assertEqual(ctl.match("west", "STORAGE", self.scope, hashes, verified), count*8)
 
+        # Without a head or a surviving hint the stride must be recovered
+        # from the dense vector, including after both later repairs.
         for rank in range(8):
-            write(2, rank, 0, 1536)
+            write(2, rank, 1, 1536)
+        ctl.index.tails.clear()
+        ctl.index.latest.clear()
+        for rank in range(8):
+            write(2, rank, 0, 1)
         for start, stop in ((1, 1024), (1024, 1025), (1025, 2048), (2048, 2049), (2049, 6144)):
             for rank in range(7 if start in (1024, 2048) else 8):
                 write(9, rank, start, stop)
@@ -800,12 +850,16 @@ class WireTests(unittest.TestCase):
         for rank in range(8):
             write(9, rank, 0, 1)
         self.assertEqual(ctl.syntax[self.scope].hashes, keys)
+        stride = ctl.projections[self.scope]["west", "STORAGE", 2][0]
+        self.assertEqual(len(ctl.index.runs[stride][0]), 256)
         expect(1024, keys)
         expect(416, keys[:416] + ["a"*64] + keys[417:])
         write(9, 7, 1024, 1025)
+        self.assertEqual(len(ctl.index.runs[stride][0]), 512)
         expect(2048, keys)
         write(2, 0, 800, 801, "drop")
         write(9, 7, 2048, 2049)
+        self.assertEqual(len(ctl.index.runs[stride][0]), 800)
         expect(3200, keys)
         write(2, 0, 800, 801)
         expect(6144, keys)

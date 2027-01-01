@@ -51,6 +51,8 @@ def main():
                         help="with interleaved batches of 8, leave the 112K dense batch at 7/8 ranks")
     parser.add_argument("--partial-at", type=int, choices=(32768, 65536, 98304, 114688),
                         help="override the missing rank boundary in --partial-before-close")
+    parser.add_argument("--repair-after", action="store_true",
+                        help="after both query phases, restore the missing shard and measure fresh decisions again")
     parser.add_argument("--legacy-peer", action="store_true",
                         help="keep the base replica on the original single-group protocol")
     parser.add_argument("--expired", action="store_true",
@@ -98,6 +100,8 @@ def main():
         parser.error("--repeat-ack requires --interleave-groups")
     if args.partial_at is not None and not args.partial_before_close:
         parser.error("--partial-at requires --partial-before-close")
+    if args.repair_after and (not args.partial_before_close or args.suffix_tokens is not None):
+        parser.error("--repair-after needs --partial-before-close and no custom suffix")
     partial_at = (args.partial_at or 114688) if args.partial_before_close else None
     if args.partial_before_close and (not args.interleave_groups or args.batch != 8
                                       or (args.late_range or 0)*64 >= partial_at or args.repeat_ack
@@ -294,7 +298,22 @@ def main():
         if target == "east":
             expected = 0
         metrics = {}
-        for phase in ("fresh", "repeated"):
+        initial_match = expected
+        phases = ["fresh", "repeated"]
+        if args.repair_after:
+            phases.append("repaired")
+        for phase_id, phase in enumerate(phases):
+            if phase == "repaired":
+                start = partial_at // unit
+                item = dict(batch[-1], stamp_ms=int(time.time()*1000), layout_id=layout.signature,
+                            group=9, parent=keys[start-1], hashes=keys[start:start+args.batch])
+                item = json.loads(json.dumps(item))
+                begin = time.process_time_ns()
+                control.handle(item)
+                metrics["repair_store_cpu_ms"] = (time.process_time_ns()-begin)/1e6
+                expected = split * unit // alignment * alignment
+                target = "west"
+                metrics["repaired_tokens"] = expected
             compute, parsed = [], []
             accelerated = 0
             scanned = 0
@@ -302,13 +321,13 @@ def main():
                 now = int(time.time()*1000)
                 for record in (east, west):
                     control.handle(dict(record, stamp_ms=now))
-                if phase == "fresh":
+                if phase != "repeated":
                     control.index.recent.clear()
                 query = keys[:split] + [hashlib.sha256(f"{i}-{j}".encode()).hexdigest()
                                         for j in range(split, len(keys))]
                 wire = dict(hashes_hex="".join(query)) if args.compact else dict(hashes=query)
                 event = dict(q, stamp_ms=now, **wire, input_tokens=131072,
-                             key=f"{len(metrics)*200+i:064x}")
+                             key=f"{phase_id*200+i:064x}")
                 if args.new_scope:
                     event["scope"] = event["key"]
                 if args.scope_last:
@@ -331,6 +350,8 @@ def main():
             metrics[phase] = dict(decision_ms=summarize(compute), with_json_ms=summarize(parsed),
                                   verified_vectors=accelerated, native_scans=scanned)
         p95 = metrics["fresh"]["with_json_ms"]["p95"]
+        if args.repair_after:
+            p95 = max(p95, metrics["repaired"]["with_json_ms"]["p95"])
         print(json.dumps(dict(schema="kv-shadow.control-bench.v1", source="synthetic",
                               profile=profile, fork=bool(suffix), suffix_tokens=suffix,
                               drop=args.drop, refresh=args.refresh,
@@ -347,7 +368,7 @@ def main():
                               partial_before_close=args.partial_before_close, partial_at=partial_at,
                               wire_scan=scanner is not None,
                               wire_bytes=len(raw), gate_ms=args.gate_ms,
-                              matched_tokens=expected, batch=args.batch,
+                              matched_tokens=initial_match, batch=args.batch,
                               metadata_rows=len(control.index.rows),
                               **metrics,
                               peak_rss_mib=round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

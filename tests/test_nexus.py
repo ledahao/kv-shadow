@@ -1,7 +1,9 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kvshadow.nexus import collect, publish, read
 from kvshadow.p0 import collect as sample
@@ -19,6 +21,39 @@ class Nexus(unittest.TestCase):
         self.src = nexus_snapshot(
             dict(utc="2026-01-01 00:00:00", **sample(EX / "synthetic.txt", self.root))
         )
+
+    def test_snapshot_rejects_streams_even_after_a_path_change(self):
+        pipe = self.root / "stream"
+        os.mkfifo(pipe)
+        with self.assertRaisesRegex(ValueError, "regular JSON"):
+            read(pipe)
+        old = os.stat(EX / "nexus-asset.example.json.in")
+        with patch("kvshadow.nexus.os.stat", return_value=old), self.assertRaisesRegex(ValueError, "regular JSON"):
+            read(pipe)
+
+    def test_no_staging_cleanup_after_success_or_replacement(self):
+        replace = os.replace
+        for success in (True, False):
+            path = self.root / str(success)
+            saved = []
+            def handoff(src, dst):
+                saved.append(Path(src))
+                if success:
+                    replace(src, dst)
+                else:
+                    replace(src, self.root / "moved")
+                saved[0].write_text("operator")
+                if not success:
+                    raise OSError("interrupted")
+            with patch("kvshadow.nexus.os.replace", side_effect=handoff):
+                if success:
+                    publish(path, self.asset)
+                    self.assertEqual(read(path), self.asset)
+                else:
+                    with self.assertRaises(OSError):
+                        publish(path, self.asset)
+                    self.assertFalse(path.exists())
+            self.assertEqual(saved[0].read_text(), "operator")
 
     def test_project(self):
         r = self.src["records"][0]

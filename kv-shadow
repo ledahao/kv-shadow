@@ -180,6 +180,14 @@ original=$(bootstrap_identity) || fail "Cannot verify private staging directory"
 [ -n "$original" ] || fail "Cannot verify private staging directory"
 extracting=no
 archive_id=
+download_id=
+owned_archive() {
+    [ -z "$download_id" ] && return 0
+    case "$1" in
+        "$download_id":1:*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 owns_bootstrap() {
     current=$(bootstrap_identity) && [ "$current" = "$original" ]
 }
@@ -190,6 +198,7 @@ known_bootstrap_files() {
         case "$entry" in
             "$tmp/runtime.tgz")
                 stamp=$(archive_stamp) && [ -n "$stamp" ] || return 1
+                owned_archive "$stamp" || return 1
                 [ -z "$archive_id" ] || [ "$stamp" = "$archive_id" ] || return 1 ;;
             "$tmp/python")
                 [ "$extracting" = yes ] && [ -d "$entry" ] && [ ! -L "$entry" ] || return 1 ;;
@@ -230,11 +239,20 @@ else
     command -v tar >/dev/null || fail "Supply tar before downloading the runtime"
     command -v sha256sum >/dev/null || command -v shasum >/dev/null ||
         fail "Supply sha256sum or shasum before downloading the runtime"
+    # Reserve one file exclusively. On a failed transfer, retry only on
+    # the same regular file with a single link, even across tool changes.
+    download_id=unverified
+    owns_bootstrap && (set -C; : > "$tmp/runtime.tgz") ||
+        fail "Cannot reserve runtime download"
+    stamp=$(archive_stamp) || fail "Cannot verify download file"
+    rest=${stamp#*:}
+    download_id="${stamp%%:*}:${rest%%:*}"
+    owned_archive "$stamp" || fail "Invalid runtime download file"
     download() {
         for tool in curl wget; do
             command -v "$tool" >/dev/null || continue
             for endpoint in "$url" "$fallback"; do
-                owns_bootstrap || return 1
+                known_bootstrap_files && [ -f "$tmp/runtime.tgz" ] || return 1
                 if [ "$tool" = curl ]; then
                     curl -q -fsSL --proto '=https' --proto-redir '=https' --max-filesize 80000000 \
                         --connect-timeout 12 --max-time 300 -o "$tmp/runtime.tgz" "$endpoint" && return 0
@@ -249,7 +267,8 @@ else
 fi
 owns_bootstrap && cd "$tmp" || fail "Cannot enter private staging directory"
 if [ -e runtime.tgz ] || [ -L runtime.tgz ]; then
-    archive_id=$(archive_stamp) && [ -n "$archive_id" ] || fail "Invalid staged runtime"
+    archive_id=$(archive_stamp) && [ -n "$archive_id" ] && owned_archive "$archive_id" ||
+        fail "Invalid staged runtime"
 fi
 # A minimal host may ship a command stub without its runtime. Fall back
 # only on tool failure. A completed checksum mismatch always stops here.

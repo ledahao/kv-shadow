@@ -12,7 +12,8 @@ CASES = {
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
     **{f"early_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
-                         "--shuffle-seed", "42", "--partial-before-close", "--partial-at", str(pos), *opts]
+                         "--shuffle-seed", "42", "--partial-before-close", "--partial-at", str(pos),
+                         "--repair-after", *opts]
        for case, pos, opts in (("head", 32768, ["--late-head"]),
                                ("hex", 65536, ["--late-head", "--compact"]),
                                ("fork", 32768, ["--late-head", "--fork"]),
@@ -123,6 +124,10 @@ def measure(wire_scan=None, suite="full"):
             seed = int(options[options.index("--shuffle-seed")+1]) if "--shuffle-seed" in options else None
             gap = int(options[options.index("--late-range")+1]) if "--late-range" in options else None
             closing = result["closing_store_cpu_ms"]
+            repair = "--repair-after" in options
+            after = result.get("repaired") or {}
+            repaired = after.get("with_json_ms") or {}
+            repair_cpu = result.get("repair_store_cpu_ms")
             ok = (result["schema"] == "kv-shadow.control-bench.v1"
                   and result["source"] == "synthetic" and not result["reference"]
                   and result["compact"] == ("--compact" in options)
@@ -146,6 +151,13 @@ def measure(wire_scan=None, suite="full"):
                   and result["interleave_groups"] is interleaved
                   and result["partial_before_close"] is partial
                   and type(result["partial_at"]) is type(partial_at) and result["partial_at"] == partial_at
+                  and (not repair or (
+                      type(repair_cpu) in (int, float) and 0 < repair_cpu < float("inf")
+                      and type(result.get("repaired_tokens")) is int
+                      and result["repaired_tokens"] == (126976 if "--fork" in options else 131008)
+                      and after.get("verified_vectors") == repaired.get("n") == 100
+                      and after.get("native_scans") == (100 if wire_scan and "--fork" in options else 0)
+                      and type(repaired.get("p95")) in (int, float) and 0 < repaired["p95"] < GATE_MS))
                   and (not partial or fresh["native_scans"] == (
                       100 if wire_scan and (partial_at == 114688 or "--fork" in options) else 0))
                   and result["odd_first"] is ("--odd-first" in options)
@@ -184,6 +196,9 @@ def measure(wire_scan=None, suite="full"):
                              shuffle_seed=result["shuffle_seed"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
                              rss_mib=result["peak_rss_mib"], **fresh))
+            if repair:
+                rows[-1].update(repair_store_cpu_ms=repair_cpu, repaired=after,
+                                repaired_tokens=result.get("repaired_tokens"))
     return dict(schema="kv-shadow.acceptance.v1", source="synthetic", gate_ms=GATE_MS,
                 python=platform.python_version(), os=platform.system(), machine=platform.machine(),
                 suite=suite, full_matrix=suite == "full", wire_scan=bool(wire_scan),

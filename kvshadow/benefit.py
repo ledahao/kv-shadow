@@ -26,6 +26,7 @@ def distribution(values):
 
 def check_clock(row, evidence, request, origin):
     """Optional monotonic echoes corroborate a window, never fill a missing timestamp."""
+    observed = {}
     for record in (row, evidence):
         if record is None:
             continue
@@ -39,9 +40,22 @@ def check_clock(row, evidence, request, origin):
                 validate(relative is None)
                 continue
             offset = amount(seconds) * 1000 - amount(relative)
+            validate(observed.setdefault(field, seconds) == seconds)
             if origin is None:
                 origin = offset
             validate(abs(offset - origin) <= .001)
+    # Rounding tolerance for the window origin must not turn simultaneous
+    # or late readiness into a completed prefetch before the request.
+    if observed:
+        submit, ready = observed.get("submit"), observed.get("ready")
+        deadline, start = observed.get("deadline"), observed.get("request")
+        if submit is not None:
+            validate((ready is None or submit <= ready) and (start is None or submit <= start)
+                     and (deadline is None or submit < deadline))
+        if ready is not None:
+            validate(deadline is None or ready < deadline)
+            if start is not None and evidence.get("consumed_ticket") is not None:
+                validate(ready < start)
     return origin
 
 

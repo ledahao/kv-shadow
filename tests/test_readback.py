@@ -94,6 +94,12 @@ class ReadbackTests(unittest.TestCase):
                     compare_source(json.dumps(dict(report, **{field: value})).encode(), native)
             with tempfile.TemporaryDirectory() as tmp:
                 file = Path(tmp) / "reference"
+                os.mkfifo(file)
+                with self.assertRaisesRegex(ValueError, "regular JSON"):
+                    compare_source(raw, file)
+                with self.assertRaisesRegex(ValueError, "regular JSON"):
+                    native_reference(file, DIGEST)
+                file.unlink()
                 original = json.loads(native.read_bytes())
                 file.write_text(json.dumps(original, sort_keys=True))
                 self.assertEqual(compare_source(raw, file), result)

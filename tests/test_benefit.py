@@ -33,6 +33,22 @@ class Benefit(unittest.TestCase):
                         check_usage({prompt: 512, "total_tokens": 520,
                                      detail: dict(reasoning_tokens=9)}, 512, 480, None)
 
+    def test_reasoning_echoes_must_agree_for_the_same_request(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            row["usage"] = dict(input_tokens=512, output_tokens_details=dict(reasoning_tokens=8))
+            proof = row["prefetch"]
+            for key, detail in (("prompt_tokens", "completion_tokens_details"),
+                                ("input_tokens", "output_tokens_details")):
+                for n in (0, 1, 7):
+                    proof["usage"] = {key: 512, detail: dict(reasoning_tokens=n)}
+                    with self.assertRaisesRegex(ValueError, "conflicting reasoning"):
+                        report(case)
+                for n in (None, 8):
+                    proof["usage"] = {key: 512, detail: dict(reasoning_tokens=n)}
+                    self.assertTrue(report(case)["paired"])
+
     def test_raw_clock_echoes_must_share_the_arm_origin(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")
@@ -53,6 +69,21 @@ class Benefit(unittest.TestCase):
             del proof["deadline_ms"]
             with self.assertRaises(ValueError):
                 report(case)
+
+    def test_clock_tolerance_never_changes_strict_consumption_order(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            proof = row["prefetch"]
+            proof.update(submit_mono=5.05, ready_ms=99.9999, ready_mono=5.0999999)
+            row["request_mono"] = 5.1
+            self.assertTrue(report(case)["paired"])
+            for change in (dict(ready_mono=5.1), dict(ready_mono=5.1000001),
+                           dict(ready_mono=5.0499999, ready_ms=50),
+                           dict(deadline_ms=100, deadline_mono=5.0999999),
+                           dict(request_mono=5.1000001)):
+                with self.subTest(change=change), patch.dict(proof, change), self.assertRaises(ValueError):
+                    report(case)
 
     def test_cross_arm_tool_counts_must_agree_per_pair(self):
         for factory in (evidence, three_arm_evidence):

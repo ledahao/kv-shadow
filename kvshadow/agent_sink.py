@@ -235,6 +235,9 @@ class Handler(socketserver.StreamRequestHandler):
                 body = json.dumps(event["request"], ensure_ascii=False, separators=(",", ":")).encode()
                 # SIGTERM may arrive while validating or encoding a large
                 # request. Finish only tokenization that has already started.
+                # Encoding can outlive our summary, directory or listener.
+                if not srv.can_accept():
+                    return
                 if srv.drain_at is not None:
                     srv.forecast.stats["rejected_during_drain"] += 1
                 else:

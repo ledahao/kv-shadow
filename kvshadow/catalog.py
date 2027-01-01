@@ -140,7 +140,7 @@ class Index:
         else:
             self.forget_run(ns)
 
-    def extend_run(self, ns, hashes, step):
+    def extend_run(self, ns, hashes, step, *, stop=None):
         """Rejoin an existing suffix once the missing shard has been stored.
 
         The caller has matched the complete run against this dense sequence.
@@ -152,12 +152,13 @@ class Index:
         full = self.rows[ns, parent][1]
         now = int(time.time())
         get = self.rows.get
-        ttl = self.ttl
-        for i in range((len(run)+1)*step - 1, len(hashes), step):
+        expired = now - self.ttl
+        limit = len(hashes) if stop is None else min(stop, len(hashes))
+        for i in range((len(run)+1)*step - 1, limit, step):
             h = hashes[i]
             row = get((ns, h))
             if (not row or row[0] != parent or row[1] != full
-                    or not row[4] <= now < row[3] + ttl):
+                    or row[4] > now or row[3] <= expired):
                 break
             run.append(h)
             parent = h

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -30,7 +31,13 @@ STATES = {
 
 
 def read(path):
-    with path.open("rb") as f:
+    # Paths are snapshots, never streams. A FIFO can otherwise block an
+    # unattended install or evidence check before the size limit applies.
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise ValueError("Expected a regular JSON file")
+    with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("Expected a regular JSON file")
         data = f.read(262145)
     if len(data) > 262144:
         raise ValueError("Oversize input")
@@ -162,12 +169,21 @@ def collect(asset, src, long_dir=None, now=None):
 def publish(path, data):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        stage = Path(f.name)
+        original = os.fstat(f.fileno())
         try:
             f.write(json.dumps(data, allow_nan=False, separators=(",", ":")).encode())
             f.flush()
+            if not os.path.samestat(stage.lstat(), original):
+                raise ValueError("Changed Nexus staging file")
             os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+        except BaseException:
+            try:
+                if os.path.samestat(stage.lstat(), original):
+                    stage.unlink()
+            except FileNotFoundError:
+                pass
+            raise
 
 
 def main():

@@ -896,6 +896,50 @@ else:
             self.assertEqual(os.readlink(marker), "missing")
             self.assertEqual(note.read_text(), "keep")
 
+    def test_install_rejects_fifo_assets_and_manifests_without_waiting(self):
+        pipe = self.home / "input"
+        os.mkfifo(pipe)
+        for name in ("--asset", "--manifest"):
+            proc = subprocess.run([REPO / "kv-shadow", "install", "--dry-run", "--log", LOG, name, pipe],
+                                  env=self.env, cwd=self.home, capture_output=True, timeout=10)
+            self.assertEqual(proc.returncode, 1)
+            self.assertFalse(json.loads(proc.stdout)["ok"])
+            self.assertFalse(self.root.exists())
+
+    def test_download_retry_requires_the_same_private_file(self):
+        for name in ("uname", "mktemp", "stat", "rm", "tar", "ln", "mv"):
+            (self.home / name).symlink_to(shutil.which(name))
+        self.env.update(PATH=str(self.home), KV_SHADOW_PYTHON="", KV_SHADOW_OFFLINE="0")
+        checksum = self.home / "sha256sum"
+        checksum.write_text("#!/bin/sh\necho invalid\n")
+        checksum.chmod(0o700)
+        tool = self.home / "curl"
+        tool.touch(mode=0o700)
+        for change in ('ln -s "$TMPDIR/notes" "$dest"', 'ln "$TMPDIR/notes" "$dest"',
+                       'printf operator > "$dest"'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory(dir=self.home) as tmp:
+                self.env["TMPDIR"] = tmp
+                note = Path(tmp) / "notes"
+                note.write_text("operator")
+                tool.write_text('''#!/bin/sh
+set -eu
+for dest in "$@"; do
+    case "$dest" in */runtime.tgz) break ;; esac
+done
+if [ -e "$TMPDIR/first" ]; then
+    printf overwritten > "$dest"
+    printf retry > "$TMPDIR/retried"
+    exit 1
+fi
+mv "$dest" "$TMPDIR/first"
+''' + change + '\nexit 1\n')
+                self.assertIn("download failed", self.call("install", fail=True)["error"])
+                self.assertFalse((Path(tmp) / "retried").exists())
+                self.assertEqual(note.read_text(), "operator")
+                stage, = Path(tmp).glob("kv-bootstrap.*")
+                self.assertEqual((stage / "runtime.tgz").read_text(), "operator")
+                self.assertFalse(self.root.exists())
+
     def test_downloader_fallback_is_limited_to_transport_failure(self):
         # No real network or Python executable is visible in this PATH.
         for name in ("dirname", "uname", "mktemp", "stat", "rm"):

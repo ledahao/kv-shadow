@@ -46,7 +46,7 @@ def native_hash(value):
     return value.hex()
 
 
-def check_usage(usage, count, cached, output):
+def check_usage(usage, count, cached, output, *, corroboration=None):
     """Reconcile an optional single-turn API echo, never derive a hit from it."""
     if not isinstance(usage, dict):
         raise ValueError("invalid usage")
@@ -79,6 +79,9 @@ def check_usage(usage, count, cached, output):
         if reasoning is not None and (type(reasoning) is not int or reasoning < 0
                                       or bound is not None and reasoning > bound):
             raise ValueError("inconsistent reasoning token count")
+        if (reasoning is not None and corroboration is not None
+                and corroboration.setdefault("reasoning_tokens", reasoning) != reasoning):
+            raise ValueError("conflicting reasoning token receipts")
     details = usage.get(prompt + "_details")
     if details is not None:
         if not isinstance(details, dict):
@@ -131,10 +134,12 @@ def prefill_counts(count, cached, *records, consumed=None, offset=None, output=N
     fields = ("num_prompt_tokens", "num_cached_tokens", "num_computed_tokens",
               "num_local_cached_tokens", "num_external_cached_tokens")
     values = {}
+    corroboration = {} if len(records) > 1 else None
     tool_total = None
     for record in records:
         if record.get("usage") is not None:
-            observed = check_usage(record["usage"], count, cached, output)
+            observed = check_usage(record["usage"], count, cached, output,
+                                   corroboration=corroboration)
             if observed is not None:
                 if tool_total is not None and observed != tool_total:
                     raise ValueError("conflicting tool output receipts")

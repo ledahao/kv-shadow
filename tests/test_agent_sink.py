@@ -222,6 +222,33 @@ class Agent(unittest.TestCase):
                 with Writer(root):
                     pass
 
+    def test_lost_owner_during_validation_cannot_start_tokenization(self):
+        from unittest.mock import patch
+        for victim in ("summary", "listener"):
+            with self.subTest(victim=victim), tempfile.TemporaryDirectory(dir="/tmp") as folder:
+                root = Path(folder).resolve()
+                with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                    sink.save_summary()
+                    path = sink.summary if victim == "summary" else Path(sink.server_address)
+                    validate = sink.forecast.validate_event
+                    def replace(event):
+                        validate(event)
+                        path.unlink()
+                        path.write_text("operator")
+                    with socket.socket(socket.AF_UNIX) as client:
+                        client.settimeout(2)
+                        client.connect(sink.server_address)
+                        event = dict(ticket="a"*32, scope="b"*64, model="m", count=3,
+                                     request=dict(model="m"))
+                        client.sendall(json.dumps(event).encode()+b"\n")
+                        with (patch.object(sink.forecast, "validate_event", side_effect=replace),
+                              patch("kvshadow.agent_sink.tokenize") as tokenizer):
+                            sink.handle_request()
+                            tokenizer.assert_not_called()
+                    self.assertTrue(sink.failed and sink.stopping)
+                    self.assertFalse(sink.forecast.pending or sink.forecast.scopes)
+                self.assertEqual(path.read_text(), "operator")
+
     def test_drain_during_validation_does_not_start_tokenization(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as folder:
