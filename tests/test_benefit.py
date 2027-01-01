@@ -260,6 +260,33 @@ class Benefit(unittest.TestCase):
         proof["deadline_ms"] = 110
         self.assertTrue(report(case)["comparisons"]["demand_to_candidate"]["prefetch_attributable"])
 
+    def test_echoed_tool_budget_caps_receipts_with_or_without_deadline(self):
+        for factory in (evidence, three_arm_evidence):
+            for location in ("row", "receipt", "both"):
+                case = dict(factory(), source="isolated")
+                row = case["candidate"]["requests"][0]
+                proof = row["prefetch"]
+                for wait in (None, False, 0, 30, 30.01, 3000, 3001):
+                    if location != "row":
+                        proof["tool_remaining_ms"] = wait
+                    if location != "receipt":
+                        row["tool_remaining_ms"] = wait
+                    with self.subTest(wait=wait, location=location):
+                        if wait in (30.01, 3000):
+                            self.assertTrue(report(case)["paired"])
+                        else:
+                            with self.assertRaises(ValueError):
+                                report(case)
+                proof.update(tool_remaining_ms=60, deadline_ms=110)
+                row["tool_remaining_ms"] = 60
+                self.assertTrue(report(case)["paired"])
+                row["tool_remaining_ms"] = 61
+                with self.assertRaises(ValueError):
+                    report(case)
+                proof["tool_remaining_ms"] = row["tool_remaining_ms"] = 59
+                with self.assertRaises(ValueError):
+                    report(case)
+
     def test_legacy_receipt_cannot_exceed_transport_lifetime(self):
         for factory in (evidence, three_arm_evidence):
             case = dict(factory(), source="isolated")

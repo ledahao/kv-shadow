@@ -220,11 +220,13 @@ class OffloadingSpecFactory:
         self.assertEqual(ok["peer_load_orders"], 2)
         self.assertEqual(ok["peer_cancel_orders"], 2)
         self.assertEqual(ok["post_release_chunks"], 15)
+        self.assertEqual(ok["plan_steps"], 2)
         self.assertIs(ok["shared_slots_stable"], True)
         fields = {k: v for k, v in ok.items() if k not in ("ok", "action")}
         for field in ("window_bytes", "window_chunks", "foreground_host_chunks",
                       "cancel_released", "load_released", "shared_chunks", "peer_cancel_isolated",
-                      "peer_load_orders", "peer_cancel_orders", "post_release_chunks", "shared_slots_stable"):
+                      "peer_load_orders", "peer_cancel_orders", "post_release_chunks", "shared_slots_stable",
+                      "plan_steps"):
             for bad in (None, False, float(ok[field]), ok[field]-1):
                 result = dict(fields)
                 if bad is None:
@@ -303,6 +305,7 @@ class OffloadingSpecFactory:
                       "CANCEL_PIN", "LOAD_PIN", "LOAD_UNPINNED", "COMMIT_STALE",
                       "PEER_LEAK", "PEER_CLEAR", "PEER_SHARED", "PEER_SKIP", "PEER_OVERWRITE",
                       "LONG_CANCEL_LEAK", "LONG_CANCEL_HEAD", "CORRUPT_RELEASE",
+                      "PLAN_DROPPED", "PLAN_LEAK", "PLAN_STALE",
                       "DUAL_UNPIN", "DUAL_LEAK", "DUAL_RELOCATE", "DUAL_REORDER", "DUAL_SHORT",
                       "WRONG_CAPACITY", "POST_MISS", "DROP_WINDOW", "WRONG_GROUP_SIZE",
                       "WRONG_TP", "FLOAT_TP", "MUTATE_WORLD", "WRITER_DRIFT", "READER_DRIFT",
@@ -362,7 +365,7 @@ import os
 from collections import namedtuple
 from types import SimpleNamespace as NS
 LookupResult = NS(**{s:NS(name=s) for s in ("HIT","HIT_PENDING","MISS","RETRY")})
-ScheduleEndContext = namedtuple("ScheduleEndContext", "pending finished")
+ScheduleEndContext = namedtuple("ScheduleEndContext", "new_req_ids preempted_req_ids live_plan_req_ids")
 def ReqContext(req_id): return NS(req_id=req_id)
 def make_offload_key(raw, group):
     if os.getenv("KV_TEST_TRUNCATED_OFFLOAD_KEY"): raw = raw[:16]
@@ -464,6 +467,8 @@ class TieringOffloadingSpec:
 
 class Manager(ParentManager):
     def on_request_finished(self, req):
+        if req.req_id == "foreground-deferred":
+            self.pinned.clear()
         if req.req_id == "foreground-cancel" and not os.getenv("KV_TEST_CANCEL_PIN"):
             self.pinned.clear()
         if req.req_id == "foreground-peer":
@@ -485,6 +490,7 @@ class Manager(ParentManager):
     def __init__(self, spec):
         self.spec = spec
         self.pinned = set()
+        self.deferred = False
         assert spec.config.extra_config["secondary_tiers"][0]["access_mode"] == "read"
         if os.getenv("KV_TEST_VERSION_DRIFT"):
             import vllm
@@ -603,6 +609,13 @@ class Manager(ParentManager):
         if not os.getenv("KV_TEST_LOAD_PIN"): self.pinned.difference_update(keys)
     def get_kv_memoryview(self): return self.view
     def on_schedule_end(self, step):
+        if "foreground-deferred" in step.live_plan_req_ids:
+            self.deferred = True
+            if os.getenv("KV_TEST_PLAN_DROPPED"): self.pinned.clear()
+            if os.getenv("KV_TEST_PLAN_STALE"): self.pinned.add(self.spec.keys[0])
+        elif self.deferred:
+            self.deferred = False
+            if not os.getenv("KV_TEST_PLAN_LEAK"): self.pinned.clear()
         if os.getenv("KV_TEST_MUTATE_WORLD"): self.spec.config.parallel.world_size = 1
         if self.landing:
             self.resident.update(self.landing)

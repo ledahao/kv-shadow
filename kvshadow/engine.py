@@ -139,6 +139,18 @@ def child(folder, source, expected, backend, fd):
         raise ValueError("invalid engine receipt")
 
 
+def readback_contract():
+    """Shared behavioral assertions. Source and target envelopes stay distinct."""
+    return dict(source="synthetic", tp_metadata=8, gpu_inference=False, nvme_measured=False,
+                api="claim", groups=5, restored_bytes=20480, continuation_bytes=20480,
+                window_bytes=20480, window_chunks=14, initially_empty=True,
+                foreground_host_chunks=14, cancel_released=True, load_released=True,
+                shared_chunks=9, peer_cancel_isolated=True,
+                peer_load_orders=2, peer_cancel_orders=2, shared_slots_stable=True,
+                post_release_chunks=15, plan_steps=2, byte_exact=True, miss_rejected=True,
+                pending_to_ready=True, pending_work=False)
+
+
 def validate(result, expected, backend, hints):
     if (not isinstance(result, dict) or type(result.get("source_files")) is not int
             or not 1 <= result["source_files"] <= 4096
@@ -149,15 +161,8 @@ def validate(result, expected, backend, hints):
     if backend in ("seed", "readback"):
         fields = dict(schema="kv-shadow.seed.v1")
         if backend == "readback":
-            fields = dict(schema="kv-shadow.readback.v1", source="synthetic", tp_metadata=8,
-                          gpu_inference=False, plugin_in_target_process=True, nvme_measured=False,
-                          api="claim", groups=5, restored_bytes=20480, continuation_bytes=20480,
-                          window_bytes=20480, window_chunks=14, initially_empty=True,
-                          foreground_host_chunks=14, cancel_released=True, load_released=True,
-                          shared_chunks=9, peer_cancel_isolated=True,
-                          peer_load_orders=2, peer_cancel_orders=2, shared_slots_stable=True,
-                          post_release_chunks=15,
-                          byte_exact=True, miss_rejected=True, pending_to_ready=True, pending_work=False)
+            fields = dict(schema="kv-shadow.readback.v1", plugin_in_target_process=True,
+                          **readback_contract())
         if any(not isinstance(result.get(k), str) or not re.fullmatch(r"[\w.+-]{1,96}", result[k])
                for k in ("python", "version")):
             raise ValueError("invalid engine version")
@@ -177,7 +182,10 @@ def native_reference(path, expected):
     """Compare with a trusted, native-only five-group trace, never a plugin receipt."""
     from .nexus import read
 
-    data = read(path)
+    return native_fields(read(path), expected)
+
+
+def native_fields(data, expected):
     required = dict(schema="kv-shadow.native-check.v1", source="synthetic",
                     source_sha256=expected, live_tree_matches_test=True, backend="vllm-native-fs",
                     cpu_pool_mib=4, tp_metadata=8, groups=5, chunk_bytes=4096, byte_exact=5,

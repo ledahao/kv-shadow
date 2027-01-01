@@ -124,8 +124,8 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
     keys, chunks = all_keys[:groups], all_chunks[:groups]
     client = Channel(agent)
 
-    def advance():
-        manager.on_schedule_end(step)
+    def advance(context=step):
+        manager.on_schedule_end(context)
         check(not hook.disabled and not any(hook.inbox.stats[k]
               for k in ("failed", "errors", "expired", "rejected")), "native hint lifecycle failed")
 
@@ -143,7 +143,7 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                 check(isinstance(state, (dict, set)) and not state, "unreleased native state")
 
     def probe(name, order=None, *, empty=False, foreground=False, cancel=False, held=(),
-              peer=None, cancel_peer=False):
+              peer=None, cancel_peer=False, defer=False):
         # Keep the oracle independent even if prepare_load mutates its input.
         if order is None:
             order = range(len(keys))
@@ -173,6 +173,16 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                       and all(sources[k] is CacheHitSource.HOST for k in original),
                       "foreground commit did not find the warmed keys")
                 pins(True)
+                if defer:
+                    # The plan is accepted but not loading yet. A live
+                    # plan must survive a scheduling boundary. Omitting
+                    # it on the next step must release the committed pins
+                    # before request cleanup can hide a leak.
+                    advance(step._replace(live_plan_req_ids=[req.req_id]))
+                    pins(True)
+                    advance()
+                    pins(False)
+                    return
             if not empty:
                 if cancel:
                     return
@@ -389,6 +399,8 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
         settled()
         probe("foreground-load", active[::-1], foreground=True)
         settled()
+        probe("foreground-deferred", active, foreground=True, defer=True)
+        settled()
         # Two turns share nine blocks. The earlier turn needs the old
         # sliding-window head plus those nine. Cancelling it while the
         # longer load is outstanding must release exactly one extra block.
@@ -416,7 +428,7 @@ def readback(manager, agent, all_keys, all_chunks, payload, spec, generation):
                     foreground_host_chunks=len(active), cancel_released=True, load_released=True,
                     shared_chunks=shared, peer_cancel_isolated=True,
                     peer_load_orders=2, peer_cancel_orders=2, shared_slots_stable=True,
-                    post_release_chunks=len(all_keys),
+                    post_release_chunks=len(all_keys), plan_steps=2,
                     initially_empty=True, byte_exact=True, miss_rejected=True,
                     pending_to_ready=True, pending_work=False)
     finally:

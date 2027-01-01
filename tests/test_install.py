@@ -92,6 +92,90 @@ class Lifecycle(unittest.TestCase):
                 manage.build_scanner(self.home, "required")
         self.assertFalse(list(self.home.iterdir()))
 
+    def test_compiler_never_overwrites_or_cleans_a_foreign_destination(self):
+        import manage
+        module = self.home / "kvshadow"
+        (module / "nvme").mkdir(parents=True)
+        (module / "prefix.so").write_bytes(b"operator")
+        (module / "nvme/reader.so").symlink_to("missing")
+        target = module / "wire_scan.so"
+        target.write_bytes(b"notes")
+        for tool in (None, "cc"):
+            with patch.object(manage.sys, "platform", "linux"), \
+                 patch.object(manage.shutil, "which", return_value=tool), \
+                 patch.object(manage.subprocess, "run") as run:
+                self.assertEqual(manage.build_scanner(self.home, "auto"), [])
+                self.assertEqual(list(manage.build(self.home, "auto")), [])
+                run.assert_not_called()
+            self.assertEqual(target.read_bytes(), b"notes")
+            self.assertEqual((module / "prefix.so").read_bytes(), b"operator")
+            self.assertEqual(os.readlink(module / "nvme/reader.so"), "missing")
+
+    def test_later_required_compiler_failure_cleans_only_unmodified_outputs(self):
+        import manage
+        args = manage.parser().parse_args(["install", "--native", "required"])
+        self.addCleanup(os.umask, os.umask(0o077))
+
+        def compile_file(stage, target, command, timeout, verify):
+            if target.name == "prefix.so":
+                target.write_bytes(b"known")
+                return
+            if edited:
+                (stage / "kvshadow/prefix.so").write_bytes(b"operator")
+            raise OSError("reader compiler failed")
+
+        for edited in (False, True):
+            with self.subTest(edited=edited), patch.object(manage.sys, "platform", "linux"), \
+                 patch.object(manage, "compile_library", side_effect=compile_file), \
+                 patch.object(manage.shutil, "which", return_value="cc"), \
+                 patch("kvshadow.hardware.detect", return_value="discrete"):
+                with self.assertRaisesRegex(ValueError, "unexpected files" if edited else "cannot build reader"):
+                    manage.install(self.root, args)
+                self.assertFalse(self.root.exists())
+                if edited:
+                    saved, = self.home.glob(".kv-stage-*/kvshadow/prefix.so")
+                    self.assertEqual(saved.read_bytes(), b"operator")
+                else:
+                    self.assertFalse(list(self.home.iterdir()))
+
+    def test_private_compiler_output_and_publish_race(self):
+        import manage
+        module = self.home / "kvshadow"
+        module.mkdir()
+        target = module / "wire_scan.so"
+
+        def compile_file(command, **kwargs):
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            candidate = Path(command[-1])
+            self.assertEqual(candidate.parent.parent, self.home)
+            self.assertEqual(candidate.parent.stat().st_mode & 0o777, 0o700)
+            candidate.write_bytes(b"compiled")
+            if fault == "failed":
+                target.write_bytes(b"operator")
+                raise subprocess.CalledProcessError(1, command)
+
+        def verify(candidate):
+            self.assertEqual(candidate.read_bytes(), b"compiled")
+            if fault == "raced":
+                target.write_bytes(b"operator")
+            if fault == "replaced":
+                candidate.write_bytes(b"replacement")
+
+        for fault in ("ok", "failed", "raced", "replaced"):
+            with self.subTest(fault=fault), patch.object(manage.shutil, "which", return_value="cc"), \
+                 patch.object(manage.subprocess, "run", side_effect=compile_file), \
+                 patch("kvshadow.wire.load_scanner", side_effect=verify):
+                self.assertEqual(manage.build_scanner(self.home, "auto"), ["wire_scan"] if fault == "ok" else [])
+                if fault == "replaced":
+                    self.assertFalse(target.exists())
+                    saved, = self.home.glob(".kv-build-*/wire_scan.so")
+                    self.assertEqual(saved.read_bytes(), b"replacement")
+                else:
+                    self.assertEqual(target.read_bytes(), b"compiled" if fault == "ok" else b"operator")
+                    self.assertEqual(target.stat().st_nlink, 1)
+                    self.assertFalse(list(self.home.glob(".kv-build-*")))
+                    target.unlink()
+
     def test_native_protection_and_metering(self):
         for backend in ("fs", "gds", "cpu", "arena"):
             error = self.call("install", "--hardware", "gb10", "--backend", backend,
@@ -1125,7 +1209,8 @@ else:
                     "docs/install.md", "examples/kv-tier.json.in", "examples/demo.py",
                     "kvshadow/agent_tier.py", "kvshadow/local.py", "docs/control.md",
                     "kvshadow/engine.py", "kvshadow/readback.py", "kvshadow/wire_scan.c",
-                    "bench/acceptance.py", "bench/control.py", "docs/validation/native-109.json"):
+                    "bench/acceptance.py", "bench/control.py", "docs/validation/native-109.json",
+                    "kvshadow/source_check.py", "docs/validation/offload-source-109-1.3.30.json"):
             with self.subTest(rel=rel):
                 f = folder / rel
                 data = f.read_bytes()

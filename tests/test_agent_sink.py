@@ -587,6 +587,32 @@ class Agent(unittest.TestCase):
             finally:
                 child.terminate()
 
+    def test_tokenizer_budget_includes_decoding_and_drain(self):
+        from unittest.mock import patch
+        from kvshadow.agent_sink import DrainExpired
+        script = "import sys; sys.stdin.readline(); print('[7]', flush=True)"
+        for draining in (False, True):
+            expired = False
+            clock = time.monotonic
+
+            def decode(data):
+                nonlocal expired
+                ids = json.loads(data)
+                expired = True
+                return ids
+
+            def remaining():
+                return 0 if expired and draining else None
+
+            with self.subTest(draining=draining), subprocess.Popen(
+                    [sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                with patch("kvshadow.agent_sink.parse", side_effect=decode), \
+                     patch("time.monotonic", side_effect=lambda: clock() + (6 if expired else 0)):
+                    with self.assertRaises(DrainExpired if draining else TimeoutError) as caught:
+                        tokenize(child, b"{}", drain_remaining=remaining)
+                    self.assertTrue(expired)
+                    self.assertEqual(isinstance(caught.exception, DrainExpired), draining)
+
     def test_stalled_tokenizer_is_bounded(self):
         with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:

@@ -63,6 +63,43 @@ class ReadbackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(result, DIGEST, "readback", False)
 
+    def test_offline_source_comparison_is_bounded_and_distinct_from_target(self):
+        from kvshadow.engine import verify_receipt
+        from kvshadow.source_check import compare_source, DIGEST
+
+        docs = Path(__file__).resolve().parents[1] / "docs/validation"
+        native = docs / "native-109.json"
+        raw = (docs / "offload-source-109-1.3.30.json").read_bytes()
+        report = json.loads(raw)
+        with patch("kvshadow.engine.subprocess.run") as run:
+            result = compare_source(raw, native)
+            self.assertTrue(result["source_matches_reference"])
+            self.assertEqual(result["plan_steps"], 2)
+            self.assertNotIn("matches_reference", result)
+            for field in ("target_image_tested", "engine_executed", "origin_verified",
+                          "gpu_inference", "nvme_measured"):
+                self.assertIs(result[field], False)
+            for invalid in (native.read_bytes(), (docs / "offload-source-109-1.3.29.json").read_bytes(),
+                            b'{"plan_steps":2,' + raw[1:], raw + b" "*4096, json.dumps(result).encode()):
+                with self.assertRaises(ValueError):
+                    compare_source(invalid, native)
+            with self.assertRaises(ValueError):
+                verify_receipt(raw, native, DIGEST)
+            for field, value in (("plan_steps", 2.0), ("plan_steps", 1), ("adapted_modules", []),
+                                 ("source_files", 75), ("source_sha256", "b"*64), ("byte_exact", 1),
+                                 ("target_image_tested", True), ("plugin_in_target_process", True),
+                                 ("probe_bundle_sha256", "0"*64), ("probe_sha256", "1"*64),
+                                 ("upstream", "2"*40), ("nvme_measured", True), ("extra", None)):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    compare_source(json.dumps(dict(report, **{field: value})).encode(), native)
+            with tempfile.TemporaryDirectory() as tmp:
+                file = Path(tmp) / "reference"
+                for field in ("node", "filesystem", "plugin_test", "vllm", "python"):
+                    file.write_text(json.dumps(dict(json.loads(native.read_bytes()), **{field: "other"})))
+                    with self.subTest(field=field), self.assertRaises(ValueError):
+                        compare_source(raw, file)
+            run.assert_not_called()
+
     def test_source_report_rejects_a_replaced_probe(self):
         from bench import source_readback as source
 

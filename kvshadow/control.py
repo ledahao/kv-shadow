@@ -156,6 +156,8 @@ class ControlIndex(Index):
         run, low, high = self.runs[ns]
         children = {}
         blocked = set()
+        earliest = latest = None
+        expired = now - self.ttl
         # The eviction order of the OrderedDict is immaterial. Iterate
         # directly, checking the row while it is already in hand. Avoid
         # a second lookup of every (large namespace, hash) tuple.
@@ -164,13 +166,13 @@ class ControlIndex(Index):
                 continue
             parent, mask, _, oldest, newest = entry
             children[parent] = key
-            if mask != full or not newest <= now < oldest + self.ttl:
+            if mask != full or newest > now or oldest <= expired:
                 blocked.add(key)
             else:
                 if oldest < low:
-                    low = oldest
+                    low, earliest = oldest, key
                 if newest > high:
-                    high = newest
+                    high, latest = newest, key
         # Each child has one authoritative parent. A duplicate parent
         # means a branch. Consume each edge at most once and publish
         # nothing unless the path from the live prefix accounts for all
@@ -183,7 +185,9 @@ class ControlIndex(Index):
             key = children.pop(key, None)
             if not key:
                 return False
-            tail.append(self.canonical.get(key, key))
+            # The row already owns the validated, immutable key. Reusing
+            # it does not depend on the lifetime of the interning table.
+            tail.append(key)
         if key in children:
             return False
         if blocked:
@@ -193,18 +197,22 @@ class ControlIndex(Index):
             # from any rows beyond the cut.
             if not blocked.isdisjoint(run):
                 return False
-            _, low, high = self.runs[ns]
-            for i, key in enumerate(tail):
-                if key in blocked:
-                    del tail[i:]
-                    break
-                entry = self.rows[ns, key]
-                if entry[3] < low:
-                    low = entry[3]
-                if entry[4] > high:
-                    high = entry[4]
-            if not tail:
+            cut = next((i for i, key in enumerate(tail) if key in blocked), None)
+            if not cut:
                 return False
+            # Each tighter bound has a witness. Only re-read the retained
+            # rows if that witness was discarded. This avoids thousands of
+            # namespace lookups for an incomplete batch near the end.
+            del tail[cut:]
+            if ((earliest is not None and earliest not in tail and earliest not in run)
+                    or (latest is not None and latest not in tail and latest not in run)):
+                _, low, high = self.runs[ns]
+                for key in tail:
+                    entry = self.rows[ns, key]
+                    if entry[3] < low:
+                        low = entry[3]
+                    if entry[4] > high:
+                        high = entry[4]
         run.extend(tail)
         self.runs[ns] = run, low, high
         self.renewals.pop(ns, None)

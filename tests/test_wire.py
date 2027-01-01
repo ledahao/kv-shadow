@@ -690,6 +690,37 @@ class WireTests(unittest.TestCase):
                     self.assertEqual(run, self.keys[:len(run)])
                     self.assertEqual(len(run) == len(self.keys), not damaged)
 
+    def test_partial_join_rechecks_only_discarded_time_bounds(self):
+        from collections import OrderedDict
+        from kvshadow.control import ControlIndex
+
+        class Counted(OrderedDict):
+            reads = 0
+
+            def __getitem__(self, key):
+                self.reads += 1
+                return super().__getitem__(key)
+
+        ns = ("west", 9)
+        for reverse in (False, True):
+            for lost in ("", "low", "high", "low+high"):
+                with self.subTest(reverse=reverse, lost=lost):
+                    idx = ControlIndex()
+                    idx.rows = Counted()
+                    indices = range(len(self.keys))
+                    for i in reversed(indices) if reverse else indices:
+                        times = (1000, 1001)
+                        if i == 77:
+                            times = (995, 1003)
+                        if i == 1700:
+                            times = (992 if "low" in lost else 999, 1004 if "high" in lost else 1002)
+                        mask = 127 if i in (1599, 1600) else 255
+                        idx.rows[ns, self.keys[i]] = (self.keys[i-1] if i else "", mask, b"", *times)
+                    idx.runs[ns] = (self.keys[:8], 1000, 1001)
+                    self.assertTrue(idx.join_dense(ns, len(self.keys), 255, 1004))
+                    self.assertEqual(idx.runs[ns], (self.keys[:1599], 995, 1003))
+                    self.assertEqual(idx.rows.reads, 1599-8 if lost else 0)
+
     def test_interior_completion_rebuilds_only_one_live_chain(self):
         from kvshadow.control import ControlIndex
         ns = ("west", 9)

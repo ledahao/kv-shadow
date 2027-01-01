@@ -11,12 +11,11 @@ import sys
 import tempfile
 from pathlib import Path
 
-from kvshadow.engine import fingerprint, native_reference, probe_identity, run_check
+from kvshadow.engine import fingerprint, native_reference, probe_identity, readback_contract, run_check
 from kvshadow.hardware import require_tier
+from kvshadow.source_check import ADAPTED, DIGEST, UPSTREAM
 
 PROJECT = Path(__file__).resolve().parents[1]
-UPSTREAM = "eab04b9062770ddf333ece8f31bbc6e21a6fa467"
-DIGEST = "59f63ebd7c600a6c290afb14f70b7797608c63451ee2155577fe82697241442f"
 EXTERNAL = {
     "vllm/utils/math_utils.py": "2e0c831ea789923d17c06956f708361ccc318535d924bcf0a70c0bb504317231",
     "vllm/v1/metrics/cache_hit_source.py": "ac29a9fea0c0fc7ac5b7ef79c26a97ab7ec73c686d229dc260c95b98fcfafd6f",
@@ -90,6 +89,8 @@ def frombuffer(view, *, dtype):
 
 def prepare(checkout, dst):
     """Only stage the pinned Python files. Never import the checkout in place."""
+    if sorted(SUPPORT) != ADAPTED:
+        raise ValueError("source adapters changed")
     checkout = checkout.resolve(strict=True)
     target = native_reference(PROJECT / "docs/validation/native-109.json", DIGEST)
     identity = dict(source_files=target["source_files"], source_sha256=DIGEST)
@@ -134,19 +135,13 @@ def measure(checkout):
             or hashlib.sha256(probe.read_bytes()).hexdigest() != probe_digest
             or result.get("probe_bundle_sha256") != bundle or probe_identity() != bundle):
         raise ValueError("wrong source harness")
-    fields = ("source_files", "source_sha256", "tp_metadata", "api", "groups", "restored_bytes",
-              "continuation_bytes", "window_bytes", "window_chunks",
-              "foreground_host_chunks", "cancel_released", "load_released",
-              "shared_chunks", "peer_cancel_isolated",
-              "peer_load_orders", "peer_cancel_orders", "shared_slots_stable", "post_release_chunks",
-              "initially_empty", "byte_exact", "miss_rejected", "pending_to_ready", "pending_work")
-    return dict(schema="kv-shadow.offload-source.v1", source="synthetic", upstream=UPSTREAM,
+    fields = ("source_files", "source_sha256", *readback_contract())
+    return dict(schema="kv-shadow.offload-source.v1", upstream=UPSTREAM,
                 reference="native-109.json", probe_sha256=probe_digest, probe_bundle_sha256=bundle,
                 python=result["python"], os=platform.system(),
                 machine=platform.machine(), numpy=version("numpy"),
                 typing_extensions=version("typing-extensions"), adapted_modules=sorted(SUPPORT),
-                plugin_in_source_test=True, target_image_tested=False, gpu_inference=False,
-                nvme_measured=False, **{key: result[key] for key in fields})
+                plugin_in_source_test=True, target_image_tested=False, **{key: result[key] for key in fields})
 
 
 if __name__ == "__main__":

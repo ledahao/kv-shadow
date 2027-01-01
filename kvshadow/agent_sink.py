@@ -156,6 +156,20 @@ class DrainExpired(TimeoutError):
 def tokenize(child, body, timeout=5, drain_remaining=None):
     """One bounded exchange. Discard the pipe on timeout to avoid crossing requests."""
     deadline = time.monotonic() + timeout
+
+    def time_left():
+        # The selector may restart after SIGTERM or return a readable
+        # frame after its deadline. Include JSON decoding in the budget.
+        budget = drain_remaining() if drain_remaining else None
+        if budget is not None and budget <= 0:
+            raise DrainExpired()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("tokenizer timeout")
+        if drain_remaining:
+            remaining = min(remaining, .1 if budget is None else budget)
+        return remaining
+
     with selectors.DefaultSelector() as selector:
         source, target = child.stdout.fileno(), child.stdin.fileno()
         os.set_blocking(target, False)
@@ -165,19 +179,10 @@ def tokenize(child, body, timeout=5, drain_remaining=None):
         pending = memoryview(body + b"\n")
         reply = bytearray()
         while True:
-            # A selector can restart its full wait after SIGTERM. Sample
-            # the drain budget even if the child has stopped producing I/O.
-            budget = drain_remaining() if drain_remaining else None
-            if budget is not None and budget <= 0:
-                raise DrainExpired()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("tokenizer timeout")
-            if drain_remaining:
-                remaining = min(remaining, .1 if budget is None else budget)
-            events = selector.select(remaining)
+            events = selector.select(time_left())
             if not events:
                 continue
+            time_left()
             if pending:
                 # Replies have no request ID. A frame before the terminating
                 # newline cannot belong to this request, even if writable too.
@@ -200,7 +205,9 @@ def tokenize(child, body, timeout=5, drain_remaining=None):
                 if b"\n" in block:
                     if not reply.endswith(b"\n") or reply.count(b"\n") != 1:
                         raise EOFError("invalid tokenizer frame")
-                    return parse(reply)
+                    ids = parse(reply)
+                    time_left()
+                    return ids
 
 
 class Handler(socketserver.StreamRequestHandler):

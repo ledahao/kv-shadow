@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.29"
+VERSION = "1.3.30"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -29,12 +29,13 @@ ENTRY = ("manage.py", "kv-shadow", "install.sh", "uninstall.sh", "unstall.sh")
 # Explicit release inventory. A missing plugin must not shrink the expected payload.
 MODULES = """
 __init__ advice agent agent_sink agent_tier benefit blocks capacity capture catalog cold cold_ab comparison
-control engine hints native layout local readback wire
+control engine hints native layout local readback source_check wire
 connector cost decision fast fleet_feed front hardware live long_ab metrics nexus node p0 plan_watch
 pool publish replay reporting route shadow tier v2 verify_vllm vllm_events
 nvme/__init__ nvme/arena nvme/loader nvme/plugin nvme/shadow_resources
 """.split()
 EXTRAS = ("bench/acceptance.py", "bench/control.py", "docs/validation/native-109.json",
+          "docs/validation/offload-source-109-1.3.30.json",
           "examples/demo.py", "docs/install.md", "docs/control.md", "examples/control.json.in",
           "examples/kv-tier.json.in", "examples/nexus-asset.example.json.in")
 
@@ -443,6 +444,50 @@ def reserve_check(parent, c, private):
     return dict(free_bytes=space.free, minimum_free_bytes=need + floor, resources=budget)
 
 
+def compile_library(stage, target, command, timeout, verify):
+    """Verify a private output, then publish without replacing any path."""
+    require(target.parent.resolve(strict=True) == target.parent and not os.path.lexists(target),
+            "unexpected compiler destination")
+    parent = identity(target.parent)
+    work = Path(tempfile.mkdtemp(dir=stage, prefix=".kv-build-"))
+    original = identity(work)
+    candidate = work / target.name
+    stamp = None
+
+    def check_work():
+        require(work.resolve(strict=True) == work and not work.is_mount()
+                and identity(work) == original, "compiler directory changed")
+
+    try:
+        try:
+            subprocess.run([*command, "-o", str(candidate)], cwd=stage, check=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            check_work()
+            if os.path.lexists(candidate):
+                st = candidate.lstat()
+                require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and not candidate.is_mount(),
+                        "unexpected compiler output")
+                stamp = st.st_dev, st.st_ino, st.st_ctime_ns
+        require(stamp is not None, "missing compiler output")
+        verify(candidate)
+        check_work()
+        require(file_stamp(candidate) == stamp and target.parent.resolve(strict=True) == target.parent
+                and identity(target.parent) == parent, "compiler paths changed during verification")
+        os.link(candidate, target, follow_symlinks=False)
+        # Linking advances ctime. Do not clean up a substituted inode.
+        linked = file_stamp(candidate)
+        require(linked[:2] == stamp[:2] and file_stamp(target) == linked,
+                "compiler output changed during publication")
+        stamp = linked
+    finally:
+        check_work()
+        if stamp is not None and file_stamp(candidate) == stamp:
+            candidate.unlink()
+        work.rmdir()  # Unknown files keep the stage for inspection.
+
+
 def build_scanner(stage, mode):
     """Build the optional controller-only C11 scanner. No engine or crypto ABI."""
     if mode == "off":
@@ -452,23 +497,19 @@ def build_scanner(stage, mode):
         from kvshadow.wire import load_scanner
         require(sys.platform in ("linux", "darwin") and shutil.which("cc"), "C11 compiler missing")
         shared = "-dynamiclib" if sys.platform == "darwin" else "-shared"
-        subprocess.run(["cc", "-std=c11", "-O3", "-fPIC", shared,
-                        "kvshadow/wire_scan.c", "-o", str(target)], cwd=stage,
-                       check=True, timeout=30, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        load_scanner(target)
+        compile_library(stage, target, ["cc", "-std=c11", "-O3", "-fPIC", shared,
+                                       "kvshadow/wire_scan.c"], 30, load_scanner)
         return ["wire_scan"]
     except (OSError, AttributeError, ValueError, subprocess.SubprocessError) as exc:
-        target.unlink(missing_ok=True)
         if mode == "required":
             raise ValueError("cannot build wire scanner, need Linux or macOS with C11 cc") from exc
         return []
 
 
 def build(stage, mode):
-    enabled = []
+    """Register each output before another required compiler can fail."""
     if mode == "off":
-        return enabled
+        return
     for name, compiler, opts, src, out in (
         ("prefix", "c++", ["-std=c++17"], "prefix.cc", "prefix.so"),
         ("reader", "cc", ["-std=c11", "-pthread"], "nvme/reader.c", "nvme/reader.so"),
@@ -477,17 +518,16 @@ def build(stage, mode):
         try:
             require(sys.platform == "linux" and shutil.which(compiler),
                     f"native {name} needs Linux and {compiler}")
-            subprocess.run([compiler, *opts, "-O3", "-fPIC", "-shared", "kvshadow/" + src,
-                            "-l:libcrypto.so.3", "-o", str(target)], cwd=stage, check=True,
-                           timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             import ctypes
-            getattr(ctypes.CDLL(str(target)), "lookup" if name == "prefix" else "read_kv")
-            enabled.append(name)
+            symbol = "lookup" if name == "prefix" else "read_kv"
+            compile_library(stage, target, [compiler, *opts, "-O3", "-fPIC", "-shared",
+                                            "kvshadow/" + src, "-l:libcrypto.so.3"], 90,
+                            lambda path: getattr(ctypes.CDLL(str(path)), symbol))
         except (OSError, AttributeError, ValueError, subprocess.SubprocessError) as exc:
-            target.unlink(missing_ok=True)
             if mode == "required":
                 raise ValueError(f"cannot build {name}, need Linux, {compiler} and libcrypto.so.3") from exc
-    return enabled
+        else:
+            yield name
 
 
 def run_module(root, py, module, args, cwd):
@@ -1317,6 +1357,8 @@ def parser():
     verify = cmds.add_parser("verify-readback", help="compare a trusted CLI receipt offline")
     verify.add_argument("--vllm-sha256", required=True)
     verify.add_argument("--native-reference", type=Path, required=True)
+    source = cmds.add_parser("verify-source", help="compare source-only evidence offline")
+    source.add_argument("--native-reference", type=Path, required=True)
     cmds.add_parser("benefit", help="analyse paired JSON from stdin")
     hints = cmds.add_parser("hint-config", help="derive read-only hint overlay from stdin")
     hints.add_argument("--agent-dir", type=Path, required=True)
@@ -1462,6 +1504,11 @@ def run_foreground(args):
 
         result = verify_receipt(sys.stdin.buffer.read(4097), args.native_reference, args.vllm_sha256)
         print(json.dumps(dict(ok=True, action=args.action, **result), allow_nan=False))
+    elif args.action == "verify-source":
+        from kvshadow.source_check import compare_source
+
+        result = compare_source(sys.stdin.buffer.read(4097), args.native_reference)
+        print(json.dumps(dict(ok=True, action=args.action, **result), allow_nan=False))
     elif args.action == "hint-config":
         from kvshadow.hardware import detect, require_tier
         from kvshadow.native import add_hints, private_dir
@@ -1485,7 +1532,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     try:
         if args.action in ("control", "benefit", "hint-config", "route", "agent-sink",
-                           "readback", "verify-readback"):
+                           "readback", "verify-readback", "verify-source"):
             with foreground():
                 run_foreground(args)
             sys.exit(0)

@@ -67,16 +67,24 @@ def receipt(arm, row, evidence, success, cached, request, end):
     for t in (submit, ready):
         if t is not None:
             validate(amount(t) <= end + .001)
+    # Either record can preserve the original tool budget. The effective
+    # dispatch window may shrink in transit, never grow.
+    wait = MAX_WAIT_MS
+    if "tool_remaining_ms" in row or "tool_remaining_ms" in evidence:
+        wait = amount(evidence.get("tool_remaining_ms", row.get("tool_remaining_ms")), positive=True)
+        validate(wait <= MAX_WAIT_MS)
+        if "tool_remaining_ms" in row:
+            validate(amount(row["tool_remaining_ms"]) == wait)
     if submit is not None:
         # Even legacy receipts without an explicit deadline cannot have
         # been acknowledged at or after the transport's maximum lifetime.
-        validate((ready is None or 0 <= ready - submit < MAX_WAIT_MS)
+        validate((ready is None or 0 <= ready - submit < wait)
                  and (request is None or submit <= request))
     if "deadline_ms" in evidence:
         # Same monotonic origin as submit_ms. The tool can return before
         # or after its estimate, but the engine never acknowledges at expiry.
         deadline = amount(evidence["deadline_ms"])
-        validate(submit is not None and 0 < deadline - submit <= MAX_WAIT_MS
+        validate(submit is not None and 0 < deadline - submit <= wait
                  and (ready is None or ready < deadline))
     if "ready" in evidence:
         validate(evidence["ready"] is (ready is not None))
