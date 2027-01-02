@@ -369,6 +369,10 @@ class Sink(LocalServer):
             self.state = "draining"
             self.save_summary()
             if notify:
+                # Publishing the summary can block or lose ownership.
+                # Do not signal a handoff for a detached writer.
+                if not self.can_accept():
+                    return False
                 notify("draining", pending=len(self.forecast.pending))
         # The notification can block while the listener is replaced.
         if not self.can_accept():

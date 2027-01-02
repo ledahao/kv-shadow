@@ -59,11 +59,11 @@ fi
 private="${HOME:-/nonexistent}/.kv-shadow"
 if [ "$1" != install ] && [ -d "$private" ] && [ ! -L "$private" ] && [ -f "$private/.kv-shadow.json" ] &&
    [ ! -L "$private/python" ] && [ -x "$private/python/bin/python3" ]; then
-    case "$(uname -s)" in
-        Darwin) owner=$(stat -f '%u:%Lp' "$private") ;;
-        *) owner=$(stat -c '%u:%a' "$private") ;;
+    case "$(uname -s </dev/null)" in
+        Darwin) owner=$(stat -f '%u:%Lp' "$private" </dev/null) ;;
+        *) owner=$(stat -c '%u:%a' "$private" </dev/null) ;;
     esac
-    if [ "$owner" = "$(id -u):700" ] && usable "$private/python/bin/python3"; then
+    if [ "$owner" = "$(id -u </dev/null):700" ] && usable "$private/python/bin/python3"; then
         exec "$private/python/bin/python3" -I -B -S "$base/manage.py" "$@"
     fi
 fi
@@ -139,7 +139,7 @@ if [ -n "${HOME:-}" ] && [ ! -f "$base/.kv-shadow.json" ]; then
 fi
 # Digests from uv 0.11.7's Python distribution metadata. Only unpack a verified archive.
 command -v uname >/dev/null || fail "Supply uname to select a private runtime"
-case "$(uname -s)-$(uname -m)" in
+case "$(uname -s </dev/null)-$(uname -m </dev/null)" in
     Linux-x86_64) target=x86_64-unknown-linux-gnu; sha=3c3427e5628648478da2aa227472c350475a68bc58109f1b43849636a4aecb89 ;;
     Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-gnu; sha=953dcf67ff395d5baff77ef60bc852aaadad4c169e9b8d65dbc40ab9461a13e3 ;;
     Darwin-arm64) target=aarch64-apple-darwin; sha=38f71c324ae14ee5ef844c62e06b6faa5ba3040c898b4c1d03b8b6e88794356b ;;
@@ -158,13 +158,13 @@ command -v rm >/dev/null || fail "Supply rm for private staging cleanup"
 command -v mktemp >/dev/null || fail "Supply mktemp to stage the private runtime"
 bootstrap_stat() {
     case "$target" in
-        *-apple-darwin) stat -f '%d:%i:%u:%Lp' "$1" ;;
-        *) stat -c '%d:%i:%u:%a' "$1" ;;
+        *-apple-darwin) stat -f '%d:%i:%u:%Lp' "$1" </dev/null ;;
+        *) stat -c '%d:%i:%u:%a' "$1" </dev/null ;;
     esac
 }
 probe=$(bootstrap_stat "$parent" 2>/dev/null) && [ -n "$probe" ] ||
     fail "Supply a working stat to verify the private staging directory"
-tmp=$(mktemp -d "$parent/kv-bootstrap.XXXXXXXX") || fail "Cannot create private staging directory"
+tmp=$(mktemp -d "$parent/kv-bootstrap.XXXXXXXX" </dev/null) || fail "Cannot create private staging directory"
 bootstrap_identity() {
     [ -d "$tmp" ] && [ ! -L "$tmp" ] || return 1
     bootstrap_stat "$tmp"
@@ -172,8 +172,8 @@ bootstrap_identity() {
 archive_stamp() {
     [ -f "$tmp/runtime.tgz" ] && [ ! -L "$tmp/runtime.tgz" ] || return 1
     case "$target" in
-        *-apple-darwin) stat -f '%d:%i:%l:%z:%m:%c' "$tmp/runtime.tgz" ;;
-        *) stat -c '%d:%i:%h:%s:%y:%z' "$tmp/runtime.tgz" ;;
+        *-apple-darwin) stat -f '%d:%i:%l:%z:%m:%c' "$tmp/runtime.tgz" </dev/null ;;
+        *) stat -c '%d:%i:%h:%s:%y:%z' "$tmp/runtime.tgz" </dev/null ;;
     esac
 }
 original=$(bootstrap_identity) || fail "Cannot verify private staging directory"
@@ -206,7 +206,7 @@ known_bootstrap_files() {
     done
 }
 cleanup_bootstrap() {
-    if known_bootstrap_files; then rm -rf "$tmp"; fi
+    if known_bootstrap_files; then rm -rf "$tmp" </dev/null; fi
 }
 trap cleanup_bootstrap EXIT
 trap 'exit 1' HUP INT TERM

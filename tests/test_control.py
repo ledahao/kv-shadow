@@ -419,6 +419,25 @@ class ControlTests(unittest.TestCase):
         self.assertIsNone(ctl.handle(dict(self.feedback, usage=usage, output_tokens=8))["consumed"])
         self.assertEqual(ctl.history["west"]["hit"], 1)
 
+    def test_conflicting_width_cannot_complete_or_keep_a_replica(self):
+        for field in ("workers", "ranks", "rank_count"):
+            with self.subTest(field=field):
+                ctl = Control(self.cfg)
+                self.addCleanup(ctl.close)
+                for event in self.batch[:-1]:
+                    ctl.handle(event)
+                with self.assertRaises(ValueError):
+                    ctl.handle(dict(self.batch[-1], **{field: 4}))
+                self.assertNotIn("west", ctl.health)
+                args = ("west", "STORAGE", self.query["scope"], self.query["hashes"])
+                self.assertEqual(ctl.match(*args), 0)
+                ctl.handle(dict(self.batch[-1], **{field: 8}))
+                self.assertEqual(ctl.match(*args), 480)
+                with self.assertRaises(ValueError):
+                    ctl.handle(dict(self.batch[-1], op="drop", **{field: 8.0}))
+                self.assertFalse(ctl.index.rows)
+                self.assertEqual(ctl.handle(self.stats)["invalidation_gaps"], 1)
+
     def test_old_replica_receipt_does_not_train_or_close_ticket(self):
         ctl = self.open()
         ctl.handle(dict(self.query, tool_remaining_ms=250))
@@ -426,6 +445,7 @@ class ControlTests(unittest.TestCase):
                      rank_count=self.src["ranks"])
         for change in (dict(epoch="old"), dict(storage_generation=self.cfg["generation"]),
                        dict(rank_count=4), dict(rank_count=8.0), dict(rank_count=True),
+                       dict(workers=4), dict(ranks=8.0), dict(workers=None),
                        dict(layout_id="c"*64), dict(epoch=None), dict(cache_source="estimate")):
             with self.assertRaises(ValueError):
                 ctl.handle(dict(reply, **change))

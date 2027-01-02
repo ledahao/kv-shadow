@@ -456,6 +456,29 @@ class Agent(unittest.TestCase):
                     self.assertEqual((root / "summary.json").read_text(), "operator")
                     self.assertFalse((root / "publish.sock").exists())
 
+    def test_drain_never_notifies_after_detach_during_summary_write(self):
+        from unittest.mock import Mock, patch
+        for name in ("summary.json", "publish.sock"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+                root = Path(tmp).resolve()
+                path = root / name
+                notify = Mock()
+                with Writer(root) as owner, Sink(owner, None, "r", "m") as sink:
+                    save = sink.save_summary
+                    def detach():
+                        save()
+                        if not sink.failed:
+                            path.unlink()
+                            path.write_text("operator")
+
+                    sink.drain_at = time.monotonic()
+                    with patch.object(sink, "save_summary", side_effect=detach):
+                        self.assertFalse(sink.draining(notify))
+                    notify.assert_not_called()
+                    self.assertTrue(sink.failed and sink.stopping)
+                with Writer(root):
+                    self.assertEqual(path.read_text(), "operator")
+
     def test_final_drain_publication_rechecks_both_owners(self):
         from unittest.mock import patch
         for name in ("publish.sock", "summary.json"):

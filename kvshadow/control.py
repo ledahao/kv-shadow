@@ -3,6 +3,7 @@ import json
 import math
 import re
 import time
+import weakref
 from collections import Counter, OrderedDict
 
 from .catalog import Index
@@ -15,7 +16,7 @@ from .metrics import ratio
 from .native import private_dir
 from .nexus import read
 from .publish import publish_reply, withdraw
-from .vllm_events import check_prefill
+from .vllm_events import check_prefill, rank_count
 from .wire import HEX_TABLE, MAX_LINE, PAGE, LiteralTail, Prefix, Sequence, decode
 
 MAX_TICKETS = 512
@@ -142,6 +143,43 @@ class ControlIndex(Index):
         # One pointer per namespace with outstanding hints, bounded by
         # tails itself. Interleaved groups never displace each other's tip.
         self.latest = {}
+        self.repairs = OrderedDict()
+
+    def remember_gap(self, ns, sequence, bounds):
+        # Only a freshly built, exact dense vector can supply the suffix.
+        # Keep four weak references, never a second copy of the keys.
+        self.repairs[ns] = (self.evictions, self.run_ids[ns], weakref.ref(sequence),
+                            len(sequence.hashes), *bounds)
+        if len(self.repairs) > 4:
+            self.repairs.popitem(last=False)
+
+    def apply(self, x, *, validated_lookup=False):
+        if not self.repairs or x["op"] == "lookup":
+            return super().apply(x, validated_lookup=validated_lookup)
+        ns = self.namespace(x)
+        # Consume on the very next mutation, even a failed or unrelated
+        # write in this namespace. Evictions anywhere break the proof.
+        pending = self.repairs.pop(ns, None)
+        result = super().apply(x, validated_lookup=validated_lookup)
+        if not pending or x["op"] != "store":
+            return result
+        version, token, ref, end, start, width, low, high = pending
+        sequence = ref()
+        if (version != self.evictions or self.run_ids.get(ns) is not token or sequence is None
+                or len(sequence.hashes) != end or len(x["hashes"]) != width
+                or x["hashes"] != sequence.hashes[start:start+width]):
+            return result
+        run, oldest, newest = self.runs[ns]
+        stop = start + width
+        # Index.apply must itself have proven the complete missing segment.
+        # A matching last key alone cannot bridge a missing rank or parent.
+        now = int(time.time())
+        if (len(run) == stop and run[start:] == sequence.hashes[start:stop]
+                and max(newest, high) <= now < min(oldest, low) + self.ttl):
+            run.extend(sequence.hashes[stop:])
+            self.runs[ns] = run, min(oldest, low), max(newest, high)
+            self.renewals.pop(ns, None)
+        return result
 
     def pop_tail(self, key):
         batch = self.tails.pop(key, None)
@@ -169,7 +207,7 @@ class ControlIndex(Index):
         if stop > pos:
             sequence.verified[ns] = self.run_ids[ns], stop
 
-    def join_dense(self, ns, count, full, now, syntax_tail=None):
+    def join_dense(self, ns, count, full, now, syntax_tail=None, gap=None):
         """Prove one unbranched path, appending only its live, complete prefix."""
         if count > 16384:
             return False
@@ -233,6 +271,13 @@ class ControlIndex(Index):
             # Syntax alone must never extend the residency proof.
             if syntax_tail is not None and not stale and count >= 4096:
                 syntax_tail.extend(tail[cut:])
+                # The traversal already verified every complete row, including
+                # parents and times past the gap. Save only the bounds for a
+                # single short hole followed by a substantial live suffix.
+                width = len(blocked)
+                if (gap is not None and width <= 128 and len(tail)-cut-width >= 1024
+                        and blocked == set(tail[cut:cut+width])):
+                    gap.extend((len(run)+cut, width, low, high))
             # The delayed batch can end exactly at the missing rank.
             # The entire tail is syntax in this case. Keep the existing
             # prefix and its timestamps unchanged, including on repair.
@@ -328,8 +373,9 @@ class ControlIndex(Index):
                     break
                 # A delayed interior range can close the same gap as
                 # a delayed root. Consume one hint per recovery attempt.
-                if self.join_dense(ns, count, full, now, syntax_tail):
-                    return
+                gap = []
+                if self.join_dense(ns, count, full, now, syntax_tail, gap):
+                    return gap
                 # A branch may still have a valid shorter path to the tip.
                 size = None
             if len(run) + limit > 16384 or not stamp <= now < stamp + self.ttl:
@@ -369,6 +415,7 @@ class Control:
         # protocol 2 for hints and receipts, but use the same lookup path.
         self.single = Group(0, self.size)
         for name, src in self.sources.items():
+            rank_count(src)
             check(re.fullmatch(r"[\w.-]{1,96}", name)
                   and digest(src.get("generation", self.generation))
                   and src["backend"] in ("observe", "fs", "arena", "gds", "cpu", "native_nvme_only")
@@ -499,6 +546,7 @@ class Control:
     def ingest(self, event, now):
         name, op = event["backend"], event["op"]
         src = self.sources[name]
+        rank_count(src, event)
         check(event["epoch"] == src["epoch"] and type(event["stamp_ms"]) is int
               and event.get("storage_generation", self.generation)
               == src.get("generation", self.generation))
@@ -551,15 +599,15 @@ class Control:
                     self.invalidate()
                 elif op in ("drop", "clear") or self.index.reparents != old_parents:
                     self.invalidate(name, scope)
-            syntax_tail = []
+            syntax_tail, gap = [], None
             if not group.window:
                 slots = self.projections.setdefault(scope, {})
                 self.touch_scope(self.projections, scope, now)
                 ns = self.index.namespace(row)
                 slots[name, event["medium"], group.id] = ns, group.tokens // self.size
                 if op == "store":
-                    self.index.join_batches(ns, row, now//1000, dense=group.tokens == self.size,
-                                            syntax_tail=syntax_tail)
+                    gap = self.index.join_batches(ns, row, now//1000, dense=group.tokens == self.size,
+                                                  syntax_tail=syntax_tail)
             # Retain only the syntax of a verified dense input, never evidence
             # of residency. Every prediction still checks all native groups.
             if op == "store" and hashes and group.tokens == self.size:
@@ -594,6 +642,8 @@ class Control:
                             and len(set(vector)) == len(vector)):
                         self.syntax[key] = Sequence(run[1]*1000)
                         self.syntax[key].extend(vector)
+                        if gap:
+                            self.index.remember_gap(ns, self.syntax[key], gap)
                         self.touch_scope(self.syntax, key, now)
             sequence = self.syntax.get(scope)
             if sequence:
@@ -906,6 +956,7 @@ class Control:
         # Old senders bind the replica through the control stream. Never
         # ignore a contradictory engine identity on an explicit receipt.
         src = self.sources[ticket["backend"]]
+        rank_count(src, event)
         if ticket["submitted"]:
             channel = self.channels.get(ticket["backend"])
             check(channel is not None and channel.bound())
@@ -915,8 +966,7 @@ class Control:
                 check(expected is not None and event[field] == expected)
         # Optional echoes must agree with locally observed facts. They must
         # never supply missing readiness or authorization for a warm slice.
-        for field, expected in (("rank_count", src["ranks"]),
-                                ("submitted", ticket["submitted"]),
+        for field, expected in (("submitted", ticket["submitted"]),
                                 ("ready", "ready" in ticket),
                                 ("pending_to_ready", ticket.get("pending")),
                                 ("warm_offset", ticket["offset"]), ("warm_tokens", ticket["warm"]),

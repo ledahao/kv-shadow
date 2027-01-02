@@ -4,7 +4,7 @@ import re
 
 from .hints import MAX_WAIT_MS, digest
 from .metrics import economics, ratio, summarize
-from .vllm_events import prefill_counts
+from .vllm_events import prefill_counts, rank_count
 
 
 def validate(value):
@@ -188,17 +188,13 @@ def receipt(arm, row, evidence, success, cached, request, end, wait):
 
 def placement(*records):
     # An omitted echo is unknown. Explicit claims for one request must agree.
-    result = {}
+    width = rank_count(*records)
+    result = {"rank_count": width} if width is not None else {}
     for record in records:
-        for field in ("backend", "rank_count"):
-            if field not in record:
-                continue
-            value = record[field]
-            if field == "backend":
-                validate(isinstance(value, str) and re.fullmatch(r"[\w.-]{1,96}", value))
-            else:
-                validate(type(value) is int and 0 < value <= 4096)
-            validate(result.setdefault(field, value) == value)
+        if "backend" in record:
+            value = record["backend"]
+            validate(isinstance(value, str) and re.fullmatch(r"[\w.-]{1,96}", value))
+            validate(result.setdefault("backend", value) == value)
     return result
 
 

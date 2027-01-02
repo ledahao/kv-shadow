@@ -201,6 +201,34 @@ def native_prefix(request, block_tokens, *, cache_salt, compact=False):
     return dict(input_tokens=n, hashes=[native_hash(h) for h in keys])
 
 
+def rank_count(*records):
+    """Resolve optional TP width echoes. Missing counts never prove a complete group."""
+    count = None
+    for record in records:
+        for field in ("rank_count", "workers", "ranks"):
+            if field in record:
+                n = record[field]
+                if type(n) is not int or not 1 <= n <= 4096 or count is not None and count != n:
+                    raise ValueError("inconsistent replica width")
+                count = n
+    return count
+
+
+def bind_ranks(result, binding):
+    count = rank_count(binding)
+    if binding.get("complete_group") is True and "rank" not in binding:
+        result.update(complete_group=True, workers=binding["workers"])
+    elif "complete_group" not in binding:
+        rank = binding["rank"]
+        if type(rank) is not int or not 0 <= rank < (count or 4096):
+            raise ValueError("invalid rank")
+        result.update(rank=rank)
+    else:
+        raise ValueError("ambiguous evidence")
+    if count is not None:
+        result["rank_count"] = count
+
+
 def native_event(event, binding, block_tokens, *, layout=None):
     """Accept only complete, aligned chunks for a verified group."""
     kind = type(event).__name__
@@ -239,12 +267,7 @@ def native_event(event, binding, block_tokens, *, layout=None):
             raise ValueError("unaligned chunk event")
         hashes = hashes[span//size-1::span//size]
     parent = getattr(event, "parent_block_hash", None)
-    if binding.get("complete_group") is True and "rank" not in binding:
-        result.update(complete_group=True, workers=binding["workers"])
-    elif "complete_group" not in binding:
-        result.update(rank=binding["rank"])
-    else:
-        raise ValueError("ambiguous evidence")
+    bind_ranks(result, binding)
     return dict(result, scope=binding["scope"], medium=event.medium,
                 op="store" if kind == "BlockStored" else "drop",
                 hashes=hashes,
@@ -271,12 +294,7 @@ def offload_events(event, binding, layout, request=None, *, cache_salt=None, cod
                                       "scope", "layout_id")}
     if "storage_generation" in binding:
         common["storage_generation"] = binding["storage_generation"]
-    if binding.get("complete_group") is True and "rank" not in binding:
-        common.update(complete_group=True, workers=binding["workers"])
-    elif "complete_group" not in binding:
-        common.update(rank=binding["rank"])
-    else:
-        raise ValueError("ambiguous evidence")
+    bind_ranks(common, binding)
     common.update(medium=medium, op="drop" if event.removed else "store")
     if not event.removed:
         if (not getattr(event, "req_id", None) or event.req_id != getattr(request, "request_id", None)

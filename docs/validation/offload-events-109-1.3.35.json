@@ -1,0 +1,23 @@
+{
+  "schema": "kv-shadow.offload-events.v1",
+  "source": "synthetic",
+  "upstream": "eab04b9062770ddf333ece8f31bbc6e21a6fa467",
+  "reference": "native-109.json",
+  "python": "3.14.4",
+  "adapter_sha256": "515251fe193ba5da4e033563ac636c63a3266051e04f41bb6ac14647c068f785",
+  "support_sha256": "3ec262d72f84fd2dd7df16af92354d900bd3eeb8a5384d4549b3824bdf5db05b",
+  "target_image_tested": false,
+  "gpu_inference": false,
+  "nvme_measured": false,
+  "origin_verified": false,
+  "source_files": 76,
+  "source_sha256": "59f63ebd7c600a6c290afb14f70b7797608c63451ee2155577fe82697241442f",
+  "groups": 5,
+  "keys": 15,
+  "matched_tokens": 768,
+  "tp_metadata": 8,
+  "incomplete_groups_rejected": true,
+  "missing_position_rejected": true,
+  "wrong_request_rejected": true,
+  "conflicting_width_rejected": true
+}

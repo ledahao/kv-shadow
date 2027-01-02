@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.34"
+VERSION = "1.3.35"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -542,9 +542,17 @@ def self_test(root, py):
 
     # P0 can exit normally with log_state=unavailable. Confirm the bundled
     # three-request log made it through SQLite and the Nexus projection.
-    with poll_stage(root, {"shadow.db", "nexus.json", "summary.json", "summary.md"}) as (tmp, check):
+    reports = {"shadow.db", "nexus.json", "summary.json", "summary.md"}
+    created = {}
+    with poll_stage(root, reports, created=created) as (tmp, check):
         run_module(root, py, "p0", ["--log", root / "examples/synthetic.txt", "--out", tmp], tmp)
         check()
+        # A failed child never transfers ownership by filename alone.
+        # Seal successful output before opening it for smoke validation.
+        for name in reports:
+            stamp = report_stamp(tmp / name)
+            require(stamp is not None, "missing P0 smoke output")
+            created[name] = stamp
         path = tmp / "nexus.json"
         require(path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1,
                 "missing P0 smoke output")
@@ -810,7 +818,7 @@ def report_stamp(path):
 
 
 @contextlib.contextmanager
-def poll_stage(run, reports, *, created=None):
+def poll_stage(run, reports, *, created):
     stage = Path(tempfile.mkdtemp(prefix=".kv-poll-", dir=run))
     fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -826,8 +834,7 @@ def poll_stage(run, reports, *, created=None):
             # Never recursively delete unexpected files in the staging area.
             for name in os.listdir(fd):
                 if name in reports:
-                    if created is not None and (name not in created or
-                                                report_stamp(stage / name) != created[name]):
+                    if name not in created or report_stamp(stage / name) != created[name]:
                         continue
                     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid():

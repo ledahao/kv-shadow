@@ -18,12 +18,34 @@ from kvshadow.layout import Layout
 class ReadbackTests(unittest.TestCase):
     def test_no_gb10_cpu_fixtures(self):
         from bench.source_readback import measure
+        from bench.source_events import measure as measure_events
 
         with patch.dict(os.environ, KV_SHADOW_HARDWARE="gb10"):
             with self.assertRaisesRegex(ValueError, "NVMe"):
                 verify()
             with self.assertRaisesRegex(ValueError, "NVMe"):
                 measure(Path("unused"))
+            with self.assertRaisesRegex(ValueError, "NVMe"):
+                measure_events(Path("unused"))
+
+    def test_native_event_report_is_not_a_readback_receipt(self):
+        from bench.source_readback import SUPPORT_DIGEST
+        from kvshadow.source_check import compare_source, DIGEST
+
+        docs = Path(__file__).resolve().parents[1] / "docs/validation"
+        raw = (docs / "offload-events-109-1.3.35.json").read_bytes()
+        report = json.loads(raw)
+        self.assertEqual(report["schema"], "kv-shadow.offload-events.v1")
+        self.assertEqual(report["source_sha256"], DIGEST)
+        self.assertEqual(report["support_sha256"], SUPPORT_DIGEST)
+        self.assertEqual((report["groups"], report["keys"], report["matched_tokens"]), (5, 15, 768))
+        for field in ("target_image_tested", "origin_verified", "gpu_inference", "nvme_measured"):
+            self.assertIs(report[field], False)
+        for field in ("incomplete_groups_rejected", "missing_position_rejected",
+                      "wrong_request_rejected", "conflicting_width_rejected"):
+            self.assertIs(report[field], True)
+        with self.assertRaises(ValueError):
+            compare_source(raw, docs / "native-109.json")
 
     def test_source_check_rejects_different_tree_before_import(self):
         from bench.source_readback import OFFLOAD, measure

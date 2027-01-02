@@ -538,6 +538,30 @@ else:
         file.write_bytes(saved)
         self.call("uninstall")
 
+    def test_smoke_failure_and_edits_do_not_delete_unowned_reports(self):
+        import manage
+        from kvshadow.nexus import read
+
+        def stopped(*args):
+            (args[-1] / "summary.md").write_text("operator")
+            raise OSError("interrupted")
+
+        def edited(path):
+            data = read(path)
+            (path.parent / "summary.md").write_text("operator")
+            return data
+
+        for fault in (patch.object(manage, "run_module", side_effect=stopped),
+                      patch("kvshadow.nexus.read", side_effect=edited)):
+            with tempfile.TemporaryDirectory(dir=self.home) as tmp, fault:
+                (Path(tmp) / "examples").symlink_to(REPO / "examples")
+                (Path(tmp) / "kvshadow").symlink_to(REPO / "kvshadow")
+                with self.assertRaisesRegex(ValueError, "staging"):
+                    manage.self_test(Path(tmp), sys.executable)
+                note, = Path(tmp).glob(".kv-poll-*/summary.md")
+                self.assertEqual(note.read_text(), "operator")
+                self.assertEqual(list(note.parent.iterdir()), [note])
+
     def test_install_self_test_checks_actual_nexus_measurements(self):
         import manage
 
@@ -1027,6 +1051,10 @@ mv "$dest" "$TMPDIR/first"
         archive.write_bytes(b"input")
         self.env.update(PATH=str(self.home)+os.pathsep+self.env["PATH"],
                         KV_SHADOW_RUNTIME_ARCHIVE=str(archive))
+        for name in ("uname", "stat", "id", "mktemp", "rm"):
+            tool = self.home / name
+            tool.write_text('#!/bin/sh\ncat >> "$HOME/seen"\nexec "' + shutil.which(name) + '" "$@"\n')
+            tool.chmod(0o700)
         for name, action in (("cp", 'cat "$1" > "$2"'), ("sha256sum", "echo invalid")):
             tool = self.home / name
             tool.write_text('#!/bin/sh\ncat >> "$HOME/seen"\n' + action + '\n')

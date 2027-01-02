@@ -78,7 +78,7 @@ class Hybrid(unittest.TestCase):
         self.src.update(evidence="engine_group")
         ctl = self.control()
         self.assertEqual(ctl.handle(self.query)["matched_tokens"], 512)
-        for bad in (dict(workers=7), dict(rank=0), dict(complete_group=False)):
+        for bad in (dict(workers=7), dict(rank=0), dict(complete_group=False), dict(rank_count=4)):
             with self.assertRaises(ValueError):
                 ctl.handle(dict(self.event(2), **bad))
         event = type("BlockStored", (), {})()
@@ -89,7 +89,8 @@ class Hybrid(unittest.TestCase):
         self.assertEqual(got["hashes"], self.keys[3::4])
         self.assertTrue(got["complete_group"])
         self.assertNotIn("rank", got)
-        for bad in (dict(start_token=8), dict(layout_id="b"*64)):
+        self.assertEqual(got["rank_count"], 8)
+        for bad in (dict(start_token=8), dict(layout_id="b"*64), dict(ranks=1)):
             with self.assertRaises(ValueError):
                 native_event(event, dict(binding, **bad), 8, layout=self.layout)
 
@@ -196,10 +197,14 @@ class Hybrid(unittest.TestCase):
         event.positions = [64, 16, 512, 504, 32]
         event.keys = [(gid, request.block_hashes[p//8-1])
                       for gid,p in zip([2,2,9,9,2], event.positions)]
-        def translate():
-            return offload_events(event, self.event(2), self.layout, request,
+        def translate(**binding):
+            return offload_events(event, self.event(2, **binding), self.layout, request,
                                   cache_salt="tenant", codec=codec)
         records = translate()
+        self.assertEqual([e["rank_count"] for e in translate(workers=8)], [8]*3)
+        for bad in (dict(rank_count=4), dict(workers=8, ranks=1), dict(workers=True)):
+            with self.assertRaises(ValueError):
+                translate(**bad)
         self.assertEqual([e["group"] for e in records], [2,2,9])
         self.assertEqual(records[0]["hashes"], [self.keys[1], self.keys[3]])
         self.assertEqual(records[1]["parent"], self.keys[5])

@@ -835,6 +835,62 @@ class WireTests(unittest.TestCase):
                                      (self.keys, 995, 1004))
                 self.assertFalse(idx.latest or idx.tails)
 
+    def test_single_gap_reuse_requires_unchanged_chain_and_live_suffix(self):
+        from kvshadow.control import ControlIndex
+        from tools.bench_catalog import request
+
+        keys = request(2)["hashes"][:4096]
+        row = dict(request(2), op="store")
+        for fault in ("none", "split", "wrong_parent", "drop", "evict", "changed", "expired",
+                      "future", "reset", "different_key", "missing_shard"):
+            with self.subTest(fault=fault), patch("time.time", return_value=1000) as clock:
+                idx = ControlIndex()
+                ns = idx.namespace(row)
+                def store(rank, start, end, **fields):
+                    event = dict(row, hashes=keys[start:end], rank=rank,
+                                 parent=keys[start-1] if start else "")
+                    idx.apply(dict(event, **fields))
+
+                # Suffix has tighter time bounds than the known prefix.
+                for rank in (0, 1):
+                    clock.return_value = 995 if rank == 0 else 1002
+                    store(rank, 10, len(keys))
+                clock.return_value = 1000
+                for rank in (0, 1):
+                    store(rank, 0, 8)
+                store(0, 8, 10)
+                clock.return_value = 1002
+                tail, gap = [], []
+                self.assertTrue(idx.join_dense(ns, len(keys), 3, 1002, tail, gap))
+                self.assertEqual(gap, [8, 2, 995, 1002])
+                sequence = Sequence(1002000)
+                sequence.extend(idx.runs[ns][0] + tail)
+                idx.remember_gap(ns, sequence, gap)
+                if fault == "drop":
+                    store(1, 99, 100, op="drop")
+                elif fault == "evict":
+                    idx.limit = len(keys)
+                    store(0, 0, 1, tenant="other")
+                elif fault == "changed":
+                    sequence.extend(["extra"])
+                elif fault == "expired":
+                    clock.return_value = 1085
+                elif fault == "future":
+                    clock.return_value = 1001
+                elif fault == "reset":
+                    idx.reload()
+                if fault == "different_key":
+                    store(1, 8, 10, hashes=["other", keys[9]])
+                elif fault == "wrong_parent":
+                    store(1, 8, 10, parent="other")
+                else:
+                    store(0 if fault == "missing_shard" else 1, 8, 9 if fault == "split" else 10)
+                self.assertFalse(idx.repairs)
+                if fault == "none":
+                    self.assertEqual(idx.runs[ns], (keys, 995, 1002))
+                else:
+                    self.assertLessEqual(len(idx.runs.get(ns, ([],))[0]), 10)
+
     def test_clipped_stride_resumes_on_repair_without_reading_past_a_gap(self):
         from kvshadow.control import ControlIndex
 
