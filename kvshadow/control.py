@@ -222,7 +222,7 @@ class ControlIndex(Index):
             if not blocked.isdisjoint(run):
                 return False
             cut = next((i for i, key in enumerate(tail) if key in blocked), None)
-            if not cut:
+            if cut is None:
                 return False
             # Each tighter bound has a witness. Only re-read the retained
             # rows if that witness was discarded. This avoids thousands of
@@ -233,6 +233,11 @@ class ControlIndex(Index):
             # Syntax alone must never extend the residency proof.
             if syntax_tail is not None and not stale and count >= 4096:
                 syntax_tail.extend(tail[cut:])
+            # The delayed batch can end exactly at the missing rank.
+            # The entire tail is syntax in this case. Keep the existing
+            # prefix and its timestamps unchanged, including on repair.
+            if cut == 0:
+                return True
             del tail[cut:]
             if ((earliest is not None and earliest not in tail and earliest not in run)
                     or (latest is not None and latest not in tail and latest not in run)):
@@ -910,7 +915,8 @@ class Control:
                 check(expected is not None and event[field] == expected)
         # Optional echoes must agree with locally observed facts. They must
         # never supply missing readiness or authorization for a warm slice.
-        for field, expected in (("submitted", ticket["submitted"]),
+        for field, expected in (("rank_count", src["ranks"]),
+                                ("submitted", ticket["submitted"]),
                                 ("ready", "ready" in ticket),
                                 ("pending_to_ready", ticket.get("pending")),
                                 ("warm_offset", ticket["offset"]), ("warm_tokens", ticket["warm"]),

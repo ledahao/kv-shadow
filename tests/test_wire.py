@@ -23,15 +23,39 @@ class WireTests(unittest.TestCase):
         self.assertFalse(report["passed"])
         self.assertNotIn("private", json.dumps(report))
         self.assertEqual(len(report["rows"]), 12)
-        self.assertEqual(report["rows"][0], dict(case="interleaved_array", trial=1, passed=False,
-                                               error="child_exit", exit_code=1))
-        self.assertEqual(report["rows"][-1], dict(case="interleaved_drop", trial=3, passed=False,
-                                                error="timeout", exit_code=None))
+        for row in report["rows"]:
+            self.assertGreaterEqual(row["monotonic_ms"], 0)
+            self.assertIn("clock_discontinuity", row)
+            self.assertNotIn("with_json_ms", row)
+        self.assertEqual(report["rows"][0]["error"], "child_exit")
+        self.assertEqual(report["rows"][0]["exit_code"], 1)
+        self.assertEqual(report["rows"][-1]["error"], "timeout")
+        self.assertIsNone(report["rows"][-1]["exit_code"])
+        for message, expected in (("ValueError: invalid control input", "control_input"),
+                                  ("RuntimeError: incorrect matching boundary or target", "match_or_target"),
+                                  ("ValueError: invalid control input private", "child_exit")):
+            exc = bench.subprocess.CalledProcessError(1, [], stderr="private\n"+message+"\n")
+            self.assertEqual(bench.failure_kind(exc), expected)
+
+    def test_elapsed_detects_clock_jumps_in_both_directions(self):
+        from bench import acceptance as bench
+        with patch.object(bench.time, "monotonic_ns", return_value=11_000_000_000):
+            for delta in (0, 1_999_999_999, 2_000_000_000, -2_000_000_000, 100_000_000_000):
+                with patch.object(bench.time, "time_ns", return_value=13_000_000_000+delta):
+                    row = bench.elapsed((3_000_000_000, 1_000_000_000))
+                    self.assertEqual(row["monotonic_ms"], 10000)
+                    self.assertIs(row["clock_discontinuity"], abs(delta) >= 2_000_000_000)
 
     def test_acceptance_uses_explicit_suite_and_checks_timed_input(self):
         from bench import acceptance as bench
         self.assertEqual(bench.SUITES["full"], tuple(bench.CASES))
-        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (47, 4))
+        self.assertEqual((len(bench.SUITES["reorder"]), len(bench.SUITES["late-head"])), (51, 4))
+        self.assertEqual(len(bench.SUITES["adjacent"]), 4)
+        self.assertLess(set(bench.SUITES["adjacent"]), set(bench.SUITES["reorder"]))
+        for case in bench.SUITES["adjacent"]:
+            opts = bench.CASES[case]
+            self.assertEqual((int(opts[opts.index("--late-range")+1])+1)*64,
+                             int(opts[opts.index("--partial-at")+1]))
         self.assertEqual(len(bench.SUITES["late-gap"]), 5)
         self.assertLess(set(bench.SUITES["late-gap"]), set(bench.SUITES["reorder"]))
         self.assertEqual(len(bench.SUITES["early"]), 4)
@@ -104,6 +128,13 @@ class WireTests(unittest.TestCase):
             self.assertTrue(bench.measure(Path(__file__), suite="partial")["passed"])
             self.assertTrue(bench.measure(Path(__file__), suite="early")["passed"])
             self.assertTrue(bench.measure(Path(__file__), suite="late-gap")["passed"])
+            self.assertTrue(bench.measure(Path(__file__), suite="adjacent")["passed"])
+            with patch.object(bench, "elapsed", return_value=dict(
+                    wall_ms=125000, monotonic_ms=23000, clock_discontinuity=True)):
+                report = bench.measure(suite="adjacent")
+                self.assertFalse(report["passed"])
+                self.assertTrue(all(r["clock_discontinuity"] and r["repaired"] and not r["passed"]
+                                    for r in report["rows"]))
             for phase in ("fresh", "repaired"):
                 sample = dict(with_json_ms=dict(n=100, p95=1), verified_vectors=100, native_scans=0)
                 for field in (dict(verified_vectors=100.0), dict(native_scans=False),
@@ -721,7 +752,9 @@ class WireTests(unittest.TestCase):
         keys = [f"{i:064x}" for i in range(16383)]
         for n, missing, fault in ((4095, 1, None), (4096, 1, None), (16383, 4096, None),
                                   (16383, 4095, None), (16383, 2047, None), (16383, 1, None),
-                                  (16383, 2047, "expired"), (16383, 2047, "future")):
+                                  (16383, 2047, "expired"), (16383, 2047, "future"),
+                                  (16383, 16375, None), (16383, 16375, "expired"),
+                                  (16383, 16375, "future")):
             with self.subTest(n=n, missing=missing, fault=fault):
                 idx = ControlIndex()
                 cut = n - missing

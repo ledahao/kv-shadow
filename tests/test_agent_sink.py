@@ -16,6 +16,19 @@ from kvshadow.local import Writer, frame
 
 
 class Agent(unittest.TestCase):
+    def test_timeout_keeps_the_pending_set_used_for_the_drain_decision(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            with Writer(Path(folder).resolve()) as owner, Sink(owner, None, "r", "m") as sink:
+                sink.state = "draining"
+                sink.drain_at = 1
+                sink.forecast.issue("a"*32, 32, 16, 100)
+                with patch("kvshadow.agent_sink.time.monotonic", side_effect=[700, 701, 701]):
+                    self.assertFalse(sink.draining(None))
+                summary = json.loads(sink.summary.read_bytes())
+                self.assertEqual((summary["state"], summary["pending"], len(sink.forecast.pending)),
+                                 ("timed_out", 1, 1))
+
     def test_ticket_pressure_preserves_old_receipts_and_scope_until_drain(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:

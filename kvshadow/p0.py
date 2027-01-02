@@ -12,6 +12,7 @@ from pathlib import Path
 from .comparison import compare
 from .cost import prefill_cost
 from .metrics import observed, window
+from .nexus import publish_bytes
 from .pool import diagnose
 from .reporting import nexus_snapshot, overview
 from .shadow import connect, ingest
@@ -137,9 +138,7 @@ def markdown(data):
 
 
 def publish(out, name, text):
-    tmp = out / (name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(out / name)
+    publish_bytes(out / name, text.encode("utf-8"))
 
 
 def main():

@@ -167,19 +167,34 @@ def collect(asset, src, long_dir=None, now=None):
 
 
 def publish(path, data):
+    publish_bytes(path, json.dumps(data, allow_nan=False, separators=(",", ":")).encode())
+
+
+def publish_bytes(path, raw):
+    """Publish a snapshot from an exclusive temporary file, never a fixed .tmp."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
         stage = Path(f.name)
         original = os.fstat(f.fileno())
+
+        def owned():
+            current = stage.lstat()
+            return (os.path.samestat(current, original) and current.st_nlink == 1
+                    and current.st_ctime_ns == original.st_ctime_ns and current.st_size == original.st_size)
+
         try:
-            f.write(json.dumps(data, allow_nan=False, separators=(",", ":")).encode())
-            f.flush()
-            if not os.path.samestat(stage.lstat(), original):
+            try:
+                if f.write(raw) != len(raw):
+                    raise OSError("short report write")
+                f.flush()
+            finally:
+                original = os.fstat(f.fileno())
+            if not owned():
                 raise ValueError("Changed Nexus staging file")
             os.replace(f.name, path)
         except BaseException:
             try:
-                if os.path.samestat(stage.lstat(), original):
+                if owned():
                     stage.unlink()
             except FileNotFoundError:
                 pass

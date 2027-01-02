@@ -22,6 +22,24 @@ class Reports(unittest.TestCase):
         self.root = Path(work.name)
         self.log = self.root / "rank0.log"
 
+    def test_existing_staging_paths_never_supply_the_report(self):
+        from kvshadow.p0 import publish
+
+        notes = self.root / "notes"
+        notes.write_text("operator")
+        for name in ("summary.md", "summary.json", "nexus.json"):
+            staged = self.root / (name + ".tmp")
+            if name == "summary.json":
+                staged.write_text("operator")
+            else:
+                staged.symlink_to(notes)
+            for content in ("first", "second"):
+                publish(self.root, name, content)
+                self.assertEqual(staged.read_text(), "operator")
+                self.assertEqual(notes.read_text(), "operator")
+                self.assertFalse((self.root / name).is_symlink())
+                self.assertEqual((self.root / name).read_text(), content)
+
     def test_pressure_reserve(self):
         result = estimate(EXAMPLES / "synthetic.txt", TABLE, trace(EXAMPLES / "history.txt"))
         rows = {v["chunk"]: v for v in result["estimates"]}

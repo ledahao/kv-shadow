@@ -422,8 +422,10 @@ class ControlTests(unittest.TestCase):
     def test_old_replica_receipt_does_not_train_or_close_ticket(self):
         ctl = self.open()
         ctl.handle(dict(self.query, tool_remaining_ms=250))
-        reply = dict(self.feedback, storage_generation=self.src["generation"], epoch=self.src["epoch"])
+        reply = dict(self.feedback, storage_generation=self.src["generation"], epoch=self.src["epoch"],
+                     rank_count=self.src["ranks"])
         for change in (dict(epoch="old"), dict(storage_generation=self.cfg["generation"]),
+                       dict(rank_count=4), dict(rank_count=8.0), dict(rank_count=True),
                        dict(layout_id="c"*64), dict(epoch=None), dict(cache_source="estimate")):
             with self.assertRaises(ValueError):
                 ctl.handle(dict(reply, **change))

@@ -186,6 +186,22 @@ def receipt(arm, row, evidence, success, cached, request, end, wait):
                   and evidence.get("consumed", False) is False)
 
 
+def placement(*records):
+    # An omitted echo is unknown. Explicit claims for one request must agree.
+    result = {}
+    for record in records:
+        for field in ("backend", "rank_count"):
+            if field not in record:
+                continue
+            value = record[field]
+            if field == "backend":
+                validate(isinstance(value, str) and re.fullmatch(r"[\w.-]{1,96}", value))
+            else:
+                validate(type(value) is int and 0 < value <= 4096)
+            validate(result.setdefault(field, value) == value)
+    return result
+
+
 def measure(arm, data, currency, slo, tickets):
     """Index one serial window. Tickets cannot be reused in any arm."""
     verify_echoes(arm, data, ("currency", "source", "concurrency"))
@@ -210,6 +226,7 @@ def measure(arm, data, currency, slo, tickets):
     series = arm["requests"]
     validate(isinstance(series, list) and 0 < len(series) <= 4096)
     indexed = {}
+    placements = {}
     ttft, prefill, tpot, external = [], [], [], []
     tool_counts = {}
     compliant = 0
@@ -279,6 +296,7 @@ def measure(arm, data, currency, slo, tickets):
                 validate(row.get(field) is None or (type(row[field]) is int and row[field] == 0))
             for field in ("submit_ms", "ready_ms", "deadline_ms", "consumed_ticket"):
                 validate(row.get(field) is None)
+        placements[key] = placement(arm, row, evidence or {})
         if "ticket" in row:
             validate(evidence is not None and digest(row["ticket"])
                      and row["ticket"] == evidence["ticket"])
@@ -344,7 +362,7 @@ def measure(arm, data, currency, slo, tickets):
                    submitted=dispatched, consumed=consumed, resolved=resolved,
                    unresolved=dispatched - resolved, resolution_pct=ratio(resolved, dispatched),
                    consumption_pct=ratio(consumed, resolved), cost=cost)
-    return metrics, indexed, external, tool_counts
+    return metrics, indexed, external, tool_counts, placements
 
 
 def report(data):
@@ -366,10 +384,12 @@ def report(data):
         validate(data["recompute"]["mode"] == "recompute" and data["baseline"]["mode"] == "demand"
                  and data["candidate"]["mode"] in ("prefetch", "adaptive"))
     arms, rows, external, tools, tickets = {}, {}, {}, {}, set()
+    placements = {}
     names = ("recompute", "baseline", "candidate") if triple else ("baseline", "candidate")
     for name in names:
         arm = data[name]
-        arms[name], rows[name], external[name], tools[name] = measure(arm, data, currency, slo, tickets)
+        (arms[name], rows[name], external[name], tools[name],
+         placements[name]) = measure(arm, data, currency, slo, tickets)
     # Validate all arms together. A third arm with different outputs or missing
     # cache evidence must never leave a favorable comparison in the report.
     left = rows["baseline"]
@@ -389,6 +409,9 @@ def report(data):
             or left[k]["input_tokens"] != right[k]["input_tokens"] for k in left)
             for right in others):
         reason = "unpaired_workload"
+    elif any(len({p[k][field] for p in placements.values() if field in p[k]}) > 1
+             for k in left for field in ("backend", "rank_count")):
+        reason = "different_engine_placement"
     elif any(left[k].get("scope") != right[k].get("scope") for right in others for k in left):
         reason = "different_request_scope"
     elif any(v["successful"] != v["requests"] for v in arms.values()):

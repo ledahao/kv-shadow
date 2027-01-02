@@ -86,6 +86,9 @@ class Receipts:
 
     def report(self):
         self.expire()
+        return self.snapshot()
+
+    def snapshot(self):
         n=self.stats["scored"]
         issued=self.stats["issued"]
         positives=self.stats["tp"]+self.stats["fn"]
@@ -397,7 +400,10 @@ class Sink(LocalServer):
         if self.tokenizer_exited():
             self.failed = self.stopping = True
         self.check_summary()
-        report = dict(self.forecast.report(), state="failed" if self.failed else self.state)
+        # Keep the same pending set used to decide the terminal state.
+        stats = (self.forecast.snapshot() if self.state in ("timed_out", "drained")
+                 else self.forecast.report())
+        report = dict(stats, state="failed" if self.failed else self.state)
         self.identity = self.writer.replace("summary.json", json.dumps(report).encode(),
                                             expected=self.identity)
 

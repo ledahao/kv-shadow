@@ -110,6 +110,37 @@ class ReadbackTests(unittest.TestCase):
                         compare_source(raw, file)
             run.assert_not_called()
 
+    def test_source_staging_rejects_same_name_adapter_drift_before_import(self):
+        import hashlib
+        from bench import source_readback as source
+
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            source.verify_support()
+            for table, key in ((source.SUPPORT, "torch.py"), (source.EXTERNAL, "vllm/utils/math_utils.py")):
+                with patch.dict(table, {key: table[key]+"x"}), self.assertRaisesRegex(
+                        ValueError, "source adapters changed"):
+                    source.prepare(root, root / "out")
+            self.assertFalse((root / "out").exists())
+            # Use a small synthetic staging tree, never an installed engine.
+            with patch.dict(source.EXTERNAL, {k: hashlib.sha256(b"aux").hexdigest()
+                                              for k in source.EXTERNAL}):
+                hashes = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in source.SUPPORT.items()}
+                manifest = json.dumps(hashes | source.EXTERNAL, sort_keys=True, separators=(",", ":"))
+                for path in hashes.keys() | source.EXTERNAL.keys():
+                    p = root / path
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(source.SUPPORT.get(path, "aux"))
+                with patch.object(source, "SUPPORT_DIGEST", hashlib.sha256(manifest.encode()).hexdigest()):
+                    source.verify_support(root)
+                    for name in ("torch.py", "vllm/utils/math_utils.py"):
+                        p = root / name
+                        original = p.read_bytes()
+                        p.write_bytes(original+b"# drift")
+                        with self.assertRaisesRegex(ValueError, "staged source adapter changed"):
+                            source.verify_support(root)
+                        p.write_bytes(original)
+
     def test_source_staging_requires_the_same_109_reference_as_verification(self):
         from bench import source_readback as source
 

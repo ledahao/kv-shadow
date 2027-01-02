@@ -21,6 +21,7 @@ EXTERNAL = {
     "vllm/v1/metrics/cache_hit_source.py": "ac29a9fea0c0fc7ac5b7ef79c26a97ab7ec73c686d229dc260c95b98fcfafd6f",
 }
 OFFLOAD = Path("vllm/v1/kv_offload")
+SUPPORT_DIGEST = "3ec262d72f84fd2dd7df16af92354d900bd3eeb8a5384d4549b3824bdf5db05b"
 
 # Only import surfaces outside kv_offload are adapted. NumPy views must
 # survive the original manager's zero-copy pointer check against the mmap.
@@ -87,10 +88,24 @@ def frombuffer(view, *, dtype):
 }
 
 
+def verify_support(dst=None):
+    """Pin the exact adapters and the two auxiliary modules outside the offload tree."""
+    hashes = {name: hashlib.sha256(code.encode()).hexdigest() for name, code in SUPPORT.items()}
+    hashes.update(EXTERNAL)
+    manifest = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
+    if sorted(SUPPORT) != ADAPTED or hashlib.sha256(manifest).hexdigest() != SUPPORT_DIGEST:
+        raise ValueError("source adapters changed")
+    if dst is not None:
+        for name, digest in hashes.items():
+            module = dst / name
+            if (module.resolve(strict=True) != module or not module.is_file()
+                    or hashlib.sha256(module.read_bytes()).hexdigest() != digest):
+                raise ValueError("staged source adapter changed")
+
+
 def prepare(checkout, dst):
     """Only stage the pinned Python files. Never import the checkout in place."""
-    if sorted(SUPPORT) != ADAPTED:
-        raise ValueError("source adapters changed")
+    verify_support()
     checkout = checkout.resolve(strict=True)
     target = reference_109(PROJECT / "docs/validation/native-109.json")
     identity = dict(source_files=target["source_files"], source_sha256=DIGEST)
@@ -118,6 +133,7 @@ def prepare(checkout, dst):
         put(name, data)
     for name, code in SUPPORT.items():
         put(name, code.encode())
+    verify_support(dst)
 
 
 def measure(checkout):

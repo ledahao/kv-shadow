@@ -10,6 +10,25 @@ from kvshadow.benefit import report
 
 
 class Benefit(unittest.TestCase):
+    def test_placement_conflicts_cannot_credit_prefetch(self):
+        for factory in (evidence, three_arm_evidence):
+            case = dict(factory(), source="isolated")
+            row = case["candidate"]["requests"][0]
+            row.update(backend="west", rank_count=8)
+            row["prefetch"].update(backend="west", rank_count=8)
+            self.assertTrue(report(case)["paired"])
+            for obj in (case["candidate"], row, row["prefetch"]):
+                for bad in (dict(backend="east"), dict(backend=""), dict(rank_count=4),
+                            dict(rank_count=True), dict(rank_count=8.0), dict(rank_count=0)):
+                    with self.subTest(bad=bad), patch.dict(obj, bad), self.assertRaises(ValueError):
+                        report(case)
+            for arm in ("baseline", "recompute") if "recompute" in case else ("baseline",):
+                for diff in (dict(backend="east"), dict(rank_count=4)):
+                    with patch.dict(case[arm]["requests"][0], diff):
+                        result = report(case)
+                        self.assertFalse(result["paired"])
+                        self.assertEqual(result["excluded_reason"], "different_engine_placement")
+
     def test_reasoning_tokens_cannot_exceed_the_single_generation(self):
         from kvshadow.vllm_events import check_usage
         for factory in (evidence, three_arm_evidence):

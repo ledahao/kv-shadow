@@ -4,6 +4,7 @@ import json
 import platform
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -11,6 +12,12 @@ CASES = {
     "hybrid5": ["--profile", "hybrid5"],
     "mixed10": ["--profile", "mixed10"],
     "mixed10_hex": ["--profile", "mixed10", "--compact"],
+    # The delayed eight-key batch ends exactly where one rank is absent.
+    **{f"adjacent_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
+                            "--shuffle-seed", "42", "--partial-before-close", "--partial-at", str(pos),
+                            "--repair-after", "--late-range", str(pos//64 - 1), *opts]
+       for case, pos, opts in (("32k", 32768, []), ("64k_hex", 65536, ["--compact"]),
+                               ("96k_fork", 98304, ["--fork"]), ("112k", 114688, []))},
     **{f"{phase}_{case}": ["--profile", "mixed10", "--batch", "8", "--interleave-groups",
                              "--shuffle-seed", "42", "--partial-before-close", "--partial-at", str(pos),
                              "--repair-after", *opts]
@@ -85,7 +92,8 @@ GATE_MS = 5
 SUITES = {"full": tuple(CASES),
           "reorder": tuple(k for k in CASES if k.startswith(
               ("late_head_", "reverse_", "interleaved_", "repeat_ack_", "odd_first_", "shuffled_",
-               "gap_", "partial_", "early_", "late_gap_"))),
+               "gap_", "partial_", "early_", "late_gap_", "adjacent_"))),
+          "adjacent": tuple(k for k in CASES if k.startswith("adjacent_")),
           "late-gap": tuple(k for k in CASES if k.startswith("late_gap_")),
           "early": tuple(k for k in CASES if k.startswith("early_")),
           "partial": tuple(k for k in CASES if k.startswith("partial_")),
@@ -109,12 +117,31 @@ def valid_phase(phase, scans=None):
             and type(timing.get("p95")) in (int, float) and 0 < timing["p95"] < GATE_MS)
 
 
+def elapsed(start):
+    """Expose suspends or wall clock changes without adjusting engine time or TTL."""
+    wall = time.time_ns() - start[0]
+    mono = time.monotonic_ns() - start[1]
+    return dict(wall_ms=round(wall / 1e6, 3), monotonic_ms=round(mono / 1e6, 3),
+                clock_discontinuity=abs(wall - mono) >= 2_000_000_000)
+
+
+def failure_kind(exc):
+    """Retain only known failure categories, never child paths, events or stderr."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return "timeout"
+    lines = exc.stderr.splitlines() if isinstance(exc.stderr, str) else []
+    return {"ValueError: invalid control input": "control_input",
+            "RuntimeError: incorrect matching boundary or target": "match_or_target"
+            }.get(lines[-1] if lines else "", "child_exit")
+
+
 def measure(wire_scan=None, suite="full"):
     rows = []
     extra = ["--wire-scan", str(wire_scan.resolve(strict=True))] if wire_scan else []
     for trial in range(1, 4):
         for case in SUITES[suite]:
             options = CASES[case]
+            start = time.time_ns(), time.monotonic_ns()
             try:
                 out = subprocess.run([sys.executable, "-B", "-m", "bench.control", *options, *extra],
                                      capture_output=True, check=True, text=True, timeout=120)
@@ -122,9 +149,10 @@ def measure(wire_scan=None, suite="full"):
                 # Preserve earlier samples and the exact failed trial. Do
                 # not turn a failed child into a latency or retry it silently.
                 rows.append(dict(case=case, trial=trial, passed=False,
-                                 error="timeout" if isinstance(exc, subprocess.TimeoutExpired) else "child_exit",
-                                 exit_code=getattr(exc, "returncode", None)))
+                                 error=failure_kind(exc),
+                                 exit_code=getattr(exc, "returncode", None), **elapsed(start)))
                 continue
+            clock = elapsed(start)
             result = json.loads(out.stdout)
             fresh = result["fresh"]
             renew = options[options.index("--renew")+1] if "--renew" in options else None
@@ -143,7 +171,7 @@ def measure(wire_scan=None, suite="full"):
             after = result.get("repaired") or {}
             scans = 100 if wire_scan and "--fork" in options else 0
             repair_cpu = result.get("repair_store_cpu_ms")
-            ok = (result["schema"] == "kv-shadow.control-bench.v1"
+            ok = (not clock["clock_discontinuity"] and result["schema"] == "kv-shadow.control-bench.v1"
                   and result["source"] == "synthetic" and not result["reference"]
                   and result["compact"] == ("--compact" in options)
                   and result["profile"] == options[options.index("--profile")+1]
@@ -205,7 +233,7 @@ def measure(wire_scan=None, suite="full"):
                              partial_at=result["partial_at"],
                              shuffle_seed=result["shuffle_seed"],
                              matched_tokens=result["matched_tokens"], metadata_rows=result["metadata_rows"],
-                             rss_mib=result["peak_rss_mib"], **fresh))
+                             rss_mib=result["peak_rss_mib"], **fresh, **clock))
             if repair:
                 rows[-1].update(repair_store_cpu_ms=repair_cpu, repaired=after,
                                 repaired_tokens=result.get("repaired_tokens"))

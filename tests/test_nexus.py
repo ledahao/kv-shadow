@@ -55,6 +55,29 @@ class Nexus(unittest.TestCase):
                     self.assertFalse(path.exists())
             self.assertEqual(saved[0].read_text(), "operator")
 
+    def test_staging_cleanup_preserves_edits_and_hardlinks(self):
+        for fault in ("edit", "link", "unchanged"):
+            path = self.root / fault
+            path.write_bytes(b"previous")
+            files = []
+
+            def fail(src, dest):
+                files.append(Path(src))
+                if fault == "edit":
+                    files[0].write_bytes(b"operator")
+                elif fault == "link":
+                    os.link(src, self.root / "copy")
+                raise OSError("interrupted")
+
+            with patch("kvshadow.nexus.os.replace", side_effect=fail), self.assertRaises(OSError):
+                publish(path, self.asset)
+            self.assertEqual(path.read_bytes(), b"previous")
+            self.assertEqual(files[0].exists(), fault != "unchanged")
+            if fault == "edit":
+                self.assertEqual(files[0].read_bytes(), b"operator")
+            elif fault == "link":
+                self.assertTrue(files[0].samefile(self.root / "copy"))
+
     def test_project(self):
         r = self.src["records"][0]
         r["sensitive"] = "secret"

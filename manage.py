@@ -20,7 +20,7 @@ import tempfile
 BASE = Path(__file__).resolve().parent
 MARK = ".kv-shadow.json"
 RECEIPTS = ".kv-shadow-outputs.json"
-VERSION = "1.3.33"
+VERSION = "1.3.34"
 SCHEMA = "kv-shadow.install.v1"
 RUN_FILES = {"shadow.db", "nexus.json", "summary.json", "summary.md", "feed.json"}
 CACHE_FILES = {"arena", "index.sqlite", "index.sqlite-shm", "index.sqlite-wal",
@@ -534,7 +534,7 @@ def run_module(root, py, module, args, cwd):
     code = ("import sys,runpy;sys.path.insert(0,sys.argv.pop(1));"
             "runpy.run_module('kvshadow.'+sys.argv.pop(1),run_name='__main__')")
     subprocess.run([py, "-I", "-B", "-S", "-c", code, str(root), module, *map(str, args)],
-                   check=True, timeout=45, cwd=cwd, stdout=subprocess.DEVNULL)
+                   check=True, timeout=45, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
 
 def self_test(root, py):
@@ -588,7 +588,7 @@ with tempfile.TemporaryDirectory(dir=sys.argv[1]) as tmp:
     a.close()
 """
     subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(stage)],
-                   check=True, timeout=30)
+                   check=True, timeout=30, stdin=subprocess.DEVNULL)
     threads = max(1, workers() // 2)
     manager = dict(type="KVShadow", module_path="kvshadow.nvme.plugin",
                    root_dir=str(root / "cache"), generation=c["generation"],
@@ -810,7 +810,7 @@ def report_stamp(path):
 
 
 @contextlib.contextmanager
-def poll_stage(run, reports):
+def poll_stage(run, reports, *, created=None):
     stage = Path(tempfile.mkdtemp(prefix=".kv-poll-", dir=run))
     fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -826,10 +826,14 @@ def poll_stage(run, reports):
             # Never recursively delete unexpected files in the staging area.
             for name in os.listdir(fd):
                 if name in reports:
+                    if created is not None and (name not in created or
+                                                report_stamp(stage / name) != created[name]):
+                        continue
                     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.getuid():
                         os.unlink(name, dir_fd=fd)
             check()
+            require(not os.listdir(fd), "unexpected or changed sample staging files")
             stage.rmdir()
     finally:
         os.close(fd)
@@ -883,9 +887,10 @@ def sample(root, d):
                 f"{name} changed during sample")
 
     try:
-        with poll_stage(run, reports) as (stage, check_stage):
+        created = {}
+        with poll_stage(run, reports, created=created) as (stage, check_stage):
             try:
-                result = collect_sample(root, d, stage)
+                result = collect_sample(root, d, stage, created)
             finally:
                 record_database()
             check_stage()
@@ -895,13 +900,15 @@ def sample(root, d):
             check_inventory(root, d, skip_runtime=d["private_runtime"])
             require({p.name for p in stage.iterdir()} == reports, "incomplete sample")
             for name in reports:
+                require(name in created and report_stamp(stage / name) == created[name],
+                        "changed staged report")
                 unchanged(name)
             # Publish the Nexus feed last. Record each successful move separately
             # so a later failure cannot claim untouched reports or a foreign edit.
             for name in sorted(reports, key=lambda n: n == "feed.json"):
                 src, dest = stage / name, run / name
                 made = report_stamp(src)
-                require(made is not None, "missing staged report")
+                require(made is not None and made == created[name], "missing or changed staged report")
                 same_installation()
                 check_receipts(root, d, before, owner)
                 unchanged(name)
@@ -926,7 +933,13 @@ def sample(root, d):
         save_receipts(root, d, before, owner, files)
 
 
-def collect_sample(root, d, out):
+def collect_sample(root, d, out, created):
+    def record(*names):
+        for name in names:
+            stamp = report_stamp(out / name)
+            require(stamp is not None, "missing staged report")
+            created[name] = stamp
+
     c = d["config"]
     py = interpreter(root, d)
     require(c["log"] or c["port"], "no input configured, use --log or --port at install")
@@ -941,21 +954,38 @@ def collect_sample(root, d, out):
                 spill = Path(c["spill_file"])
                 if spill.is_file():
                     require(not spill.samefile(log), "spill file cannot be the input log")
-        run_module(root, py, "p0", ["--log", c["log"], "--meter", "--state-dir", run,
-                                    "--out", out, *price], out)
+        summaries = ("nexus.json", "summary.md", "summary.json")
+        require(not any(os.path.lexists(out / n) for n in summaries), "occupied sample staging")
+        try:
+            run_module(root, py, "p0", ["--log", c["log"], "--meter", "--state-dir", run,
+                                        "--out", out, *price], out)
+        except subprocess.CalledProcessError:
+            # P0 intentionally completes a diagnostic set before reporting an input error.
+            if all(report_stamp(out / n) for n in summaries) and "log_error" in json.loads(
+                    (out / "summary.json").read_bytes()):
+                record(*summaries)
+            raise
+        record(*summaries)
         if "cold.json" in output_names(c):
             from kvshadow.cold import observe
+            require(not os.path.lexists(out / "cold.json"), "occupied sample staging")
             report = observe(Path(c["log"]), c.get("spill_file"), out / "cold.json")
+            record("cold.json")
             results["disk_evidence"] = report["disk_evidence"]
             results["log_modified"] = report["log_modified"]
             results["nvme_verified"] = report["nvme_verified"]
         if c["asset"]:
             from kvshadow.nexus import collect, read
             data = collect(c["asset"], read(out / "nexus.json"))
-            (out / "feed.json").write_text(json.dumps(data, allow_nan=False))
+            payload = json.dumps(data, allow_nan=False)
+            with (out / "feed.json").open("x", encoding="utf-8") as stream:
+                stream.write(payload)
+            record("feed.json")
     if c["port"]:
         name = f'live-{c["port"]}.json'
+        require(not os.path.lexists(out / name), "occupied sample staging")
         run_module(root, py, "live", [c["port"], "--previous", run / name, *price], out)
+        record(name)
         result = json.loads((out / name).read_text())
         results["available"] = result.get("status") == "observed"
     return results

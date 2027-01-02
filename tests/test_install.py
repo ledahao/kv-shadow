@@ -38,6 +38,44 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(outcome["ok"], not fail)
         return outcome
 
+    def test_metrics_child_does_not_inherit_nexus_input(self):
+        import manage
+        with patch.object(manage.subprocess, "run") as child:
+            manage.run_module(REPO, sys.executable, "p0", [], self.home)
+        self.assertIs(child.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_edited_staged_feed_is_neither_published_nor_deleted(self):
+        import manage
+        self.call("install", "--native", "off", "--log", LOG, "--asset", ASSET)
+        self.call("sample")
+        d = manage.metadata(self.root)
+        collect = manage.collect_sample
+        run = self.root / "run"
+        before = {n: manage.output_stamp(run / n) for n in ("feed.json", "summary.json")}
+        for action in ("edit", "replace"):
+            def edit(root, config, stage, created):
+                result = collect(root, config, stage, created)
+                feed = stage / "feed.json"
+                if action == "edit":
+                    feed.write_text("operator")
+                else:
+                    replacement = self.home / "copy"
+                    replacement.write_bytes(feed.read_bytes())
+                    replacement.replace(feed)
+                observed.append(manage.output_stamp(feed))
+                return result
+
+            observed = []
+            with self.subTest(action=action), patch.object(manage, "collect_sample", side_effect=edit):
+                with self.assertRaisesRegex(ValueError, "stag"):
+                    manage.sample(self.root, d)
+                self.assertEqual(before, {n: manage.output_stamp(run / n) for n in before})
+                stage, = run.glob(".kv-poll-*")
+                self.call("uninstall", fail=True)
+                self.assertEqual(manage.output_stamp(stage / "feed.json"), observed[0])
+                stage.rename(self.home / action)
+        self.call("uninstall")
+
     def test_standalone_spark_nexus_and_repeated_teardown(self):
         params = ("--native", "off", "--log", LOG, "--asset", ASSET)
         self.assertFalse(self.call("install", *params, "--dry-run")["changed"])
@@ -1207,7 +1245,7 @@ mv "$dest" "$TMPDIR/first"
         d = manage.metadata(self.root)
         replacement = []
 
-        def swap(root, data, stage):
+        def swap(root, data, stage, created):
             stage.rename(self.home / "original")
             stage.mkdir()
             replacement.append(stage)
